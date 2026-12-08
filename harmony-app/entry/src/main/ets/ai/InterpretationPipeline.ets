@@ -27,7 +27,7 @@ import { SpeakerDecisionEngine } from './SpeakerDecisionEngine';
 
 const DOMAIN: number = 0x3212;
 const TAG: string = 'InterpretPipeline';
-const VAD_TAIL_SILENCE_MS: number = 800;
+const VAD_TAIL_SILENCE_MS: number = 450;
 const BACKPRESSURE_DROP_MS: number = 10000;
 const MAX_PERF_SAMPLES: number = 50;
 
@@ -46,6 +46,7 @@ interface PlaybackQueueItem {
   text: string;
   lang: LanguageOption;
   enqueuedAtMs: number;
+  isFirstClause: boolean;
 }
 
 interface PerfHistoryEntry {
@@ -101,6 +102,7 @@ export class InterpretationPipeline {
   private processingSegments: boolean = false;
   private playbackQueue: PlaybackQueueItem[] = [];
   private playingAudio: boolean = false;
+  private pendingTtsMetrics: Map<number, [number, number]> = new Map<number, [number, number]>();
 
   constructor(
     routeCtrl: AudioRouteController,
@@ -284,8 +286,9 @@ export class InterpretationPipeline {
     })();
 
     const embPromise: Promise<Float32Array | null> = (async (): Promise<Float32Array | null> => {
+      // 未录入本人声纹时不空跑 CAM++（多说话人聚类亦依赖本人声纹），每句直省 ~80ms
       const shouldRunCampp: boolean =
-        (this.voiceprintEnabled && this.selfVoiceprint !== null) || this.multiSpeakerEnabled;
+        this.selfVoiceprint !== null && (this.voiceprintEnabled || this.multiSpeakerEnabled);
       if (!shouldRunCampp) {
         return null;
       }
@@ -352,15 +355,70 @@ export class InterpretationPipeline {
       return;
     }
 
-    // 4. Hy-MT3 翻译（含多说话人滑动上下文）
+    // 4. Hy-MT3 逐词流式翻译 + 首个子句标点即刻并发触发 NPU TTS（边译边播）
     const langSnap: LanguageOption = this.targetLang;
     const tMtStart: number = Date.now();
-    const translated: string = await this.translatorEngine.translate(asr.text, langSnap, speakerLabelForPrompt);
+    let dispatchedLen: number = 0;
+    let firstClauseDispatched: boolean = false;
+    let lastUiPushMs: number = 0;
+
+    const findReadyClauseEnd = (fullText: string, fromIdx: number): number => {
+      const slice: string = fullText.slice(fromIdx);
+      const minLen: number = langSnap.code === 'zh' || langSnap.code === 'ja' || langSnap.code === 'yue' ? 6 : 16;
+      if (slice.length < minLen) {
+        return -1;
+      }
+      for (let i = minLen - 1; i < slice.length; i++) {
+        const ch: string = slice.charAt(i);
+        if (
+          ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '，' ||
+          ch === '.' || ch === '!' || ch === '?' || ch === ';' || ch === ',' || ch === '\n'
+        ) {
+          return fromIdx + i + 1;
+        }
+      }
+      return -1;
+    };
+
+    const translated: string = await this.translatorEngine.translateStream(
+      asr.text,
+      langSnap,
+      speakerLabelForPrompt,
+      (partial: string): void => {
+        const now: number = Date.now();
+        if (record.isTranslating || now - lastUiPushMs >= 40) {
+          lastUiPushMs = now;
+          record.translatedText = partial;
+          record.isTranslating = false;
+        }
+        // 流式检测首个完整子句边界，立即推入播报队列（与 Hy-MT3 后半句解码并行）
+        let endIdx: number = findReadyClauseEnd(partial, dispatchedLen);
+        while (endIdx > dispatchedLen) {
+          const clause: string = partial.slice(dispatchedLen, endIdx).trim();
+          dispatchedLen = endIdx;
+          if (clause.length > 0) {
+            this.enqueuePlayback({
+              itemId: itemId,
+              text: clause,
+              lang: langSnap,
+              enqueuedAtMs: queued.enqueuedAtMs,
+              isFirstClause: !firstClauseDispatched,
+            });
+            firstClauseDispatched = true;
+          }
+          endIdx = findReadyClauseEnd(partial, dispatchedLen);
+        }
+      }
+    );
     const tMtEnd: number = Date.now();
     const translateMs: number = tMtEnd - tMtStart;
     const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
     const totalSubtitleMs: number = Math.max(0, tMtEnd - queued.enqueuedAtMs);
 
+    const earlyTts: [number, number] | undefined = this.pendingTtsMetrics.get(itemId);
+    if (earlyTts !== undefined) {
+      this.pendingTtsMetrics.delete(itemId);
+    }
     const breakdown: StageLatencyInfo = {
       vadTailSilenceMs: VAD_TAIL_SILENCE_MS,
       queueWaitMs: queueWaitMs,
@@ -372,9 +430,9 @@ export class InterpretationPipeline {
       translateDecodeMs: mtStats !== null ? mtStats.decodeMs : null,
       translateGenTokens: mtStats !== null ? mtStats.genTokens : null,
       translateTokensPerSec: mtStats !== null ? mtStats.tokensPerSec : null,
-      ttsFirstClauseMs: null,
+      ttsFirstClauseMs: earlyTts !== undefined ? earlyTts[0] : null,
       totalSubtitleMs: totalSubtitleMs,
-      totalAudioTtfaMs: null,
+      totalAudioTtfaMs: earlyTts !== undefined ? earlyTts[1] : null,
     };
 
     record.translatedText = translated;
@@ -384,12 +442,17 @@ export class InterpretationPipeline {
     this.recordPerf(itemId, breakdown);
     this.callbacks.onSubtitlesChanged(this.subtitles.slice());
 
-    if (translated.trim().length > 0) {
+    // 冲刷流式翻译结束后尚未派发的尾部残句
+    const remaining: string = dispatchedLen < translated.length
+      ? translated.slice(dispatchedLen).trim()
+      : (firstClauseDispatched ? '' : translated.trim());
+    if (remaining.length > 0) {
       this.enqueuePlayback({
         itemId: itemId,
-        text: translated,
+        text: remaining,
         lang: langSnap,
         enqueuedAtMs: queued.enqueuedAtMs,
+        isFirstClause: !firstClauseDispatched,
       });
     }
   }
@@ -425,25 +488,21 @@ export class InterpretationPipeline {
             break;
           }
           const tTtsStart: number = Date.now();
-          const audioOut: SynthesizedPcmAudio | null = await this.ttsEngine.synthesize(
+          const recordFirst: boolean = task.isFirstClause && idx === 0;
+          await this.ttsEngine.streamSynthesizeAndPlay(
             clauses[idx],
             task.lang,
-            this.speechSpeed.rate
-          );
-          if (audioOut === null) {
-            break;
-          }
-          const tTtsEnd: number = Date.now();
-          if (idx === 0) {
-            const ttsFirstMs: number = tTtsEnd - tTtsStart;
-            const ttfaMs: number = Math.max(0, tTtsEnd - task.enqueuedAtMs);
-            this.patchItemTtsLatency(task.itemId, ttsFirstMs, ttfaMs);
-          }
-          await this.routeCtrl.playPcm16ToHeadphone(
-            audioOut.pcm16,
-            audioOut.sampleRate,
             this.speechSpeed.rate,
-            this.allowSpeakerPlayback
+            this.routeCtrl,
+            this.allowSpeakerPlayback,
+            recordFirst
+              ? (): void => {
+                const nowMs: number = Date.now();
+                const ttsFirstMs: number = nowMs - tTtsStart;
+                const ttfaMs: number = Math.max(0, nowMs - task.enqueuedAtMs);
+                this.patchItemTtsLatency(task.itemId, ttsFirstMs, ttfaMs);
+              }
+              : undefined
           );
         }
         this.callbacks.onPlayingSubtitleChanged(null);
@@ -464,18 +523,11 @@ export class InterpretationPipeline {
     try {
       const clauses: string[] = ClauseSplitter.splitForStreaming(text);
       for (let i = 0; i < clauses.length; i++) {
-        const audioOut: SynthesizedPcmAudio | null = await this.ttsEngine.synthesize(
+        const played: boolean = await this.ttsEngine.streamSynthesizeAndPlay(
           clauses[i],
           targetLang,
-          this.speechSpeed.rate
-        );
-        if (audioOut === null) {
-          return false;
-        }
-        const played: boolean = await this.routeCtrl.playPcm16ToHeadphone(
-          audioOut.pcm16,
-          audioOut.sampleRate,
           this.speechSpeed.rate,
+          this.routeCtrl,
           true
         );
         if (!played) {
@@ -592,10 +644,11 @@ export class InterpretationPipeline {
     const spkMs: number = Date.now() - tSpk0;
     const parallelVoiceMs: number = Math.max(asrMs, spkMs);
 
-    const benchSource: string =
-      'Good afternoon everyone, let us review the offline simultaneous interpretation latency benchmark on HarmonyOS.';
+    const benchSource: string = targetLang.code === 'en'
+      ? '各位下午好，我们来查看鸿蒙端侧离线同声传译的延迟测速结果。'
+      : 'Good afternoon everyone, let us review the offline simultaneous interpretation latency benchmark on HarmonyOS.';
     const tMt0: number = Date.now();
-    const translated: string = await this.translatorEngine.translate(benchSource, targetLang, '说话人 A');
+    const translated: string = await this.translatorEngine.translate(benchSource, targetLang, null);
     const mtMs: number = Date.now() - tMt0;
     const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
 
@@ -651,6 +704,7 @@ export class InterpretationPipeline {
   }
 
   private patchItemTtsLatency(itemId: number, ttsFirstMs: number, ttfaMs: number): void {
+    let patchedRecord: boolean = false;
     for (let i = 0; i < this.subtitles.length; i++) {
       const it: SubtitleRecord = this.subtitles[i];
       if (it.id === itemId && it.stageLatency !== null) {
@@ -669,8 +723,13 @@ export class InterpretationPipeline {
           totalSubtitleMs: it.stageLatency.totalSubtitleMs,
           totalAudioTtfaMs: ttfaMs,
         };
+        patchedRecord = true;
         break;
       }
+    }
+    if (!patchedRecord) {
+      this.pendingTtsMetrics.set(itemId, [ttsFirstMs, ttfaMs]);
+      return;
     }
     for (let i = 0; i < this.perfHistory.length; i++) {
       if (this.perfHistory[i].itemId === itemId) {

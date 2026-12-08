@@ -25,6 +25,7 @@ export interface NativeTranslateResult {
   prefillMs: number;
   decodeMs: number;
   promptTokens: number;
+  cachedTokens?: number;
   genTokens: number;
   totalMs: number;
   backend: string;
@@ -68,6 +69,14 @@ export const translateAsync: (
   prompt: string,
   temperature: number,
   maxTokens: number
+) => Promise<NativeTranslateResult>;
+
+export const translateStreamAsync: (
+  handle: number,
+  prompt: string,
+  temperature: number,
+  maxTokens: number,
+  onToken: (piece: string) => void
 ) => Promise<NativeTranslateResult>;
 
 export const setTranslatorThreads: (

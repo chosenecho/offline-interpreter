@@ -57,11 +57,11 @@ export class VadEngineAdapter {
           modelManager.filePath('silero-vad-v5/silero_vad.onnx'),
           0.45,
           0.25,
-          0.80,
+          0.45,
           512,
           15.0
         );
-        const ten: TenVadConfig = new TenVadConfig('', 0.5, 0.25, 0.8, 256, 15.0);
+        const ten: TenVadConfig = new TenVadConfig('', 0.5, 0.25, 0.45, 256, 15.0);
         const cfg: VadConfig = new VadConfig(silero, ten, 16000, false, 1, 'cpu');
         this.vad = new Vad(cfg, 60);
         this.backendLabel = 'Silero-VAD v5 (CPU 轻量)';
@@ -363,8 +363,9 @@ export class SpeakerEngineAdapter {
 export class TranslatorEngineAdapter {
   private handle: number = 0;
   private baseDecodeThreads: number = 4;
-  private basePrefillThreads: number = 4;
+  private basePrefillThreads: number = 6;
   private backendLabel: string = '未加载';
+  private loadedQuantTag: string = '';
   private promptBuilder: HyMtPromptBuilder = new HyMtPromptBuilder();
   private lastStats: TranslationMetricStats | null = null;
 
@@ -382,12 +383,24 @@ export class TranslatorEngineAdapter {
 
   async init(modelManager: OfflineModelManager): Promise<void> {
     this.release();
-    const ggufPath: string = modelManager.filePath('hy-mt3-1.8b/Hy-MT3-1.8B-imatrix-IQ2_M.gguf');
+    const bestGguf: string | null = modelManager.getBestTranslatorGgufPath();
+    const ggufPath: string = bestGguf ?? modelManager.filePath('hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf');
     const cannDir: string = modelManager.getCannLlmConfigDir();
 
-    if (!modelManager.isKindReady('HY_MT3_TRANSLATOR') && cannDir.length === 0) {
+    if (bestGguf === null && cannDir.length === 0) {
       this.backendLabel = '未下载 Hy-MT3 模型';
+      this.loadedQuantTag = '';
       return;
+    }
+
+    if (ggufPath.indexOf('Q4_0') >= 0) {
+      this.loadedQuantTag = 'Q4_0';
+    } else if (ggufPath.indexOf('Q4_K_M') >= 0) {
+      this.loadedQuantTag = 'Q4_K_M';
+    } else if (ggufPath.indexOf('IQ2_M') >= 0) {
+      this.loadedQuantTag = 'IQ2_M';
+    } else {
+      this.loadedQuantTag = 'GGUF';
     }
 
     try {
@@ -437,6 +450,15 @@ export class TranslatorEngineAdapter {
     targetLang: LanguageOption,
     speakerLabel: string | null = null
   ): Promise<string> {
+    return this.translateStream(sourceText, targetLang, speakerLabel, null);
+  }
+
+  async translateStream(
+    sourceText: string,
+    targetLang: LanguageOption,
+    speakerLabel: string | null = null,
+    onPartialText: ((partialSanitized: string) => void) | null = null
+  ): Promise<string> {
     const cleanSrc: string = sourceText.trim();
     if (cleanSrc.length === 0) {
       return '';
@@ -452,17 +474,36 @@ export class TranslatorEngineAdapter {
         tokensPerSec: 0,
         backend: 'stub',
       };
+      if (onPartialText !== null) {
+        onPartialText(stub);
+      }
       return stub;
     }
 
     const prompt: string = this.promptBuilder.buildPrompt(cleanSrc, targetLang, Date.now(), speakerLabel);
-    let res: NativeTranslateResult = await nativeAi.translateAsync(this.handle, prompt, 0.0, 160);
+    let rawAccum: string = '';
+    const emitToken = (piece: string): void => {
+      rawAccum += piece;
+      if (onPartialText !== null) {
+        const sanitized: string = this.promptBuilder.sanitizeOutput(rawAccum, speakerLabel);
+        if (sanitized.length > 0) {
+          onPartialText(sanitized);
+        }
+      }
+    };
+
+    let res: NativeTranslateResult = onPartialText !== null
+      ? await nativeAi.translateStreamAsync(this.handle, prompt, 0.0, 160, emitToken)
+      : await nativeAi.translateAsync(this.handle, prompt, 0.0, 160);
     let translated: string = this.promptBuilder.sanitizeOutput(res.text, speakerLabel);
 
     // 兜底：若带背景上下文触发首 token 提前结束，自动用纯单句官方 Prompt 重试一次
     if (translated.length === 0) {
+      rawAccum = '';
       const direct: string = this.promptBuilder.buildDirectPrompt(cleanSrc, targetLang);
-      res = await nativeAi.translateAsync(this.handle, direct, 0.0, 160);
+      res = onPartialText !== null
+        ? await nativeAi.translateStreamAsync(this.handle, direct, 0.0, 160, emitToken)
+        : await nativeAi.translateAsync(this.handle, direct, 0.0, 160);
       translated = this.promptBuilder.sanitizeOutput(res.text, speakerLabel);
     }
 
@@ -484,16 +525,17 @@ export class TranslatorEngineAdapter {
   }
 
   private formatBackend(code: string): string {
+    const q: string = this.loadedQuantTag.length > 0 ? ` ${this.loadedQuantTag}` : '';
     if (code === 'cann-npu-llm') {
       return 'CANNKit NPU LLM Engine';
     }
     if (code === 'llama-cpp-kleidiai') {
-      return 'Hy-MT3-1.8B (ARM64 KleidiAI)';
+      return `Hy-MT3-1.8B${q} (ARM64 KleidiAI)`;
     }
     if (code === 'llama-cpp-avx2') {
-      return 'Hy-MT3-1.8B (x86_64 AVX2)';
+      return `Hy-MT3-1.8B${q} (x86_64 AVX2)`;
     }
-    return `Hy-MT3-1.8B (${code})`;
+    return `Hy-MT3-1.8B${q} (${code})`;
   }
 
   release(): void {

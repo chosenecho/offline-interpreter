@@ -32,7 +32,7 @@ export class OfflineModelManager {
       kind: 'SILERO_VAD',
       id: 'silero_vad_v5',
       name: 'Silero-VAD v5（整句端点检测）',
-      description: '必选 · 尾静音 ≥ 800ms 整句精准切分',
+      description: '必选 · 尾静音 ≥ 450ms 低延迟整句切分',
       sizeMb: 2,
       required: true,
       files: [
@@ -76,15 +76,15 @@ export class OfflineModelManager {
     },
     {
       kind: 'HY_MT3_TRANSLATOR',
-      id: 'hy_mt3_1_8b_iq2_m',
-      name: 'Hy-MT3-1.8B (imatrix-IQ2_M)',
-      description: '必选 · 666 MB 2-bit 专精翻译（ARM64 KleidiAI / CANN NPU 双轨）',
-      sizeMb: 666,
+      id: 'hy_mt3_1_8b_q4_k_m',
+      name: 'Hy-MT3-1.8B (Q4_K_M · KleidiAI 加速)',
+      description: '必选 · 4-bit 专精翻译，原生激活 ARM64 KleidiAI 硬件矩阵加速',
+      sizeMb: 1286,
       required: true,
       files: [
         {
-          url: `${MS_BASE}/chosenecho/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-imatrix-IQ2_M.gguf`,
-          relativePath: 'hy-mt3-1.8b/Hy-MT3-1.8B-imatrix-IQ2_M.gguf',
+          url: `${MS_BASE}/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q4_K_M.gguf`,
+          relativePath: 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf',
         },
       ],
     },
@@ -161,6 +161,23 @@ export class OfflineModelManager {
     return '';
   }
 
+  /**
+   * 优先选择支持 ARM64 KleidiAI 硬件加速的 4-bit 权重（Q4_0 > Q4_K_M > IQ2_M）
+   */
+  getBestTranslatorGgufPath(): string | null {
+    const candidates: string[] = [
+      'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_0.gguf',
+      'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf',
+      'hy-mt3-1.8b/Hy-MT3-1.8B-imatrix-IQ2_M.gguf',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
   addListener(cb: ModelStatusChangeListener): void {
     this.listeners.push(cb);
     cb(this.states);
@@ -170,10 +187,14 @@ export class OfflineModelManager {
     for (let i = 0; i < this.catalog.length; i++) {
       const spec: OfflineModelCatalogItem = this.catalog[i];
       let ready: boolean = true;
-      for (let j = 0; j < spec.files.length; j++) {
-        if (!this.hasFile(spec.files[j].relativePath)) {
-          ready = false;
-          break;
+      if (spec.kind === 'HY_MT3_TRANSLATOR') {
+        ready = this.getBestTranslatorGgufPath() !== null || this.getCannLlmConfigDir().length > 0;
+      } else {
+        for (let j = 0; j < spec.files.length; j++) {
+          if (!this.hasFile(spec.files[j].relativePath)) {
+            ready = false;
+            break;
+          }
         }
       }
       const existing: ModelDownloadStatus | undefined = this.states.get(spec.id);

@@ -10,6 +10,7 @@ import {
 } from 'sherpa_onnx';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import { LanguageOption } from '../model/InterpreterModels';
+import { AudioRouteController, StreamingAudioSession } from '../system/AudioRouteController';
 
 const DOMAIN: number = 0x3210;
 const TAG: string = 'CoreSpeechNpuTts';
@@ -148,11 +149,16 @@ export class HybridNpuTtsEngine {
         return { pcm16: pcm, sampleRate: 16000, backend: 'corespeech-npu' };
       }
     }
-    if (targetLang.code === 'en' && this.enEngine !== null) {
-      const pcm: Int16Array | null = await this.synthesizeViaCoreSpeech(this.enEngine, clean, speed);
-      if (pcm !== null && pcm.length > 0) {
-        this.lastBackendLabel = 'CoreSpeechKit 麒麟 NPU (英)';
-        return { pcm16: pcm, sampleRate: 16000, backend: 'corespeech-npu' };
+    if (targetLang.code === 'en') {
+      const enOrBilingual: textToSpeech.TextToSpeechEngine | null = this.enEngine ?? this.zhEngine;
+      if (enOrBilingual !== null) {
+        const pcm: Int16Array | null = await this.synthesizeViaCoreSpeech(enOrBilingual, clean, speed);
+        if (pcm !== null && pcm.length > 0) {
+          this.lastBackendLabel = this.enEngine !== null
+            ? 'CoreSpeechKit 麒麟 NPU (英)'
+            : 'CoreSpeechKit 麒麟 NPU (中英双语)';
+          return { pcm16: pcm, sampleRate: 16000, backend: 'corespeech-npu' };
+        }
       }
     }
 
@@ -179,6 +185,121 @@ export class HybridNpuTtsEngine {
     }
 
     return null;
+  }
+
+  /**
+   * 低延迟流式直出播报：CoreSpeechKit NPU 首个 onData 分片到达即刻推入 AudioRenderer 发声（~50ms TTFA）。
+   */
+  async streamSynthesizeAndPlay(
+    text: string,
+    targetLang: LanguageOption,
+    speed: number,
+    routeCtrl: AudioRouteController,
+    allowWithoutHeadphone: boolean,
+    onFirstAudioChunk?: () => void
+  ): Promise<boolean> {
+    const clean: string = text.trim();
+    if (clean.length === 0) {
+      return false;
+    }
+    const coreEngine: textToSpeech.TextToSpeechEngine | null =
+      targetLang.code === 'zh'
+        ? this.zhEngine
+        : (targetLang.code === 'en' ? (this.enEngine ?? this.zhEngine) : null);
+
+    if (coreEngine !== null) {
+      const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(
+        16000,
+        speed,
+        allowWithoutHeadphone
+      );
+      if (session === null) {
+        return false;
+      }
+      this.lastBackendLabel = targetLang.code === 'zh'
+        ? 'CoreSpeechKit 麒麟 NPU (中)'
+        : 'CoreSpeechKit 麒麟 NPU (英)';
+
+      const reqId: string = `sreq${this.reqCounter++}`;
+      let gotFirst: boolean = false;
+      let synthSettled: boolean = false;
+
+      const synthDone: Promise<boolean> = new Promise<boolean>((resolve: (ok: boolean) => void) => {
+        const done = (ok: boolean): void => {
+          if (synthSettled) {
+            return;
+          }
+          synthSettled = true;
+          session.endInput();
+          resolve(ok);
+        };
+
+        const listener: textToSpeech.SpeakListener = {
+          onStart: (_id: string, _resp: textToSpeech.StartResponse): void => {},
+          onComplete: (_id: string, _resp: textToSpeech.CompleteResponse): void => {
+            done(gotFirst);
+          },
+          onStop: (_id: string, _resp: textToSpeech.StopResponse): void => {
+            done(gotFirst);
+          },
+          onError: (_id: string, errCode: number, errMsg: string): void => {
+            hilog.warn(DOMAIN, TAG, 'CoreSpeech stream onError %{public}d: %{public}s', errCode, errMsg);
+            done(false);
+          },
+          onData: (_id: string, audioBuf: ArrayBuffer, _resp: textToSpeech.SynthesisResponse): void => {
+            if (audioBuf.byteLength > 0) {
+              const copy: Uint8Array = new Uint8Array(audioBuf.byteLength);
+              copy.set(new Uint8Array(audioBuf));
+              if (!gotFirst) {
+                gotFirst = true;
+                if (onFirstAudioChunk !== undefined) {
+                  onFirstAudioChunk();
+                }
+              }
+              session.pushPcmBytes(copy);
+            }
+          },
+        };
+
+        try {
+          coreEngine.setListener(listener);
+          const speakParams: textToSpeech.SpeakParams = {
+            requestId: reqId,
+            extraParams: {
+              'speed': Math.max(0.5, Math.min(2.0, speed)),
+              'volume': 1,
+              'pitch': 1,
+              'playType': 0,
+              'audioType': 'pcm',
+            },
+          };
+          coreEngine.speak(clean, speakParams);
+        } catch (err) {
+          hilog.warn(DOMAIN, TAG, 'CoreSpeech stream speak exception: %{public}s', JSON.stringify(err));
+          done(false);
+        }
+
+        setTimeout(() => {
+          if (!synthSettled) {
+            done(gotFirst);
+          }
+        }, 6000);
+      });
+
+      const okSynth: boolean = await synthDone;
+      const okPlay: boolean = await session.waitAndRelease();
+      return okSynth && okPlay;
+    }
+
+    // 回退 Kokoro-82M 多语种合成
+    const audioOut: SynthesizedPcmAudio | null = await this.synthesize(clean, targetLang, speed);
+    if (audioOut === null) {
+      return false;
+    }
+    if (onFirstAudioChunk !== undefined) {
+      onFirstAudioChunk();
+    }
+    return routeCtrl.playPcm16ToHeadphone(audioOut.pcm16, audioOut.sampleRate, speed, allowWithoutHeadphone);
   }
 
   private async synthesizeViaCoreSpeech(

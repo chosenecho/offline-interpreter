@@ -41,10 +41,10 @@ foreach ($abi in $Targets) {
     $extraFlags = @()
     switch ($abi) {
         "arm64-v8a" {
-            # Flagship Kirin / ARM64 HarmonyOS 7.0: dotprod + fp16 + KleidiAI
+            # Flagship Kirin / ARM64 HarmonyOS 7.0: -O3 + dotprod + fp16 + KleidiAI (dynamic i8mm/dotprod dispatch)
             $extraFlags += "-DGGML_CPU_KLEIDIAI=ON"
-            $extraFlags += "-DCMAKE_C_FLAGS=-march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
-            $extraFlags += "-DCMAKE_CXX_FLAGS=-march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
+            $extraFlags += "-DCMAKE_C_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
+            $extraFlags += "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
         }
         "x86_64" {
             # Mate 90 Pro x86_64 emulator

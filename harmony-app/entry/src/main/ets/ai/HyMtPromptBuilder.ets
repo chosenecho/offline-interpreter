@@ -15,7 +15,9 @@ function escapeRegExp(raw: string): string {
 }
 
 /**
- * 1:1 对齐 Hy-MT3-1.8B 官方 Prompt 规范与多说话人 2 轮 / 260 字符 / 60 秒上下文滑动窗口。
+ * 固定前缀优先的 Hy-MT3-1.8B Prompt 构造器：
+ * - 将静态翻译指令置顶，配合 C++ 侧 LCP KV Cache 前缀复用实现后续句 0ms 指令重算；
+ * - 实时同传默认保留 1 轮 / 110 字符紧凑上下文（60 秒过期），兼顾代词指代与极速 Prefill。
  */
 export class HyMtPromptBuilder {
   private readonly maxTurns: number;
@@ -23,7 +25,7 @@ export class HyMtPromptBuilder {
   private readonly expireMs: number;
   private history: PromptTurnEntry[] = [];
 
-  constructor(maxTurns: number = 2, maxChars: number = 260, expireMs: number = 60000) {
+  constructor(maxTurns: number = 1, maxChars: number = 110, expireMs: number = 60000) {
     this.maxTurns = maxTurns;
     this.maxChars = maxChars;
     this.expireMs = expireMs;
@@ -35,17 +37,17 @@ export class HyMtPromptBuilder {
     nowMs: number = Date.now(),
     currentSpeakerLabel: string | null = null
   ): string {
-    const bg: string = this.buildBackground(nowMs);
     const src: string = sourceText.trim();
-    if (bg.length > 0) {
-      const speakerHint: string =
-        currentSpeakerLabel !== null && currentSpeakerLabel.trim().length > 0
-          ? `（当前发言：${currentSpeakerLabel.trim()}）`
-          : '';
-      return `【背景信息】\n${bg}\n\n` +
-        `请结合背景信息将以下文本翻译为${targetLang.displayName}${speakerHint}，` +
-        `注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。\n\n` +
-        `【待翻译文本】\n${src}`;
+    const hasSpeaker: boolean = currentSpeakerLabel !== null && currentSpeakerLabel.trim().length > 0;
+    if (hasSpeaker) {
+      const bg: string = this.buildBackground(nowMs);
+      if (bg.length > 0) {
+        const speakerHint: string = `（当前发言：${currentSpeakerLabel!.trim()}）`;
+        return `【背景信息】\n${bg}\n\n` +
+          `请结合背景信息将以下文本翻译为${targetLang.displayName}${speakerHint}，` +
+          `注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。\n\n` +
+          `【待翻译文本】\n${src}`;
+      }
     }
     return this.buildDirectPrompt(src, targetLang);
   }

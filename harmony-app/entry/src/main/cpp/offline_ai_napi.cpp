@@ -93,6 +93,7 @@ struct TranslatorSession {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     const llama_vocab* vocab = nullptr;
+    std::vector<llama_token> last_prompt_tokens;
 #endif
 
     ~TranslatorSession() {
@@ -458,9 +459,59 @@ napi_value InitTranslatorAsync(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+// Extract the longest valid UTF-8 prefix from pending buffer, leaving incomplete trailing bytes
+static std::string take_valid_utf8_prefix(std::string& pending) {
+    if (pending.empty()) {
+        return "";
+    }
+    size_t valid_len = 0;
+    const size_t n = pending.size();
+    while (valid_len < n) {
+        const unsigned char c = static_cast<unsigned char>(pending[valid_len]);
+        size_t need = 1;
+        if ((c & 0x80) == 0) {
+            need = 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            need = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            need = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            need = 4;
+        } else {
+            // Invalid leading byte, skip to avoid stalling
+            valid_len += 1;
+            continue;
+        }
+        if (valid_len + need > n) {
+            break;
+        }
+        valid_len += need;
+    }
+    if (valid_len == 0) {
+        return "";
+    }
+    std::string out = pending.substr(0, valid_len);
+    pending.erase(0, valid_len);
+    return out;
+}
+
+static void CallJsTokenCallback(napi_env env, napi_value js_cb, void* /*context*/, void* data) {
+    auto* piece = static_cast<std::string*>(data);
+    if (env != nullptr && js_cb != nullptr && piece != nullptr && !piece->empty()) {
+        napi_value undefined = nullptr;
+        napi_get_undefined(env, &undefined);
+        napi_value arg = nullptr;
+        napi_create_string_utf8(env, piece->c_str(), piece->size(), &arg);
+        napi_value ret = nullptr;
+        napi_call_function(env, undefined, js_cb, 1, &arg, &ret);
+    }
+    delete piece;
+}
+
 struct TranslateWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
+    napi_threadsafe_function tsfn = nullptr;
     int64_t handle = 0;
     std::string prompt;
     float temperature = 0.0f;
@@ -470,6 +521,7 @@ struct TranslateWork {
     int64_t prefill_ms = 0;
     int64_t decode_ms = 0;
     int64_t prompt_tokens = 0;
+    int64_t cached_tokens = 0;
     int64_t gen_tokens = 0;
     int64_t total_ms = 0;
     std::string backend;
@@ -505,6 +557,9 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
         w->total_ms = res.total_ms;
         w->gen_tokens = res.output_tokens;
         w->decode_ms = std::max<int64_t>(1, res.total_ms);
+        if (w->tsfn != nullptr && !res.text.empty()) {
+            napi_call_threadsafe_function(w->tsfn, new std::string(res.text), napi_tsfn_nonblocking);
+        }
         return;
     }
 
@@ -514,7 +569,6 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
         return;
     }
 
-    llama_memory_clear(llama_get_memory(session->ctx), true);
     const std::string formatted = apply_hymt3_chat_template(session->model, w->prompt);
 
     int32_t n_prompt = -llama_tokenize(
@@ -533,11 +587,35 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
         return;
     }
 
+    // Longest-Common-Prefix (LCP) KV Cache reuse: avoid re-prefilling static prompt prefix
+    llama_memory_t mem = llama_get_memory(session->ctx);
+    size_t n_common = 0;
+    const size_t max_common = std::min(session->last_prompt_tokens.size(), tokens.size());
+    if (max_common > 1) {
+        while (n_common < max_common - 1 && session->last_prompt_tokens[n_common] == tokens[n_common]) {
+            ++n_common;
+        }
+    }
+
+    bool reused_kv = false;
+    if (n_common > 0 && mem != nullptr) {
+        if (llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_common), -1)) {
+            reused_kv = true;
+        }
+    }
+    if (!reused_kv) {
+        n_common = 0;
+        if (mem != nullptr) {
+            llama_memory_clear(mem, true);
+        }
+        session->last_prompt_tokens.clear();
+    }
+
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
     llama_sampler_chain_add(
         smpl,
-        llama_sampler_init_penalties(llama_vocab_n_tokens(session->vocab), 64, 1.05f, 0.0f, 0.0f)
+        llama_sampler_init_penalties(llama_vocab_n_tokens(session->vocab), 32, 1.05f, 0.0f, 0.0f)
     );
     if (w->temperature <= 0.05f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -549,22 +627,44 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+    llama_batch batch = llama_batch_get_one(
+        tokens.data() + n_common,
+        static_cast<int32_t>(tokens.size() - n_common)
+    );
+
+    // If partial-KV prefill fails for any reason, transparently retry with clean KV cache
+    if (llama_decode(session->ctx, batch) != 0) {
+        if (n_common > 0) {
+            n_common = 0;
+            session->last_prompt_tokens.clear();
+            if (mem != nullptr) {
+                llama_memory_clear(mem, true);
+            }
+            batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+            if (llama_decode(session->ctx, batch) != 0) {
+                llama_sampler_free(smpl);
+                w->error = "llama_decode failed";
+                return;
+            }
+        } else {
+            llama_sampler_free(smpl);
+            session->last_prompt_tokens.clear();
+            w->error = "llama_decode failed";
+            return;
+        }
+    }
+
+    const int64_t prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_start
+    ).count();
+
     std::string output;
+    std::string pending_utf8;
     const int limit = w->max_tokens > 0 ? w->max_tokens : 160;
     int n_gen = 0;
-    int64_t prefill_ms = 0;
+    bool decode_ok = true;
 
     for (int i = 0; i < limit; ++i) {
-        if (llama_decode(session->ctx, batch) != 0) {
-            w->error = "llama_decode failed";
-            break;
-        }
-        if (i == 0) {
-            prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t_start
-            ).count();
-        }
         llama_token tok = llama_sampler_sample(smpl, session->ctx, -1);
         if (llama_vocab_is_eog(session->vocab, tok)) {
             break;
@@ -573,9 +673,30 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
         int32_t n = llama_token_to_piece(session->vocab, tok, piece, sizeof(piece), 0, true);
         if (n > 0) {
             output.append(piece, static_cast<size_t>(n));
+            if (w->tsfn != nullptr) {
+                pending_utf8.append(piece, static_cast<size_t>(n));
+                std::string chunk = take_valid_utf8_prefix(pending_utf8);
+                if (!chunk.empty()) {
+                    napi_call_threadsafe_function(w->tsfn, new std::string(std::move(chunk)), napi_tsfn_nonblocking);
+                }
+            }
         }
         n_gen++;
+        if (i + 1 >= limit) {
+            break;
+        }
         batch = llama_batch_get_one(&tok, 1);
+        if (llama_decode(session->ctx, batch) != 0) {
+            decode_ok = false;
+            w->error = "llama_decode failed";
+            break;
+        }
+    }
+
+    if (decode_ok) {
+        session->last_prompt_tokens = std::move(tokens);
+    } else {
+        session->last_prompt_tokens.clear();
     }
 
     const int64_t total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -587,8 +708,16 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
     w->prefill_ms = prefill_ms;
     w->decode_ms = std::max<int64_t>(1, total_ms - prefill_ms);
     w->prompt_tokens = n_prompt;
+    w->cached_tokens = static_cast<int64_t>(n_common);
     w->gen_tokens = n_gen;
     w->total_ms = total_ms;
+    OH_LOG_INFO(LOG_APP,
+        "Hy-MT3 done: prompt=%{public}lld (cached=%{public}lld), gen=%{public}lld, prefill=%{public}lldms, decode=%{public}lldms",
+        static_cast<long long>(w->prompt_tokens),
+        static_cast<long long>(w->cached_tokens),
+        static_cast<long long>(w->gen_tokens),
+        static_cast<long long>(w->prefill_ms),
+        static_cast<long long>(w->decode_ms));
 #else
     w->out_text = "[Hy-MT3 Stub] " + w->prompt;
     w->total_ms = 12;
@@ -599,12 +728,17 @@ void ExecuteTranslate(napi_env /*env*/, void* data) {
 
 void CompleteTranslate(napi_env env, napi_status /*status*/, void* data) {
     auto* w = static_cast<TranslateWork*>(data);
+    if (w->tsfn != nullptr) {
+        napi_release_threadsafe_function(w->tsfn, napi_tsfn_release);
+        w->tsfn = nullptr;
+    }
     napi_value obj = nullptr;
     napi_create_object(env, &obj);
     set_prop_str(env, obj, "text", w->out_text);
     set_prop_i64(env, obj, "prefillMs", w->prefill_ms);
     set_prop_i64(env, obj, "decodeMs", w->decode_ms);
     set_prop_i64(env, obj, "promptTokens", w->prompt_tokens);
+    set_prop_i64(env, obj, "cachedTokens", w->cached_tokens);
     set_prop_i64(env, obj, "genTokens", w->gen_tokens);
     set_prop_i64(env, obj, "totalMs", w->total_ms);
     set_prop_str(env, obj, "backend", w->backend);
@@ -633,6 +767,41 @@ napi_value TranslateAsync(napi_env env, napi_callback_info info) {
     napi_create_promise(env, &w->deferred, &promise);
     napi_value res_name = nullptr;
     napi_create_string_utf8(env, "TranslateWork", NAPI_AUTO_LENGTH, &res_name);
+    napi_create_async_work(env, nullptr, res_name, ExecuteTranslate, CompleteTranslate, w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+napi_value TranslateStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    auto* w = new TranslateWork();
+    if (argc >= 1) napi_get_value_int64(env, args[0], &w->handle);
+    if (argc >= 2) w->prompt = get_napi_string(env, args[1]);
+    if (argc >= 3) {
+        double temp = 0.0;
+        napi_get_value_double(env, args[2], &temp);
+        w->temperature = static_cast<float>(temp);
+    }
+    if (argc >= 4) napi_get_value_int32(env, args[3], &w->max_tokens);
+    if (argc >= 5) {
+        napi_valuetype cb_type = napi_undefined;
+        napi_typeof(env, args[4], &cb_type);
+        if (cb_type == napi_function) {
+            napi_value cb_name = nullptr;
+            napi_create_string_utf8(env, "TranslateTokenCb", NAPI_AUTO_LENGTH, &cb_name);
+            napi_create_threadsafe_function(
+                env, args[4], nullptr, cb_name, 0, 1, nullptr, nullptr, nullptr, CallJsTokenCallback, &w->tsfn
+            );
+        }
+    }
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value res_name = nullptr;
+    napi_create_string_utf8(env, "TranslateStreamWork", NAPI_AUTO_LENGTH, &res_name);
     napi_create_async_work(env, nullptr, res_name, ExecuteTranslate, CompleteTranslate, w, &w->work);
     napi_queue_async_work(env, w->work);
     return promise;
@@ -1118,6 +1287,7 @@ napi_value InitModule(napi_env env, napi_value exports) {
         {"probeNpuHardware", nullptr, ProbeNpuHardware, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"initTranslatorAsync", nullptr, InitTranslatorAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"translateAsync", nullptr, TranslateAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"translateStreamAsync", nullptr, TranslateStreamAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setTranslatorThreads", nullptr, SetTranslatorThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseTranslator", nullptr, ReleaseTranslator, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"initMindSporeSpeakerAsync", nullptr, InitMindSporeSpeakerAsync, nullptr, nullptr, nullptr, napi_default, nullptr},

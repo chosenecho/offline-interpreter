@@ -477,6 +477,67 @@ export class AudioRouteController {
     }
   }
 
+  /**
+   * 创建边收边播的流式 AudioRenderer 会话（CoreSpeechKit onData 首个分片到达即发声，零整句缓冲）
+   */
+  async createStreamingPlayback(
+    sampleRate: number,
+    speed: number = 1.0,
+    allowWithoutHeadphone: boolean = false
+  ): Promise<StreamingAudioSession | null> {
+    this.refreshDevices();
+    if (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected) {
+      return null;
+    }
+    this.playbackAborted = false;
+    const mappedRate: audio.AudioSamplingRate = this.mapSampleRate(sampleRate);
+    const streamInfo: audio.AudioStreamInfo = {
+      samplingRate: mappedRate,
+      channels: audio.AudioChannel.CHANNEL_1,
+      sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+      encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
+    };
+    const rendererInfo: audio.AudioRendererInfo = {
+      usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
+      rendererFlags: 0,
+    };
+    const options: audio.AudioRendererOptions = {
+      streamInfo: streamInfo,
+      rendererInfo: rendererInfo,
+    };
+
+    try {
+      const rend: audio.AudioRenderer = await audio.createAudioRenderer(options);
+      this.renderer = rend;
+      const hpDesc: audio.AudioDeviceDescriptor | null = this.findHeadphoneDescriptor();
+      if (this.deviceEnhanceManager !== null && hpDesc !== null) {
+        try {
+          await this.deviceEnhanceManager.selectOutputDeviceForAudioRenderer(rend, hpDesc);
+        } catch (lockErr) {
+          hilog.warn(DOMAIN, TAG, 'stream selectOutputDevice fallback: %{public}s', JSON.stringify(lockErr));
+        }
+      }
+      const clampedSpeed: number = Math.max(0.5, Math.min(2.0, speed));
+      try {
+        rend.setSpeed(clampedSpeed);
+      } catch (_e) {
+        // ignore if unsupported
+      }
+      return new StreamingAudioSession(
+        rend,
+        () => this.playbackAborted || (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected),
+        () => {
+          if (this.renderer === rend) {
+            this.renderer = null;
+          }
+        }
+      );
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'createStreamingPlayback failed: %{public}s', JSON.stringify(err));
+      return null;
+    }
+  }
+
   private mapSampleRate(sr: number): audio.AudioSamplingRate {
     if (sr >= 44100) {
       return audio.AudioSamplingRate.SAMPLE_RATE_44100;
@@ -488,5 +549,118 @@ export class AudioRouteController {
       return audio.AudioSamplingRate.SAMPLE_RATE_22050;
     }
     return audio.AudioSamplingRate.SAMPLE_RATE_16000;
+  }
+}
+
+export class StreamingAudioSession {
+  private rend: audio.AudioRenderer;
+  private isAbortedFn: () => boolean;
+  private onReleased: () => void;
+  private queue: Uint8Array[] = [];
+  private headOffset: number = 0;
+  private inputEnded: boolean = false;
+  private started: boolean = false;
+  private released: boolean = false;
+  private finishResolve: (() => void) | null = null;
+  private finishedPromise: Promise<void>;
+
+  constructor(rend: audio.AudioRenderer, isAbortedFn: () => boolean, onReleased: () => void) {
+    this.rend = rend;
+    this.isAbortedFn = isAbortedFn;
+    this.onReleased = onReleased;
+    this.finishedPromise = new Promise<void>((resolve: () => void) => {
+      this.finishResolve = resolve;
+    });
+
+    this.rend.on('writeData', (buf: ArrayBuffer): audio.AudioDataCallbackResult => {
+      if (this.isAbortedFn()) {
+        this.markFinished();
+        return audio.AudioDataCallbackResult.INVALID;
+      }
+      const dst: Uint8Array = new Uint8Array(buf);
+      let written: number = 0;
+      while (written < dst.byteLength && this.queue.length > 0) {
+        const head: Uint8Array = this.queue[0];
+        const avail: number = head.byteLength - this.headOffset;
+        const need: number = dst.byteLength - written;
+        const take: number = Math.min(avail, need);
+        dst.set(head.subarray(this.headOffset, this.headOffset + take), written);
+        written += take;
+        this.headOffset += take;
+        if (this.headOffset >= head.byteLength) {
+          this.queue.shift();
+          this.headOffset = 0;
+        }
+      }
+      if (written === 0) {
+        if (this.inputEnded) {
+          this.markFinished();
+          return audio.AudioDataCallbackResult.INVALID;
+        }
+        dst.fill(0);
+        return audio.AudioDataCallbackResult.VALID;
+      }
+      if (written < dst.byteLength) {
+        dst.fill(0, written);
+      }
+      if (this.inputEnded && this.queue.length === 0) {
+        setTimeout(() => {
+          this.markFinished();
+        }, 50);
+      }
+      return audio.AudioDataCallbackResult.VALID;
+    });
+  }
+
+  pushPcmBytes(chunk: Uint8Array): void {
+    if (this.released || chunk.byteLength === 0) {
+      return;
+    }
+    this.queue.push(chunk);
+    if (!this.started) {
+      this.started = true;
+      this.rend.start().catch(() => {
+        this.markFinished();
+      });
+    }
+  }
+
+  endInput(): void {
+    this.inputEnded = true;
+    if (!this.started) {
+      this.markFinished();
+    }
+  }
+
+  private markFinished(): void {
+    if (this.finishResolve !== null) {
+      const r: () => void = this.finishResolve;
+      this.finishResolve = null;
+      r();
+    }
+  }
+
+  async waitAndRelease(): Promise<boolean> {
+    await this.finishedPromise;
+    await this.release();
+    return !this.isAbortedFn();
+  }
+
+  async release(): Promise<void> {
+    if (this.released) {
+      return;
+    }
+    this.released = true;
+    this.markFinished();
+    try {
+      this.rend.off('writeData');
+      if (this.started) {
+        await this.rend.stop();
+      }
+      await this.rend.release();
+    } catch (_e) {
+      // ignore
+    }
+    this.onReleased();
   }
 }

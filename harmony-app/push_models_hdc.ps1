@@ -25,7 +25,8 @@ $mappings = @(
     @{ Local = "sensevoice-small\model.int8.onnx"; Remote = "sensevoice-small/model.int8.onnx" },
     @{ Local = "sensevoice-small\tokens.txt"; Remote = "sensevoice-small/tokens.txt" },
     @{ Local = "campp\3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"; Remote = "campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx" },
-    @{ Local = "hy-mt3-1.8b\Hy-MT3-1.8B-imatrix-IQ2_M.gguf"; Remote = "hy-mt3-1.8b/Hy-MT3-1.8B-imatrix-IQ2_M.gguf" }
+    @{ Local = "hy-mt3-1.8b\Hy-MT3-1.8B-Q4_0.gguf"; Remote = "hy-mt3-1.8b/Hy-MT3-1.8B-Q4_0.gguf" },
+    @{ Local = "hy-mt3-1.8b\Hy-MT3-1.8B-Q4_K_M.gguf"; Remote = "hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf" }
 )
 
 foreach ($m in $mappings) {
