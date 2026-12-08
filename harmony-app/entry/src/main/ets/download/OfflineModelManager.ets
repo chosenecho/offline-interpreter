@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
+import { BusinessError, request } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ModelDownloadStatus,
@@ -15,11 +15,9 @@ const MS_BASE: string = 'https://www.modelscope.cn/models';
 export type ModelStatusChangeListener = (states: Map<string, ModelDownloadStatus>) => void;
 
 /**
- * 鸿蒙版离线模型管理中心（瘦身至 ~924 MB 首次必装）：
- * - 必装 4 套件：Silero-VAD (2 MB) + SenseVoice-Small INT8 (229 MB) + 3D-Speaker CAM++ (27 MB) + Hy-MT3-1.8B IQ2_M (666 MB)
- * - 中/英文播报直调系统内置 @kit.CoreSpeechKit 离线 NPU TTS（零额外下载）
- * - 可选按需下载：Kokoro-82M INT8 多语种端侧 TTS（约 160 MB，日/韩语种或自定义备选）
- * - 自动检测同目录 NPU 转换权重（*.ms MindSpore NNRt 与 hy-mt3-1.8b/cann/context.json CANN LLM）
+ * 精简版离线模型资产管理（v2.0）：
+ * - 清单收敛为确定性主力模型（移除 MindSpore .ms / CANN LLM / IQ2_M / 4 档分桶 .omc 历史分支）；
+ * - 大文件应用内下载改用鸿蒙原生 @kit.BasicServicesKit request.agent（支持后台与断点续传）。
  */
 export class OfflineModelManager {
   private context: common.UIAbilityContext | null = null;
@@ -31,8 +29,8 @@ export class OfflineModelManager {
     {
       kind: 'SILERO_VAD',
       id: 'silero_vad_v5',
-      name: 'Silero-VAD v5（整句端点检测）',
-      description: '必选 · 尾静音 ≥ 450ms 低延迟整句切分',
+      name: '人声检测',
+      description: '自动识别什么时候开始说话、什么时候停顿',
       sizeMb: 2,
       required: true,
       files: [
@@ -43,28 +41,42 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'SENSE_VOICE_ASR',
-      id: 'sensevoice_small_int8',
-      name: '阿里 SenseVoice-Small (INT8)',
-      description: '必选 · 中/英/日/韩/粤 多语种识别（存在 .ms 时自动走麒麟 NNRt NPU）',
-      sizeMb: 229,
+      kind: 'SPEAKER_SEGMENTATION',
+      id: 'speaker_segmentation',
+      name: '多人抢话增强',
+      description: '多人连续发言或插话时，更准确区分谁说了哪句',
+      sizeMb: 6,
+      required: false,
+      files: [
+        {
+          url: `${MS_BASE}/pengzhendong/sherpa-onnx-reverb-diarization-v1/resolve/master/model.onnx`,
+          relativePath: 'speaker-segmentation/reverb_diarization_v1.onnx',
+        },
+      ],
+    },
+    {
+      kind: 'FUN_ASR_MLT_NANO',
+      id: 'funasr_mlt_nano_2512',
+      name: '多语种听写',
+      description: '将现场语音离线识别为文字（中/英/日/韩/粤）',
+      sizeMb: 995,
       required: true,
       files: [
         {
-          url: `${MS_BASE}/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx`,
-          relativePath: 'sensevoice-small/model.int8.onnx',
+          url: '',
+          relativePath: 'funasr-mlt-nano/encoder_adaptor.int8.onnx',
         },
         {
-          url: `${MS_BASE}/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/tokens.txt`,
-          relativePath: 'sensevoice-small/tokens.txt',
+          url: '',
+          relativePath: 'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
         },
       ],
     },
     {
       kind: 'CAMPP_SPEAKER',
       id: 'campp_3dspeaker',
-      name: '阿里 3D-Speaker CAM++（声纹与多人聚类）',
-      description: '必选 · 5 秒本人过滤 + 2~6 人自动聚类（存在 .ms 时自动走麒麟 NNRt NPU）',
+      name: '声音识别',
+      description: '识别你自己的声音，并在多人讨论时区分不同发言人',
       sizeMb: 27,
       required: true,
       files: [
@@ -77,8 +89,8 @@ export class OfflineModelManager {
     {
       kind: 'HY_MT3_TRANSLATOR',
       id: 'hy_mt3_1_8b_q4_k_m',
-      name: 'Hy-MT3-1.8B (Q4_K_M · KleidiAI 加速)',
-      description: '必选 · 4-bit 专精翻译，原生激活 ARM64 KleidiAI 硬件矩阵加速',
+      name: '离线翻译引擎',
+      description: '将识别出的语音实时翻译为你选择的目标语言',
       sizeMb: 1286,
       required: true,
       files: [
@@ -91,21 +103,21 @@ export class OfflineModelManager {
     {
       kind: 'KOKORO_MULTILINGUAL_TTS',
       id: 'kokoro_multilingual_tts',
-      name: 'Kokoro-82M 多语种 TTS（日/韩按需）',
-      description: '可选 · 中/英已直调系统 CoreSpeechKit NPU 零下载；仅日/韩播报需下载',
+      name: '日/韩/粤语音播报包',
+      description: '中英文已自带播报；如需播报日/韩/粤语可下载',
       sizeMb: 160,
       required: false,
       files: [
         {
-          url: `${MS_BASE}/k2-fsa/kokoro-multi-lang-v1_0/resolve/master/model.int8.onnx`,
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/model.int8.onnx`,
           relativePath: 'kokoro-tts/model.int8.onnx',
         },
         {
-          url: `${MS_BASE}/k2-fsa/kokoro-multi-lang-v1_0/resolve/master/voices.bin`,
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/voices.bin`,
           relativePath: 'kokoro-tts/voices.bin',
         },
         {
-          url: `${MS_BASE}/k2-fsa/kokoro-multi-lang-v1_0/resolve/master/tokens.txt`,
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/tokens.txt`,
           relativePath: 'kokoro-tts/tokens.txt',
         },
       ],
@@ -133,42 +145,16 @@ export class OfflineModelManager {
     }
     const full: string = this.filePath(relativePath);
     try {
-      if (!fileIo.accessSync(full)) {
-        return false;
-      }
-      const st: fileIo.Stat = fileIo.statSync(full);
-      return st.size > 0;
+      return fileIo.accessSync(full) && fileIo.statSync(full).size > 0;
     } catch (_e) {
       return false;
     }
   }
 
-  getCamppMindSporePath(): string | null {
-    const rel: string = 'campp/campplus.ms';
-    return this.hasFile(rel) ? this.filePath(rel) : null;
-  }
-
-  getSenseVoiceMindSporePath(): string | null {
-    const rel: string = 'sensevoice-small/sensevoice.ms';
-    return this.hasFile(rel) ? this.filePath(rel) : null;
-  }
-
-  getCannLlmConfigDir(): string {
-    const dirRel: string = 'hy-mt3-1.8b/cann';
-    if (this.hasFile(`${dirRel}/context.json`) && this.hasFile(`${dirRel}/executor.json`)) {
-      return this.filePath(dirRel);
-    }
-    return '';
-  }
-
-  /**
-   * 优先选择支持 ARM64 KleidiAI 硬件加速的 4-bit 权重（Q4_0 > Q4_K_M > IQ2_M）
-   */
-  getBestTranslatorGgufPath(): string | null {
+  getSegmenterOnnxPath(): string | null {
     const candidates: string[] = [
-      'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_0.gguf',
-      'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf',
-      'hy-mt3-1.8b/Hy-MT3-1.8B-imatrix-IQ2_M.gguf',
+      'speaker-segmentation/reverb_diarization_v1.onnx',
+      'speaker-segmentation/pyannote_segmentation_3_0.onnx',
     ];
     for (let i = 0; i < candidates.length; i++) {
       if (this.hasFile(candidates[i])) {
@@ -176,6 +162,51 @@ export class OfflineModelManager {
       }
     }
     return null;
+  }
+
+  getFunAsrEncoderOnnxPath(): string | null {
+    const candidates: string[] = [
+      'funasr-mlt-nano/encoder_adaptor.int8.onnx',
+      'funasr-mlt-nano/encoder_adaptor.onnx',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
+  getFunAsrLlmGgufPath(): string | null {
+    const candidates: string[] = [
+      'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
+      'funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
+  getCamppOmcPath(): string | null {
+    const rel: string = 'campp/campplus_3s.omc';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getCamppOnnxPath(): string | null {
+    const rel: string = 'campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getCamppCacheDir(): string {
+    return this.filePath('campp/omc_cache');
+  }
+
+  getTranslatorGgufPath(): string | null {
+    const rel: string = 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
   }
 
   addListener(cb: ModelStatusChangeListener): void {
@@ -186,10 +217,17 @@ export class OfflineModelManager {
   refreshStates(): void {
     for (let i = 0; i < this.catalog.length; i++) {
       const spec: OfflineModelCatalogItem = this.catalog[i];
-      let ready: boolean = true;
-      if (spec.kind === 'HY_MT3_TRANSLATOR') {
-        ready = this.getBestTranslatorGgufPath() !== null || this.getCannLlmConfigDir().length > 0;
+      let ready: boolean = false;
+      if (spec.kind === 'SPEAKER_SEGMENTATION') {
+        ready = this.getSegmenterOnnxPath() !== null;
+      } else if (spec.kind === 'FUN_ASR_MLT_NANO') {
+        ready = this.getFunAsrEncoderOnnxPath() !== null && this.getFunAsrLlmGgufPath() !== null;
+      } else if (spec.kind === 'CAMPP_SPEAKER') {
+        ready = this.getCamppOmcPath() !== null || this.getCamppOnnxPath() !== null;
+      } else if (spec.kind === 'HY_MT3_TRANSLATOR') {
+        ready = this.getTranslatorGgufPath() !== null;
       } else {
+        ready = true;
         for (let j = 0; j < spec.files.length; j++) {
           if (!this.hasFile(spec.files[j].relativePath)) {
             ready = false;
@@ -287,11 +325,19 @@ export class OfflineModelManager {
           });
           continue;
         }
+        if (item.url.trim().length === 0) {
+          this.setStatus(spec.id, {
+            status: 'ERROR',
+            progress: 0,
+            errorMessage: '请运行 push_models_hdc.ps1 推送至设备沙箱',
+          });
+          return false;
+        }
         const targetPath: string = this.filePath(item.relativePath);
         const parentDir: string = targetPath.substring(0, targetPath.lastIndexOf('/'));
         this.ensureDir(parentDir);
 
-        await this.downloadSingleFile(item.url, targetPath, (fileProg: number) => {
+        await this.downloadViaRequestAgent(item.url, targetPath, `${spec.id}_${idx}`, (fileProg: number) => {
           const overall: number = Math.min(1.0, Math.max(0.0, (idx + fileProg) / totalFiles));
           this.setStatus(spec.id, {
             status: 'DOWNLOADING',
@@ -324,140 +370,122 @@ export class OfflineModelManager {
     this.setStatus(spec.id, { status: 'NOT_DOWNLOADED', progress: 0, errorMessage: '' });
   }
 
-  private async downloadSingleFile(
+  /**
+   * 鸿蒙原生 request.agent 大文件下载（支持断点续传与后台下载，完成后移动至沙箱模型目录）。
+   */
+  private async downloadViaRequestAgent(
     url: string,
     targetPath: string,
+    taskTag: string,
     onProgress: (p: number) => void
   ): Promise<void> {
     if (this.context === null) {
       throw new Error('Context not initialized');
     }
-    const partPath: string = `${targetPath}.part`;
-    try {
-      if (fileIo.accessSync(partPath)) {
-        fileIo.unlinkSync(partPath);
-      }
-    } catch (_e) {
-      // ignore
-    }
+    const ctx: common.UIAbilityContext = this.context;
+    const tempFileName: string = `${taskTag}_${Date.now()}.dl`;
+    const cacheTempPath: string = `${ctx.cacheDir}/${tempFileName}`;
 
-    const req: http.HttpRequest = http.createHttp();
-    let outFile: fileIo.File | null = null;
-    let writeErrorMsg: string = '';
-    let totalWritten: number = 0;
+    const config: request.agent.Config = {
+      action: request.agent.Action.DOWNLOAD,
+      url: url,
+      title: `download_${taskTag}`,
+      saveas: tempFileName,
+      overwrite: true,
+      gauge: true,
+      network: request.agent.Network.ANY,
+      retry: true,
+      redirect: true,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (HarmonyOS; Mobile)',
+      },
+    };
 
-    try {
-      outFile = fileIo.openSync(
-        partPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
-      req.on('dataReceive', (chunk: ArrayBuffer) => {
-        if (writeErrorMsg.length > 0 || outFile === null || chunk.byteLength === 0) {
-          return;
-        }
+    const task: request.agent.Task = await request.agent.create(ctx, config);
+    await new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
+      let settled: boolean = false;
+      const cleanup = (): void => {
         try {
-          fileIo.writeSync(outFile.fd, chunk);
-          totalWritten += chunk.byteLength;
-        } catch (err) {
-          writeErrorMsg = `写入本地模型失败: ${JSON.stringify(err)}`;
-        }
-      });
-      req.on('dataReceiveProgress', (info: http.DataReceiveProgressInfo) => {
-        if (info.totalSize > 0) {
-          onProgress(Math.min(0.99, info.receiveSize / info.totalSize));
-        }
-      });
-
-      const respCode: number = await req.requestInStream(url, {
-        method: http.RequestMethod.GET,
-        connectTimeout: 30000,
-        readTimeout: 180000,
-        header: {
-          'User-Agent': 'OfflineInterpreter-HarmonyOS/1.0',
-        },
-      });
-
-      if (writeErrorMsg.length > 0) {
-        throw new Error(writeErrorMsg);
-      }
-      if (respCode < 200 || respCode >= 300) {
-        throw new Error(`下载失败 (HTTP ${respCode})`);
-      }
-      if (totalWritten <= 0) {
-        throw new Error('下载内容为空');
-      }
-
-      fileIo.closeSync(outFile);
-      outFile = null;
-
-      try {
-        if (fileIo.accessSync(targetPath)) {
-          fileIo.unlinkSync(targetPath);
-        }
-      } catch (_e) {
-        // ignore
-      }
-      fileIo.renameSync(partPath, targetPath);
-      onProgress(1.0);
-    } catch (err) {
-      if (outFile !== null) {
-        try {
-          fileIo.closeSync(outFile);
+          request.agent.remove(task.tid);
         } catch (_e) {
           // ignore
         }
-      }
-      try {
-        if (fileIo.accessSync(partPath)) {
-          fileIo.unlinkSync(partPath);
+      };
+
+      task.on('progress', (prog: request.agent.Progress) => {
+        const totalSize: number = prog.sizes.length > 0 ? prog.sizes[0] : -1;
+        if (totalSize > 0) {
+          onProgress(Math.min(0.99, prog.processed / totalSize));
         }
-      } catch (_e) {
-        // ignore
-      }
-      if (err instanceof Error) {
-        throw err;
-      }
-      throw new Error(`下载异常: ${JSON.stringify(err)}`);
-    } finally {
-      try {
-        req.off('dataReceive');
-        req.off('dataReceiveProgress');
-        req.destroy();
-      } catch (_e) {
-        // ignore
-      }
-    }
+      });
+
+      task.on('completed', (_prog: request.agent.Progress) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        try {
+          if (fileIo.accessSync(targetPath)) {
+            fileIo.unlinkSync(targetPath);
+          }
+          fileIo.moveFileSync(cacheTempPath, targetPath);
+          onProgress(1.0);
+          resolve();
+        } catch (moveErr) {
+          reject(new Error(`Move downloaded model failed: ${JSON.stringify(moveErr)}`));
+        }
+      });
+
+      task.on('failed', (prog: request.agent.Progress) => {
+        if (settled || prog.state === request.agent.State.RETRYING) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(new Error(`Download failed (state=${prog.state})`));
+      });
+
+      task.start((err: BusinessError) => {
+        if (err && !settled) {
+          settled = true;
+          cleanup();
+          reject(new Error(`Download start error: ${err.code} ${err.message}`));
+        }
+      });
+    });
   }
 
-  private ensureDir(dirPath: string): void {
-    if (dirPath.length === 0) {
-      return;
-    }
-    const parts: string[] = dirPath.split('/');
-    let cur: string = '';
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].length === 0) {
-        continue;
-      }
-      cur += '/' + parts[i];
-      try {
-        if (!fileIo.accessSync(cur)) {
-          fileIo.mkdirSync(cur);
-        }
-      } catch (_e) {
-        // ignore existing dir races
-      }
-    }
-  }
-
-  private setStatus(id: string, st: ModelDownloadStatus): void {
-    this.states.set(id, st);
+  private setStatus(modelId: string, st: ModelDownloadStatus): void {
+    this.states.set(modelId, st);
     this.notify();
   }
 
   private notify(): void {
     for (let i = 0; i < this.listeners.length; i++) {
       this.listeners[i](this.states);
+    }
+  }
+
+  private ensureDir(path: string): void {
+    if (path.length === 0) {
+      return;
+    }
+    const parts: string[] = path.split('/');
+    let acc: string = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].length === 0) {
+        acc += '/';
+        continue;
+      }
+      acc = acc.endsWith('/') ? `${acc}${parts[i]}` : `${acc}/${parts[i]}`;
+      try {
+        if (!fileIo.accessSync(acc)) {
+          fileIo.mkdirSync(acc);
+        }
+      } catch (_e) {
+        // ignore existing intermediate path
+      }
     }
   }
 }

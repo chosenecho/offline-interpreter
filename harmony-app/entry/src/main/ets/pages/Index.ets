@@ -1,14 +1,10 @@
 import { HdsNavDestination, HdsNavigation } from '@kit.UIDesignKit';
-import { MainInterpreterContent } from '../ui/MainInterpreterContent';
-import {
-  DiagnosticsPageView,
-  ModelManagerPageView,
-  SettingsHomeView,
-} from '../ui/SettingsPanelViews';
+import { InterpreterWorkspace } from '../ui/InterpreterWorkspace';
+import { ModelManagerPageView } from '../ui/ModelManagerPageView';
+import { SettingsPageView } from '../ui/SettingsPageView';
 
 const ROUTE_SETTINGS: string = 'settings';
 const ROUTE_MODELS: string = 'models';
-const ROUTE_DIAGNOSTICS: string = 'diagnostics';
 
 @Entry
 @ComponentV2
@@ -27,12 +23,9 @@ struct Index {
   private buildNavDestination(name: string): void {
     if (name === ROUTE_SETTINGS) {
       HdsNavDestination() {
-        SettingsHomeView({
+        SettingsPageView({
           onOpenModels: (): void => {
             this.openRoute(ROUTE_MODELS);
-          },
-          onOpenDiagnostics: (): void => {
-            this.openRoute(ROUTE_DIAGNOSTICS);
           },
         })
       }
@@ -48,17 +41,7 @@ struct Index {
       }
       .titleBar({
         content: {
-          title: { mainTitle: '离线模型包' },
-        },
-      })
-      .backgroundColor($r('app.color.canvas_bg'))
-    } else if (name === ROUTE_DIAGNOSTICS) {
-      HdsNavDestination() {
-        DiagnosticsPageView()
-      }
-      .titleBar({
-        content: {
-          title: { mainTitle: '实验室与硬件诊断' },
+          title: { mainTitle: '离线语音与翻译包' },
         },
       })
       .backgroundColor($r('app.color.canvas_bg'))
@@ -67,7 +50,7 @@ struct Index {
 
   build() {
     HdsNavigation(this.navStack) {
-      MainInterpreterContent({
+      InterpreterWorkspace({
         onOpenSettings: (): void => {
           this.openRoute(ROUTE_SETTINGS);
         },

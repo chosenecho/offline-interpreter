@@ -1,17 +1,57 @@
-export interface NpuDeviceEntry {
-  deviceId: number;
-  deviceName: string;
-  deviceType: string;
+export interface NativeSegmenterInitResult {
+  handle: number;
+  backend: string;
+  errorMessage: string;
 }
 
-export interface NpuHardwareProbeResult {
-  arch: string;
-  cpuFeatures: string;
-  hasNnrtAccelerator: boolean;
-  nnrtDevices: NpuDeviceEntry[];
-  hasCannLlmLibrary: boolean;
-  hasMindSporeNdk: boolean;
-  llamaBackendLabel: string;
+export interface NativeLocalTurnSegment {
+  startSample: number;
+  endSample: number;
+  frameHopSamples: number;
+  localSpeaker: number;
+  cleanDurationSec: number;
+  overlapRatio: number;
+  cleanMask: Uint8Array;
+}
+
+export interface NativeSegmentTurnsResult {
+  turns: NativeLocalTurnSegment[];
+  cutSample: number;
+  latencyMs: number;
+  errorMessage: string;
+}
+
+export interface NativeFunAsrInitResult {
+  handle: number;
+  encoderBackend: string;
+  llmBackend: string;
+  errorMessage: string;
+}
+
+export interface NativeFunAsrResult {
+  text: string;
+  encoderMs: number;
+  decodeMs: number;
+  genTokens: number;
+  latencyMs: number;
+  backend: string;
+  errorMessage: string;
+}
+
+export interface NativeSpeakerInitResult {
+  handle: number;
+  backend: string;
+  deviceName: string;
+  errorMessage: string;
+}
+
+export interface NativeSpeakerEmbeddingResult {
+  embedding: Float32Array;
+  cleanDurationSec: number;
+  lowQuality: boolean;
+  latencyMs: number;
+  backend: string;
+  errorMessage: string;
 }
 
 export interface NativeTranslatorInitResult {
@@ -25,91 +65,75 @@ export interface NativeTranslateResult {
   prefillMs: number;
   decodeMs: number;
   promptTokens: number;
-  cachedTokens?: number;
+  cachedTokens: number;
   genTokens: number;
   totalMs: number;
   backend: string;
   errorMessage: string;
 }
 
-export interface NativeMindSporeInitResult {
-  handle: number;
-  backend: string;
-  deviceName: string;
-  errorMessage: string;
-}
+export const initSegmenterAsync: (
+  onnxPath: string,
+  numThreads: number
+) => Promise<NativeSegmenterInitResult>;
 
-export interface NativeEmbeddingResult {
-  embedding: Float32Array;
-  latencyMs: number;
-  backend: string;
-  errorMessage: string;
-}
+export const segmentTurnsAsync: (
+  handle: number,
+  samples: Float32Array,
+  sampleRate: number,
+  streamingProbe: boolean
+) => Promise<NativeSegmentTurnsResult>;
 
-export interface NativeAsrResult {
-  text: string;
-  detectedLang: string;
-  latencyMs: number;
-  backend: string;
-  errorMessage: string;
-}
+export const releaseSegmenter: (handle: number) => void;
 
-export const probeNpuHardware: () => NpuHardwareProbeResult;
+export const initFunAsrAsync: (
+  encoderOnnxPath: string,
+  llmGgufPath: string,
+  decodeThreads: number,
+  prefillThreads: number
+) => Promise<NativeFunAsrInitResult>;
+
+export const recognizeFunAsrStreamAsync: (
+  handle: number,
+  samples: Float32Array,
+  lockedLang: string,
+  hotwordsCsv: string,
+  useItn: boolean,
+  onToken?: (piece: string) => void
+) => Promise<NativeFunAsrResult>;
+
+export const releaseFunAsr: (handle: number) => void;
+
+export const initSpeakerAsync: (
+  modelPath: string,
+  cacheDir: string,
+  useNpu: boolean,
+  numThreads: number
+) => Promise<NativeSpeakerInitResult>;
+
+export const extractSpeakerMaskedAsync: (
+  handle: number,
+  samples: Float32Array,
+  cleanMask: Uint8Array,
+  frameHopSamples: number,
+  sampleRate: number
+) => Promise<NativeSpeakerEmbeddingResult>;
+
+export const releaseSpeaker: (handle: number) => void;
 
 export const initTranslatorAsync: (
-  modelPath: string,
+  ggufPath: string,
   decodeThreads: number,
   prefillThreads: number,
-  contextLen: number,
-  cannConfigDir: string
+  contextLen: number
 ) => Promise<NativeTranslatorInitResult>;
-
-export const translateAsync: (
-  handle: number,
-  prompt: string,
-  temperature: number,
-  maxTokens: number
-) => Promise<NativeTranslateResult>;
 
 export const translateStreamAsync: (
   handle: number,
   prompt: string,
   temperature: number,
   maxTokens: number,
-  onToken: (piece: string) => void
+  onToken?: (piece: string) => void
 ) => Promise<NativeTranslateResult>;
 
-export const setTranslatorThreads: (
-  handle: number,
-  decodeThreads: number,
-  prefillThreads: number
-) => boolean;
-
 export const releaseTranslator: (handle: number) => void;
-
-export const initMindSporeSpeakerAsync: (
-  msModelPath: string,
-  perfMode: number
-) => Promise<NativeMindSporeInitResult>;
-
-export const extractSpeakerEmbeddingAsync: (
-  handle: number,
-  samples: Float32Array,
-  sampleRate: number
-) => Promise<NativeEmbeddingResult>;
-
-export const initMindSporeAsrAsync: (
-  msModelPath: string,
-  tokensPath: string,
-  perfMode: number
-) => Promise<NativeMindSporeInitResult>;
-
-export const recognizeAsrAsync: (
-  handle: number,
-  samples: Float32Array,
-  sampleRate: number
-) => Promise<NativeAsrResult>;
-
-export const setMindSporePerfMode: (handle: number, perfMode: number) => boolean;
-
-export const releaseMindSporeModel: (handle: number) => void;

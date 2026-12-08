@@ -7,7 +7,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(ENABLE_LLAMA_CPP "Link llama.cpp statically into liboffline_ai_napi.so" ON)
 set(LLAMA_CPP_DIR "" CACHE PATH "Path to llama.cpp source directory")
 
-add_library(offline_ai_napi SHARED offline_ai_napi.cpp)
+add_library(offline_ai_napi SHARED
+    napi_bridge.cpp
+    segmenter_engine.cpp
+    funasr_engine.cpp
+    campp_engine.cpp
+    translator_engine.cpp
+)
+target_include_directories(offline_ai_napi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(ENABLE_LLAMA_CPP AND EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -34,7 +41,5 @@ endif()
 
 target_link_libraries(offline_ai_napi PRIVATE
     ace_napi.z
-    hilog_ndk.z
-    mindspore_lite_ndk
     dl
 )

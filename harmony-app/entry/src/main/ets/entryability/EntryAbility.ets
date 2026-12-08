@@ -13,12 +13,10 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to set colorMode: %{public}s', JSON.stringify(err));
     }
-    hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
   }
 
   onDestroy(): void {
     interpreterStore.dispose();
-    hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -33,22 +31,12 @@ export default class EntryAbility extends UIAbility {
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'Failed to load pages/Index: %{public}s', JSON.stringify(err));
-        return;
       }
-      hilog.info(DOMAIN, TAG, 'Loaded pages/Index successfully');
     });
-  }
-
-  onWindowStageDestroy(): void {
-    hilog.info(DOMAIN, TAG, 'EntryAbility onWindowStageDestroy');
   }
 
   onForeground(): void {
     interpreterStore.checkMicPermission();
-    interpreterStore.refreshNpuProbe();
-  }
-
-  onBackground(): void {
-    hilog.info(DOMAIN, TAG, 'EntryAbility onBackground');
+    interpreterStore.refreshRouteInfo();
   }
 }

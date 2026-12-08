@@ -1,44 +1,40 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   AsrRecognizedOutput,
-  BenchmarkReportData,
   LanguageOption,
-  PipelinePerfStats,
+  LocalTurnSegmentItem,
   SensitivityConfig,
   SessionSpeakerItem,
+  SourceLangLockCode,
   SpeakerDecisionResult,
+  SpeakerExtractOutput,
   SpeechSpeedConfig,
-  StageLatencyInfo,
   SubtitleRecord,
   ThermalTier,
   TranslationMetricStats,
 } from '../model/InterpreterModels';
 import { AudioRouteController } from '../system/AudioRouteController';
-import { ClauseSplitter } from './ClauseSplitter';
-import { HybridNpuTtsEngine, SynthesizedPcmAudio } from './CoreSpeechNpuTts';
 import {
   AsrEngineAdapter,
+  SegmenterEngineAdapter,
+  SegmenterOutput,
   SpeakerEngineAdapter,
   TranslatorEngineAdapter,
-  VadEngineAdapter,
-} from './NativeAiEngines';
-import { ClusterSnapshotState, OnlineSpeakerClusterer } from './OnlineSpeakerClusterer';
-import { SpeakerDecisionEngine } from './SpeakerDecisionEngine';
+  VadWatchdogAdapter,
+  WatchdogTickResult,
+} from './AiEngines';
+import { ClauseSplitter } from './ClauseSplitter';
+import { ClusterMergeEvent, ClusterSnapshotState, SpeakerAssignOutcome, SpeakerTracker } from './SpeakerTracker';
+import { TtsEngine } from './TtsEngine';
 
 const DOMAIN: number = 0x3212;
 const TAG: string = 'InterpretPipeline';
-const VAD_TAIL_SILENCE_MS: number = 450;
 const BACKPRESSURE_DROP_MS: number = 10000;
-const MAX_PERF_SAMPLES: number = 50;
+const MAX_SEGMENT_QUEUE: number = 6;
 
 export interface SessionClearSnapshot {
   subtitles: SubtitleRecord[];
   clusterSnapshot: ClusterSnapshotState;
-}
-
-interface QueuedSegmentItem {
-  samples: Float32Array;
-  enqueuedAtMs: number;
 }
 
 interface PlaybackQueueItem {
@@ -46,78 +42,76 @@ interface PlaybackQueueItem {
   text: string;
   lang: LanguageOption;
   enqueuedAtMs: number;
-  isFirstClause: boolean;
-}
-
-interface PerfHistoryEntry {
-  itemId: number;
-  breakdown: StageLatencyInfo;
 }
 
 export interface PipelineCallbacks {
   onSubtitlesChanged: (items: SubtitleRecord[]) => void;
   onSpeakersChanged: (profiles: SessionSpeakerItem[]) => void;
-  onPerfChanged: (summary: PipelinePerfStats) => void;
   onBackpressureChanged: (warning: boolean) => void;
   onAudioLevelChanged: (level: number) => void;
   onPlayingSubtitleChanged: (itemId: number | null) => void;
 }
 
 /**
- * 全离线端侧同声传译主调度器（1:1 对齐 Android v2.1）：
- * - Built-in MIC (单流硬锁) -> Silero-VAD (800ms / 15s)
- * - 并行：SenseVoice-Small (NNRt/sherpa) + CAM++ (NNRt/sherpa)
- * - 串行保序：Hy-MT3-1.8B (CANN/KleidiAI) -> 按子句切分 -> CoreSpeechKit NPU / Kokoro -> A2DP 耳机
- * - 完整 6 阶段耗时打点与背压保护
+ * 精简版 v2.0 端侧离线同声传译主调度器：
+ * - 看门狗 VAD + 10s 滚动缓冲 -> 无状态局部神经分割（尾静音全量切 / 3.5s+ 周期抢切）
+ * - 真并行：Fun-ASR-MLT-Nano 识别 ∥ 掩码提纯麒麟 NPU CAM++ 声纹
+ * - 双轨说话人跟踪（本人双语锚点过滤 + 快轨在线归属 + 慢轨后台 AHC 重聚 + 同说话人碎片续接）
+ * - Hy-MT3 流式翻译（单/多人均命中 LCP KV-Cache 复用）+ 边译边播
  */
 export class InterpretationPipeline {
   private routeCtrl: AudioRouteController;
-  private vadEngine: VadEngineAdapter;
+  private vadWatchdog: VadWatchdogAdapter;
+  private segmenter: SegmenterEngineAdapter;
   private asrEngine: AsrEngineAdapter;
   private speakerEngine: SpeakerEngineAdapter;
   private translatorEngine: TranslatorEngineAdapter;
-  private ttsEngine: HybridNpuTtsEngine;
+  private ttsEngine: TtsEngine;
   private callbacks: PipelineCallbacks;
 
-  private clusterer: OnlineSpeakerClusterer = new OnlineSpeakerClusterer();
+  private speakerTracker: SpeakerTracker = new SpeakerTracker();
   private subtitles: SubtitleRecord[] = [];
-  private perfHistory: PerfHistoryEntry[] = [];
   private idCounter: number = 1;
 
   private running: boolean = false;
   private paused: boolean = false;
   private muted: boolean = false;
-  private allowSpeakerPlayback: boolean = false;
   private thermalTier: ThermalTier = 'NORMAL';
   private multiSpeakerEnabled: boolean = true;
   private voiceprintEnabled: boolean = true;
-  private selfVoiceprint: Float32Array | null = null;
+  private selfAnchors: Float32Array[] = [];
   private targetLang: LanguageOption;
+  private lockedSourceLang: SourceLangLockCode = 'auto';
+  private hotwordsCsv: string = '';
   private sensitivity: SensitivityConfig;
   private speechSpeed: SpeechSpeedConfig;
+
   private smoothedLevel: number = 0;
   private lastLevelEmitMs: number = 0;
+  private probeInFlight: boolean = false;
+  private lastTurnEndMs: number = 0;
 
-  private segmentQueue: QueuedSegmentItem[] = [];
+  private segmentQueue: LocalTurnSegmentItem[] = [];
   private processingSegments: boolean = false;
   private playbackQueue: PlaybackQueueItem[] = [];
   private playingAudio: boolean = false;
-  private pendingTtsMetrics: Map<number, [number, number]> = new Map<number, [number, number]>();
 
   constructor(
     routeCtrl: AudioRouteController,
-    vadEngine: VadEngineAdapter,
+    vadWatchdog: VadWatchdogAdapter,
+    segmenter: SegmenterEngineAdapter,
     asrEngine: AsrEngineAdapter,
     speakerEngine: SpeakerEngineAdapter,
     translatorEngine: TranslatorEngineAdapter,
-    ttsEngine: HybridNpuTtsEngine,
+    ttsEngine: TtsEngine,
     initLang: LanguageOption,
     initSens: SensitivityConfig,
     initSpeed: SpeechSpeedConfig,
     callbacks: PipelineCallbacks
   ) {
     this.routeCtrl = routeCtrl;
-    this.vadEngine = vadEngine;
+    this.vadWatchdog = vadWatchdog;
+    this.segmenter = segmenter;
     this.asrEngine = asrEngine;
     this.speakerEngine = speakerEngine;
     this.translatorEngine = translatorEngine;
@@ -130,6 +124,14 @@ export class InterpretationPipeline {
 
   setTargetLang(lang: LanguageOption): void {
     this.targetLang = lang;
+  }
+
+  setLockedSourceLang(lang: SourceLangLockCode): void {
+    this.lockedSourceLang = lang;
+  }
+
+  setHotwordsCsv(hotwords: string): void {
+    this.hotwordsCsv = hotwords.trim();
   }
 
   setSensitivity(sens: SensitivityConfig): void {
@@ -148,11 +150,6 @@ export class InterpretationPipeline {
     }
   }
 
-  setAllowSpeakerPlayback(enabled: boolean): void {
-    this.allowSpeakerPlayback = enabled;
-    this.routeCtrl.setAbortOnHeadphoneDisconnect(!enabled);
-  }
-
   setPaused(paused: boolean): void {
     this.paused = paused;
     if (paused) {
@@ -161,8 +158,8 @@ export class InterpretationPipeline {
     }
   }
 
-  setSelfVoiceprint(emb: Float32Array | null): void {
-    this.selfVoiceprint = emb;
+  setSelfVoiceprints(anchors: Float32Array[]): void {
+    this.selfAnchors = anchors;
   }
 
   setVoiceprintEnabled(enabled: boolean): void {
@@ -175,9 +172,6 @@ export class InterpretationPipeline {
 
   setThermalTier(tier: ThermalTier): void {
     this.thermalTier = tier;
-    this.asrEngine.applyThermalTier(tier);
-    this.speakerEngine.applyThermalTier(tier);
-    this.translatorEngine.applyThermalTier(tier);
     if (tier === 'HOT') {
       this.routeCtrl.abortPlayback();
     }
@@ -187,44 +181,23 @@ export class InterpretationPipeline {
     return this.running;
   }
 
-  private isThermalHot(): boolean {
-    return this.thermalTier === 'HOT';
-  }
-
   async start(): Promise<boolean> {
     if (this.running) {
       return true;
     }
-    this.vadEngine.reset();
+    this.vadWatchdog.reset();
     this.segmentQueue = [];
     this.playbackQueue = [];
+    this.probeInFlight = false;
+    this.lastTurnEndMs = 0;
 
     const ok: boolean = await this.routeCtrl.startCapture((frame: Float32Array) => {
       if (!this.running || this.paused) {
         return;
       }
-      // Compute smoothed RMS for 60/120Hz fluid aura and live waveform bars (~22 Hz updates)
-      let sumSq: number = 0;
-      for (let i = 0; i < frame.length; i += 2) {
-        const s: number = frame[i];
-        sumSq += s * s;
-      }
-      const rms: number = frame.length > 0 ? Math.sqrt((sumSq * 2) / frame.length) : 0;
-      const normalized: number = Math.min(1.0, Math.max(0.0, (rms - 0.004) * 9.5));
-      const alpha: number = normalized > this.smoothedLevel ? 0.55 : 0.22;
-      this.smoothedLevel = this.smoothedLevel * (1 - alpha) + normalized * alpha;
-      const now: number = Date.now();
-      if (now - this.lastLevelEmitMs >= 45) {
-        this.lastLevelEmitMs = now;
-        this.callbacks.onAudioLevelChanged(this.smoothedLevel);
-      }
-
-      const segments: Float32Array[] = this.vadEngine.acceptAndPopSegments(frame);
-      for (let i = 0; i < segments.length; i++) {
-        this.enqueueSegment(segments[i]);
-      }
+      this.emitSmoothedAudioLevel(frame);
+      this.handleCapturedFrame(frame);
     });
-
     this.running = ok;
     return ok;
   }
@@ -242,14 +215,98 @@ export class InterpretationPipeline {
     await this.routeCtrl.stopCapture();
   }
 
-  private enqueueSegment(samples: Float32Array): void {
-    if (this.segmentQueue.length >= 6) {
+  private emitSmoothedAudioLevel(frame: Float32Array): void {
+    let sumSq: number = 0;
+    for (let i = 0; i < frame.length; i += 2) {
+      const s: number = frame[i];
+      sumSq += s * s;
+    }
+    const rms: number = frame.length > 0 ? Math.sqrt((sumSq * 2) / frame.length) : 0;
+    const normalized: number = Math.min(1.0, Math.max(0.0, (rms - 0.004) * 9.5));
+    const alpha: number = normalized > this.smoothedLevel ? 0.55 : 0.22;
+    this.smoothedLevel = this.smoothedLevel * (1 - alpha) + normalized * alpha;
+    const now: number = Date.now();
+    if (now - this.lastLevelEmitMs >= 45) {
+      this.lastLevelEmitMs = now;
+      this.callbacks.onAudioLevelChanged(this.smoothedLevel);
+    }
+  }
+
+  private handleCapturedFrame(frame: Float32Array): void {
+    // 无神经分割模型时自动退化为纯 Silero-VAD 整句弹出
+    if (!this.segmenter.isReady()) {
+      const rawSegs: Float32Array[] = this.vadWatchdog.popFallbackVadSegments(frame);
+      const nowMs: number = Date.now();
+      for (let i = 0; i < rawSegs.length; i++) {
+        const s: Float32Array = rawSegs[i];
+        this.enqueueTurn({
+          samples: s,
+          cleanMask: new Uint8Array(0),
+          frameHopSamples: 270,
+          cleanDurationSec: s.length / 16000.0,
+          overlapRatio: 0.0,
+          capturedAtMs: nowMs,
+        });
+      }
+      return;
+    }
+
+    // v2.0 看门狗 + 无状态局部神经分割（HOT 温控时关闭 0.75s 周期抢切）
+    const allowProbe: boolean = this.thermalTier !== 'HOT' && !this.probeInFlight;
+    const tick: WatchdogTickResult = this.vadWatchdog.acceptWatchdogFrame(frame, allowProbe);
+    if (tick.flushAudio !== null) {
+      this.dispatchSegmentation(tick.flushAudio, false);
+    } else if (tick.probeAudio !== null) {
+      this.dispatchSegmentation(tick.probeAudio, true);
+    }
+  }
+
+  private dispatchSegmentation(audio: Float32Array, streamingProbe: boolean): void {
+    if (streamingProbe) {
+      this.probeInFlight = true;
+    }
+    this.segmenter.segment(audio, streamingProbe).then((out: SegmenterOutput | null): void => {
+      if (streamingProbe) {
+        this.probeInFlight = false;
+      }
+      if (!this.running) {
+        return;
+      }
+      if (out === null) {
+        if (!streamingProbe) {
+          this.enqueueTurn({
+            samples: audio,
+            cleanMask: new Uint8Array(0),
+            frameHopSamples: 270,
+            cleanDurationSec: audio.length / 16000.0,
+            overlapRatio: 0.0,
+            capturedAtMs: Date.now(),
+          });
+        }
+        return;
+      }
+      if (streamingProbe && out.cutSample > 0 && out.turns.length > 0) {
+        this.vadWatchdog.consumePrefix(out.cutSample);
+      }
+      for (let i = 0; i < out.turns.length; i++) {
+        this.enqueueTurn(out.turns[i]);
+      }
+    }).catch((err: Object): void => {
+      if (streamingProbe) {
+        this.probeInFlight = false;
+      }
+      hilog.warn(DOMAIN, TAG, 'Segmentation dispatch error: %{public}s', JSON.stringify(err));
+    });
+  }
+
+  private enqueueTurn(turn: LocalTurnSegmentItem): void {
+    if (this.segmentQueue.length >= MAX_SEGMENT_QUEUE) {
       this.segmentQueue.shift();
       this.callbacks.onBackpressureChanged(true);
     } else {
       this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
     }
-    this.segmentQueue.push({ samples: samples, enqueuedAtMs: Date.now() });
+    this.segmentQueue.push(turn);
     if (!this.processingSegments) {
       this.drainSegmentQueue();
     }
@@ -259,93 +316,176 @@ export class InterpretationPipeline {
     this.processingSegments = true;
     try {
       while (this.running && this.segmentQueue.length > 0) {
-        const queued: QueuedSegmentItem = this.segmentQueue.shift()!;
+        const turn: LocalTurnSegmentItem = this.segmentQueue.shift()!;
         this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
-        await this.processSingleSegment(queued);
+        await this.processSingleTurn(turn);
       }
     } finally {
       this.processingSegments = false;
     }
   }
 
-  private async processSingleSegment(queued: QueuedSegmentItem): Promise<void> {
-    const tDequeued: number = Date.now();
-    const queueWaitMs: number = Math.max(0, tDequeued - queued.enqueuedAtMs);
-    const durationSec: number = queued.samples.length / 16000.0;
+  private async processSingleTurn(turn: LocalTurnSegmentItem): Promise<void> {
+    const turnDurMs: number = Math.round((turn.samples.length / 16000.0) * 1000);
+    const gapFromPrevMs: number = this.lastTurnEndMs > 0
+      ? Math.max(0, (turn.capturedAtMs - turnDurMs) - this.lastTurnEndMs)
+      : 99999;
+    this.lastTurnEndMs = turn.capturedAtMs;
 
-    // 1. 并行执行 SenseVoice ASR 与 CAM++ 声纹提取
-    const tVoiceStart: number = Date.now();
+    const itemId: number = this.idCounter++;
     let asrMs: number = 0;
     let speakerMs: number = 0;
+    let liveRecord: SubtitleRecord | null = null;
+    let lastAsrUiMs: number = 0;
 
+    // 1. 跨线程真并行：Fun-ASR 流式原文 ∥ 掩码提纯麒麟 NPU CAM++
     const asrPromise: Promise<AsrRecognizedOutput> = (async (): Promise<AsrRecognizedOutput> => {
       const t0: number = Date.now();
-      const out: AsrRecognizedOutput = await this.asrEngine.recognize(queued.samples, 16000);
+      const out: AsrRecognizedOutput = await this.asrEngine.recognize(
+        turn.samples,
+        this.lockedSourceLang,
+        this.hotwordsCsv,
+        (partialText: string): void => {
+          const cleanPartial: string = partialText.trim();
+          if (cleanPartial.length === 0) {
+            return;
+          }
+          const now: number = Date.now();
+          if (liveRecord === null) {
+            liveRecord = new SubtitleRecord(
+              itemId,
+              'OTHER',
+              this.lockedSourceLang === 'auto' ? 'zh' : this.lockedSourceLang,
+              cleanPartial,
+              null,
+              true,
+              null,
+              null,
+              null,
+              now
+            );
+            this.subtitles = this.subtitles.concat([liveRecord]);
+            lastAsrUiMs = now;
+            this.callbacks.onSubtitlesChanged(this.subtitles);
+          } else if (now - lastAsrUiMs >= 45) {
+            lastAsrUiMs = now;
+            liveRecord.originalText = cleanPartial;
+          }
+        }
+      );
       asrMs = Date.now() - t0;
       return out;
     })();
 
-    const embPromise: Promise<Float32Array | null> = (async (): Promise<Float32Array | null> => {
-      // 未录入本人声纹时不空跑 CAM++（多说话人聚类亦依赖本人声纹），每句直省 ~80ms
-      const shouldRunCampp: boolean =
-        this.selfVoiceprint !== null && (this.voiceprintEnabled || this.multiSpeakerEnabled);
-      if (!shouldRunCampp) {
+    const spkPromise: Promise<SpeakerExtractOutput | null> = (async (): Promise<SpeakerExtractOutput | null> => {
+      // 解绑本人声纹：只要启用本人过滤或多人聚类就提取纯净声纹
+      const needSpeaker: boolean =
+        this.speakerEngine.isReady() &&
+        (this.multiSpeakerEnabled || (this.voiceprintEnabled && this.selfAnchors.length > 0));
+      if (!needSpeaker) {
         return null;
       }
       const t0: number = Date.now();
-      const out: Float32Array | null = await this.speakerEngine.extractEmbedding(queued.samples, 16000);
+      const out: SpeakerExtractOutput | null = await this.speakerEngine.extractMasked(
+        turn.samples,
+        turn.cleanMask,
+        turn.frameHopSamples
+      );
       speakerMs = Date.now() - t0;
       return out;
     })();
 
-    const results: [AsrRecognizedOutput, Float32Array | null] = await Promise.all([asrPromise, embPromise]);
+    const results: [AsrRecognizedOutput, SpeakerExtractOutput | null] = await Promise.all([asrPromise, spkPromise]);
     const asr: AsrRecognizedOutput = results[0];
-    const emb: Float32Array | null = results[1];
-    const parallelVoiceMs: number = Date.now() - tVoiceStart;
+    const spkOut: SpeakerExtractOutput | null = results[1];
 
     if (asr.text.trim().length === 0) {
+      if (liveRecord !== null) {
+        this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== itemId);
+        this.callbacks.onSubtitlesChanged(this.subtitles);
+      }
       return;
     }
 
-    // 2. CAM++ + LID 说话人裁决
-    const sim: number | null =
-      this.selfVoiceprint !== null && emb !== null
-        ? SpeakerDecisionEngine.cosineSimilarity(this.selfVoiceprint, emb)
-        : null;
-
-    const decision: SpeakerDecisionResult = SpeakerDecisionEngine.decide(
+    // 2. 本人双语多锚点过滤 + LID 联合裁决
+    const emb: Float32Array | null = spkOut !== null ? spkOut.embedding : null;
+    const effectiveCleanSec: number = spkOut !== null && spkOut.cleanDurationSec > 0
+      ? spkOut.cleanDurationSec
+      : turn.cleanDurationSec;
+    const selfSim: number | null = SpeakerTracker.maxAnchorSimilarity(emb, this.selfAnchors);
+    const decision: SpeakerDecisionResult = SpeakerTracker.decideSelfOrOther(
       asr.detectedLang,
       this.targetLang.code,
-      durationSec,
-      sim,
-      this.voiceprintEnabled && this.selfVoiceprint !== null,
+      effectiveCleanSec,
+      selfSim,
+      this.voiceprintEnabled && this.selfAnchors.length > 0,
       this.sensitivity
     );
 
-    // 3. 在线多人聚类（仅在对方发言且已启用多人区分时）
+    // 3. 双轨说话人聚类（快轨在线匹配 + 慢轨后台 AHC 重聚）
     let assignedSpeakerId: string | null = null;
     let speakerLabelForPrompt: string | null = null;
-    if (decision.role === 'OTHER' && this.multiSpeakerEnabled && this.selfVoiceprint !== null) {
-      assignedSpeakerId = this.clusterer.assignSpeaker(emb, durationSec);
-      speakerLabelForPrompt = this.clusterer.displayNameFor(assignedSpeakerId);
-      this.callbacks.onSpeakersChanged(this.clusterer.profileList());
+    if (decision.role === 'OTHER' && this.multiSpeakerEnabled) {
+      const outcome: SpeakerAssignOutcome = this.speakerTracker.assignOtherSpeaker(
+        itemId,
+        emb,
+        effectiveCleanSec,
+        turn.overlapRatio,
+        spkOut !== null ? spkOut.lowQuality : false
+      );
+      assignedSpeakerId = outcome.speakerId;
+      speakerLabelForPrompt = this.speakerTracker.displayNameFor(assignedSpeakerId);
+      if (outcome.merges.length > 0) {
+        this.applyClusterMergesToHistory(outcome.merges);
+      }
+      this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
     }
 
-    const itemId: number = this.idCounter++;
-    const record: SubtitleRecord = new SubtitleRecord(
-      itemId,
+    // 4. 同说话人语义碎片续接：避免神经分割偶发过切把同一句话拆成两个气泡
+    const prevRecord: SubtitleRecord | null = this.findPreviousCommittedRecord(itemId);
+    const mergeIntoPrev: boolean = SpeakerTracker.shouldMergeWithPrevious(
+      prevRecord,
       decision.role,
-      asr.detectedLang,
-      asr.text,
-      null,
-      decision.shouldTranslate,
       assignedSpeakerId,
-      null,
-      null,
-      Date.now()
+      gapFromPrevMs
     );
-    this.subtitles = this.subtitles.concat([record]);
-    this.callbacks.onSubtitlesChanged(this.subtitles);
+
+    let activeRecord: SubtitleRecord;
+    let basePrevTranslation: string = '';
+    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === itemId);
+    const existingLive: SubtitleRecord | null = existingIdx >= 0 ? this.subtitles[existingIdx] : null;
+    if (mergeIntoPrev && prevRecord !== null) {
+      if (existingLive !== null) {
+        this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== itemId);
+      }
+      const sep: string = asr.detectedLang === 'en' ? ' ' : '';
+      prevRecord.originalText = `${prevRecord.originalText}${sep}${asr.text}`;
+      prevRecord.isTranslating = decision.shouldTranslate;
+      basePrevTranslation = prevRecord.translatedText !== null ? prevRecord.translatedText : '';
+      activeRecord = prevRecord;
+    } else if (existingLive !== null) {
+      existingLive.role = decision.role;
+      existingLive.detectedLang = asr.detectedLang;
+      existingLive.originalText = asr.text;
+      existingLive.isTranslating = decision.shouldTranslate;
+      existingLive.speakerId = assignedSpeakerId;
+      activeRecord = existingLive;
+    } else {
+      activeRecord = new SubtitleRecord(
+        itemId,
+        decision.role,
+        asr.detectedLang,
+        asr.text,
+        null,
+        decision.shouldTranslate,
+        assignedSpeakerId,
+        null,
+        null,
+        Date.now()
+      );
+      this.subtitles = this.subtitles.concat([activeRecord]);
+    }
+    this.callbacks.onSubtitlesChanged(this.subtitles.slice());
 
     if (decision.role === 'SELF') {
       this.translatorEngine.recordSelfUtterance(asr.text);
@@ -355,30 +495,11 @@ export class InterpretationPipeline {
       return;
     }
 
-    // 4. Hy-MT3 逐词流式翻译 + 首个子句标点即刻并发触发 NPU TTS（边译边播）
+    // 5. Hy-MT3 流式翻译（LCP KV-Cache 复用）+ 首子句标点即刻并发播报
     const langSnap: LanguageOption = this.targetLang;
     const tMtStart: number = Date.now();
     let dispatchedLen: number = 0;
-    let firstClauseDispatched: boolean = false;
-    let lastUiPushMs: number = 0;
-
-    const findReadyClauseEnd = (fullText: string, fromIdx: number): number => {
-      const slice: string = fullText.slice(fromIdx);
-      const minLen: number = langSnap.code === 'zh' || langSnap.code === 'ja' || langSnap.code === 'yue' ? 6 : 16;
-      if (slice.length < minLen) {
-        return -1;
-      }
-      for (let i = minLen - 1; i < slice.length; i++) {
-        const ch: string = slice.charAt(i);
-        if (
-          ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '，' ||
-          ch === '.' || ch === '!' || ch === '?' || ch === ';' || ch === ',' || ch === '\n'
-        ) {
-          return fromIdx + i + 1;
-        }
-      }
-      return -1;
-    };
+    let lastUiMs: number = 0;
 
     const translated: string = await this.translatorEngine.translateStream(
       asr.text,
@@ -386,75 +507,77 @@ export class InterpretationPipeline {
       speakerLabelForPrompt,
       (partial: string): void => {
         const now: number = Date.now();
-        if (record.isTranslating || now - lastUiPushMs >= 40) {
-          lastUiPushMs = now;
-          record.translatedText = partial;
-          record.isTranslating = false;
+        if (now - lastUiMs >= 40) {
+          lastUiMs = now;
+          activeRecord.translatedText = basePrevTranslation.length > 0
+            ? `${basePrevTranslation} ${partial}`
+            : partial;
         }
-        // 流式检测首个完整子句边界，立即推入播报队列（与 Hy-MT3 后半句解码并行）
-        let endIdx: number = findReadyClauseEnd(partial, dispatchedLen);
-        while (endIdx > dispatchedLen) {
-          const clause: string = partial.slice(dispatchedLen, endIdx).trim();
-          dispatchedLen = endIdx;
+        const readyEnd: number = ClauseSplitter.findReadyClauseEnd(partial, dispatchedLen, langSnap.code);
+        if (readyEnd > dispatchedLen) {
+          const clause: string = partial.slice(dispatchedLen, readyEnd).trim();
+          dispatchedLen = readyEnd;
           if (clause.length > 0) {
             this.enqueuePlayback({
-              itemId: itemId,
+              itemId: activeRecord.id,
               text: clause,
               lang: langSnap,
-              enqueuedAtMs: queued.enqueuedAtMs,
-              isFirstClause: !firstClauseDispatched,
+              enqueuedAtMs: turn.capturedAtMs,
             });
-            firstClauseDispatched = true;
           }
-          endIdx = findReadyClauseEnd(partial, dispatchedLen);
         }
       }
     );
-    const tMtEnd: number = Date.now();
-    const translateMs: number = tMtEnd - tMtStart;
-    const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
-    const totalSubtitleMs: number = Math.max(0, tMtEnd - queued.enqueuedAtMs);
 
-    const earlyTts: [number, number] | undefined = this.pendingTtsMetrics.get(itemId);
-    if (earlyTts !== undefined) {
-      this.pendingTtsMetrics.delete(itemId);
-    }
-    const breakdown: StageLatencyInfo = {
-      vadTailSilenceMs: VAD_TAIL_SILENCE_MS,
-      queueWaitMs: queueWaitMs,
+    const translateMs: number = Date.now() - tMtStart;
+    const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
+    const totalSubtitleMs: number = Math.max(0, Date.now() - turn.capturedAtMs);
+    activeRecord.translatedText = basePrevTranslation.length > 0
+      ? `${basePrevTranslation} ${translated}`
+      : translated;
+    activeRecord.isTranslating = false;
+    activeRecord.latencyMs = totalSubtitleMs;
+    activeRecord.stageLatency = {
       asrMs: asrMs,
       speakerMs: speakerMs,
-      parallelVoiceMs: parallelVoiceMs,
       translateMs: translateMs,
-      translatePrefillMs: mtStats !== null ? mtStats.prefillMs : null,
-      translateDecodeMs: mtStats !== null ? mtStats.decodeMs : null,
-      translateGenTokens: mtStats !== null ? mtStats.genTokens : null,
       translateTokensPerSec: mtStats !== null ? mtStats.tokensPerSec : null,
-      ttsFirstClauseMs: earlyTts !== undefined ? earlyTts[0] : null,
       totalSubtitleMs: totalSubtitleMs,
-      totalAudioTtfaMs: earlyTts !== undefined ? earlyTts[1] : null,
+      totalAudioTtfaMs: null,
     };
-
-    record.translatedText = translated;
-    record.isTranslating = false;
-    record.latencyMs = totalSubtitleMs;
-    record.stageLatency = breakdown;
-    this.recordPerf(itemId, breakdown);
     this.callbacks.onSubtitlesChanged(this.subtitles.slice());
 
-    // 冲刷流式翻译结束后尚未派发的尾部残句
     const remaining: string = dispatchedLen < translated.length
       ? translated.slice(dispatchedLen).trim()
-      : (firstClauseDispatched ? '' : translated.trim());
+      : (dispatchedLen === 0 ? translated.trim() : '');
     if (remaining.length > 0) {
       this.enqueuePlayback({
-        itemId: itemId,
+        itemId: activeRecord.id,
         text: remaining,
         lang: langSnap,
-        enqueuedAtMs: queued.enqueuedAtMs,
-        isFirstClause: !firstClauseDispatched,
+        enqueuedAtMs: turn.capturedAtMs,
       });
     }
+  }
+
+  private applyClusterMergesToHistory(merges: ClusterMergeEvent[]): void {
+    for (let m = 0; m < merges.length; m++) {
+      const ev: ClusterMergeEvent = merges[m];
+      for (let i = 0; i < this.subtitles.length; i++) {
+        if (this.subtitles[i].speakerId === ev.fromId) {
+          this.subtitles[i].speakerId = ev.intoId;
+        }
+      }
+    }
+  }
+
+  private findPreviousCommittedRecord(excludeId: number): SubtitleRecord | null {
+    for (let i = this.subtitles.length - 1; i >= 0; i--) {
+      if (this.subtitles[i].id !== excludeId) {
+        return this.subtitles[i];
+      }
+    }
+    return null;
   }
 
   private enqueuePlayback(task: PlaybackQueueItem): void {
@@ -462,6 +585,10 @@ export class InterpretationPipeline {
     if (!this.playingAudio) {
       this.drainPlaybackQueue();
     }
+  }
+
+  private isThermalHot(): boolean {
+    return this.thermalTier === 'HOT';
   }
 
   private async drainPlaybackQueue(): Promise<void> {
@@ -473,36 +600,20 @@ export class InterpretationPipeline {
           hilog.warn(DOMAIN, TAG, 'Playback lagged > 10s, dropping stale utterance');
           continue;
         }
-        const canPlayOut: boolean =
-          this.routeCtrl.getRouteInfo().isHeadphoneConnected || this.allowSpeakerPlayback;
-        if (this.muted || this.isThermalHot() || !canPlayOut) {
+        if (this.muted || this.isThermalHot()) {
           continue;
         }
-
         this.callbacks.onPlayingSubtitleChanged(task.itemId);
         const clauses: string[] = ClauseSplitter.splitForStreaming(task.text);
         for (let idx = 0; idx < clauses.length; idx++) {
-          const stillAllowed: boolean =
-            this.routeCtrl.getRouteInfo().isHeadphoneConnected || this.allowSpeakerPlayback;
-          if (!this.running || this.muted || this.isThermalHot() || !stillAllowed) {
+          if (!this.running || this.muted || this.isThermalHot()) {
             break;
           }
-          const tTtsStart: number = Date.now();
-          const recordFirst: boolean = task.isFirstClause && idx === 0;
           await this.ttsEngine.streamSynthesizeAndPlay(
             clauses[idx],
             task.lang,
             this.speechSpeed.rate,
-            this.routeCtrl,
-            this.allowSpeakerPlayback,
-            recordFirst
-              ? (): void => {
-                const nowMs: number = Date.now();
-                const ttsFirstMs: number = nowMs - tTtsStart;
-                const ttfaMs: number = Math.max(0, nowMs - task.enqueuedAtMs);
-                this.patchItemTtsLatency(task.itemId, ttsFirstMs, ttfaMs);
-              }
-              : undefined
+            this.routeCtrl
           );
         }
         this.callbacks.onPlayingSubtitleChanged(null);
@@ -527,8 +638,7 @@ export class InterpretationPipeline {
           clauses[i],
           targetLang,
           this.speechSpeed.rate,
-          this.routeCtrl,
-          true
+          this.routeCtrl
         );
         if (!played) {
           return false;
@@ -541,20 +651,20 @@ export class InterpretationPipeline {
   }
 
   renameSpeaker(speakerId: string, newName: string): void {
-    if (this.clusterer.renameSpeaker(speakerId, newName)) {
-      this.callbacks.onSpeakersChanged(this.clusterer.profileList());
+    if (this.speakerTracker.renameSpeaker(speakerId, newName)) {
+      this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
       this.callbacks.onSubtitlesChanged(this.subtitles.slice());
     }
   }
 
   mergeSpeakers(fromId: string, intoId: string): void {
-    if (this.clusterer.mergeSpeakers(fromId, intoId)) {
+    if (this.speakerTracker.mergeSpeakers(fromId, intoId)) {
       for (let i = 0; i < this.subtitles.length; i++) {
         if (this.subtitles[i].speakerId === fromId) {
           this.subtitles[i].speakerId = intoId;
         }
       }
-      this.callbacks.onSpeakersChanged(this.clusterer.profileList());
+      this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
       this.callbacks.onSubtitlesChanged(this.subtitles.slice());
     }
   }
@@ -562,10 +672,10 @@ export class InterpretationPipeline {
   clearSubtitles(): SessionClearSnapshot {
     const snap: SessionClearSnapshot = {
       subtitles: this.subtitles.slice(),
-      clusterSnapshot: this.clusterer.snapshot(),
+      clusterSnapshot: this.speakerTracker.snapshot(),
     };
     this.subtitles = [];
-    this.clusterer.reset();
+    this.speakerTracker.reset();
     this.translatorEngine.clearContext();
     this.callbacks.onSubtitlesChanged([]);
     this.callbacks.onSpeakersChanged([]);
@@ -574,232 +684,8 @@ export class InterpretationPipeline {
 
   restoreClearedSession(snap: SessionClearSnapshot): void {
     this.subtitles = snap.subtitles.slice();
-    this.clusterer.restore(snap.clusterSnapshot);
+    this.speakerTracker.restore(snap.clusterSnapshot);
     this.callbacks.onSubtitlesChanged(this.subtitles);
-    this.callbacks.onSpeakersChanged(this.clusterer.profileList());
-  }
-
-  injectPreviewMultiSpeakerDialogue(): void {
-    const pair = this.clusterer.seedPreviewSpeakers();
-    this.callbacks.onSpeakersChanged(this.clusterer.profileList());
-    const now: number = Date.now();
-    const samples: SubtitleRecord[] = [
-      new SubtitleRecord(
-        this.idCounter++,
-        'OTHER',
-        'en',
-        'Thanks for joining today. Should we lock the HarmonyOS NPU architecture first?',
-        '感谢今天参会，我们先锁定鸿蒙 NPU 架构方案吗？',
-        false,
-        pair.firstId,
-        420,
-        null,
-        now - 18000
-      ),
-      new SubtitleRecord(
-        this.idCounter++,
-        'SELF',
-        'zh',
-        '好的，中英文播报直连系统 CoreSpeechKit NPU，翻译继续用 Hy-MT3。',
-        null,
-        false,
-        null,
-        null,
-        null,
-        now - 11000
-      ),
-      new SubtitleRecord(
-        this.idCounter++,
-        'OTHER',
-        'en',
-        'Sounds great! Let us verify the multi-speaker color badges and merge flow right now.',
-        '太好了！我们现在就验收多说话人色标和一键合并纠错流程。',
-        false,
-        pair.secondId,
-        385,
-        null,
-        now - 4000
-      ),
-    ];
-    this.subtitles = this.subtitles.concat(samples);
-    this.callbacks.onSubtitlesChanged(this.subtitles);
-  }
-
-  async runOfflineBenchmark(targetLang: LanguageOption): Promise<BenchmarkReportData> {
-    // 合成 2.5s 16kHz 探测音频（纯内存），端到端跑完 ASR + CAM++ + Hy-MT3 + TTS 首子句打点
-    const sampleDurationSec: number = 2.5;
-    const totalSamples: number = Math.floor(16000 * sampleDurationSec);
-    const wave: Float32Array = new Float32Array(totalSamples);
-    for (let i = 0; i < totalSamples; i++) {
-      wave[i] = 0.08 * Math.sin((2 * Math.PI * 220 * i) / 16000);
-    }
-
-    const tVoice0: number = Date.now();
-    const tAsr0: number = Date.now();
-    const asrOut: AsrRecognizedOutput = await this.asrEngine.recognize(wave, 16000);
-    const asrMs: number = Date.now() - tAsr0;
-
-    const tSpk0: number = Date.now();
-    await this.speakerEngine.extractEmbedding(wave, 16000);
-    const spkMs: number = Date.now() - tSpk0;
-    const parallelVoiceMs: number = Math.max(asrMs, spkMs);
-
-    const benchSource: string = targetLang.code === 'en'
-      ? '各位下午好，我们来查看鸿蒙端侧离线同声传译的延迟测速结果。'
-      : 'Good afternoon everyone, let us review the offline simultaneous interpretation latency benchmark on HarmonyOS.';
-    const tMt0: number = Date.now();
-    const translated: string = await this.translatorEngine.translate(benchSource, targetLang, null);
-    const mtMs: number = Date.now() - tMt0;
-    const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
-
-    const clauses: string[] = ClauseSplitter.splitForStreaming(
-      translated.length > 0 ? translated : '大家下午好，我们来查看鸿蒙离线同传的端到端延迟测速结果。'
-    );
-    let ttsFirstMs: number | null = null;
-    let ttsFullMs: number = 0;
-    for (let i = 0; i < clauses.length; i++) {
-      const t0: number = Date.now();
-      const synth: SynthesizedPcmAudio | null = await this.ttsEngine.synthesize(clauses[i], targetLang, 1.05);
-      const dt: number = Date.now() - t0;
-      if (synth !== null) {
-        if (i === 0) {
-          ttsFirstMs = dt;
-        }
-        ttsFullMs += dt;
-      }
-    }
-
-    const totalSubtitleMs: number = parallelVoiceMs + mtMs;
-    const breakdown: StageLatencyInfo = {
-      vadTailSilenceMs: VAD_TAIL_SILENCE_MS,
-      queueWaitMs: 0,
-      asrMs: asrMs,
-      speakerMs: spkMs,
-      parallelVoiceMs: parallelVoiceMs,
-      translateMs: mtMs,
-      translatePrefillMs: mtStats !== null ? mtStats.prefillMs : null,
-      translateDecodeMs: mtStats !== null ? mtStats.decodeMs : null,
-      translateGenTokens: mtStats !== null ? mtStats.genTokens : null,
-      translateTokensPerSec: mtStats !== null ? mtStats.tokensPerSec : null,
-      ttsFirstClauseMs: ttsFirstMs,
-      totalSubtitleMs: totalSubtitleMs,
-      totalAudioTtfaMs: ttsFirstMs !== null ? totalSubtitleMs + ttsFirstMs : null,
-    };
-
-    const summary: string =
-      `ASR=${this.asrEngine.getBackendLabel()} | 声纹=${this.speakerEngine.getBackendLabel()} | ` +
-      `翻译=${this.translatorEngine.getBackendLabel()} | TTS=${this.ttsEngine.getBackendLabel()}`;
-
-    const _unused: number = tVoice0;
-    return {
-      runAtMs: Date.now(),
-      sampleDurationSec: sampleDurationSec,
-      asrRecognizedPreview: asrOut.text.length > 0 ? asrOut.text : '(合成测试波无语义文本)',
-      sourceText: benchSource,
-      translatedText: translated,
-      breakdown: breakdown,
-      ttsFullSentenceMs: ttsFullMs,
-      backendSummary: summary,
-    };
-  }
-
-  private patchItemTtsLatency(itemId: number, ttsFirstMs: number, ttfaMs: number): void {
-    let patchedRecord: boolean = false;
-    for (let i = 0; i < this.subtitles.length; i++) {
-      const it: SubtitleRecord = this.subtitles[i];
-      if (it.id === itemId && it.stageLatency !== null) {
-        it.stageLatency = {
-          vadTailSilenceMs: it.stageLatency.vadTailSilenceMs,
-          queueWaitMs: it.stageLatency.queueWaitMs,
-          asrMs: it.stageLatency.asrMs,
-          speakerMs: it.stageLatency.speakerMs,
-          parallelVoiceMs: it.stageLatency.parallelVoiceMs,
-          translateMs: it.stageLatency.translateMs,
-          translatePrefillMs: it.stageLatency.translatePrefillMs,
-          translateDecodeMs: it.stageLatency.translateDecodeMs,
-          translateGenTokens: it.stageLatency.translateGenTokens,
-          translateTokensPerSec: it.stageLatency.translateTokensPerSec,
-          ttsFirstClauseMs: ttsFirstMs,
-          totalSubtitleMs: it.stageLatency.totalSubtitleMs,
-          totalAudioTtfaMs: ttfaMs,
-        };
-        patchedRecord = true;
-        break;
-      }
-    }
-    if (!patchedRecord) {
-      this.pendingTtsMetrics.set(itemId, [ttsFirstMs, ttfaMs]);
-      return;
-    }
-    for (let i = 0; i < this.perfHistory.length; i++) {
-      if (this.perfHistory[i].itemId === itemId) {
-        this.perfHistory[i].breakdown.ttsFirstClauseMs = ttsFirstMs;
-        this.perfHistory[i].breakdown.totalAudioTtfaMs = ttfaMs;
-        break;
-      }
-    }
-    this.emitPerfSummary();
-    this.callbacks.onSubtitlesChanged(this.subtitles.slice());
-  }
-
-  private recordPerf(itemId: number, breakdown: StageLatencyInfo): void {
-    this.perfHistory.push({ itemId: itemId, breakdown: breakdown });
-    while (this.perfHistory.length > MAX_PERF_SAMPLES) {
-      this.perfHistory.shift();
-    }
-    this.emitPerfSummary();
-  }
-
-  private emitPerfSummary(): void {
-    const n: number = this.perfHistory.length;
-    if (n === 0) {
-      return;
-    }
-    let qSum: number = 0;
-    let aSum: number = 0;
-    let sSum: number = 0;
-    let mSum: number = 0;
-    let subSum: number = 0;
-    let tpsSum: number = 0;
-    let tpsCnt: number = 0;
-    let ttsSum: number = 0;
-    let ttsCnt: number = 0;
-    let ttfaSum: number = 0;
-    let ttfaCnt: number = 0;
-
-    for (let i = 0; i < n; i++) {
-      const b: StageLatencyInfo = this.perfHistory[i].breakdown;
-      qSum += b.queueWaitMs;
-      aSum += b.asrMs;
-      sSum += b.speakerMs;
-      mSum += b.translateMs;
-      subSum += b.totalSubtitleMs;
-      if (b.translateTokensPerSec !== null && b.translateTokensPerSec > 0) {
-        tpsSum += b.translateTokensPerSec;
-        tpsCnt += 1;
-      }
-      if (b.ttsFirstClauseMs !== null) {
-        ttsSum += b.ttsFirstClauseMs;
-        ttsCnt += 1;
-      }
-      if (b.totalAudioTtfaMs !== null) {
-        ttfaSum += b.totalAudioTtfaMs;
-        ttfaCnt += 1;
-      }
-    }
-
-    const summary: PipelinePerfStats = {
-      sampleCount: n,
-      latest: this.perfHistory[n - 1].breakdown,
-      avgQueueWaitMs: Math.round(qSum / n),
-      avgAsrMs: Math.round(aSum / n),
-      avgSpeakerMs: Math.round(sSum / n),
-      avgTranslateMs: Math.round(mSum / n),
-      avgTokensPerSec: tpsCnt > 0 ? tpsSum / tpsCnt : 0,
-      avgTtsFirstClauseMs: ttsCnt > 0 ? Math.round(ttsSum / ttsCnt) : null,
-      avgSubtitleTotalMs: Math.round(subSum / n),
-      avgAudioTtfaMs: ttfaCnt > 0 ? Math.round(ttfaSum / ttfaCnt) : null,
-    };
-    this.callbacks.onPerfChanged(summary);
+    this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
   }
 }

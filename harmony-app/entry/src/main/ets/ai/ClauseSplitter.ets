@@ -45,4 +45,19 @@ export class ClauseSplitter {
     }
     return merged;
   }
+
+  static findReadyClauseEnd(fullText: string, fromIdx: number, langCode: string): number {
+    const slice: string = fullText.slice(fromIdx);
+    const minLen: number = (langCode === 'zh' || langCode === 'ja' || langCode === 'yue') ? 6 : 16;
+    if (slice.length < minLen) {
+      return -1;
+    }
+    const punctSet: string = '。！？；，.!?;,\n';
+    for (let i = minLen - 1; i < slice.length; i++) {
+      if (punctSet.indexOf(slice.charAt(i)) >= 0) {
+        return fromIdx + i + 1;
+      }
+    }
+    return -1;
+  }
 }

@@ -38,22 +38,23 @@ export class HyMtPromptBuilder {
     currentSpeakerLabel: string | null = null
   ): string {
     const src: string = sourceText.trim();
+    const staticHeader: string =
+      `请将以下文本翻译为${targetLang.displayName}，注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。`;
     const hasSpeaker: boolean = currentSpeakerLabel !== null && currentSpeakerLabel.trim().length > 0;
     if (hasSpeaker) {
       const bg: string = this.buildBackground(nowMs);
       if (bg.length > 0) {
-        const speakerHint: string = `（当前发言：${currentSpeakerLabel!.trim()}）`;
-        return `【背景信息】\n${bg}\n\n` +
-          `请结合背景信息将以下文本翻译为${targetLang.displayName}${speakerHint}，` +
-          `注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。\n\n` +
+        return `${staticHeader}\n\n` +
+          `【背景信息】\n${bg}\n（当前发言：${currentSpeakerLabel!.trim()}）\n\n` +
           `【待翻译文本】\n${src}`;
       }
     }
-    return this.buildDirectPrompt(src, targetLang);
+    return `${staticHeader}\n\n【待翻译文本】\n${src}`;
   }
 
   buildDirectPrompt(sourceText: string, targetLang: LanguageOption): string {
-    return `将以下文本翻译为${targetLang.displayName}，注意只需要输出翻译后的结果，不要额外解释：\n\n${sourceText.trim()}`;
+    return `请将以下文本翻译为${targetLang.displayName}，注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。\n\n` +
+      `【待翻译文本】\n${sourceText.trim()}`;
   }
 
   recordTurn(

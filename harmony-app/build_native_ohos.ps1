@@ -1,7 +1,8 @@
-# Cross-compile liboffline_ai_napi.so (llama.cpp + CANNKit dlopen + MindSpore Lite NNRt)
-# for HarmonyOS arm64-v8a (Kirin phones / Kirin X90) and x86_64 (Mate 90 Pro emulator).
+# Cross-compile liboffline_ai_napi.so (Fun-ASR-MLT-Nano hybrid + CAM++ NPU/ORT + Hy-MT3 llama.cpp)
+# for HarmonyOS arm64-v8a (Kirin 9030 Pro / Mate 80 Pro) and x86_64 (emulator).
 param(
-    [string[]]$Targets = @("arm64-v8a", "x86_64")
+    [string[]]$Targets = @("arm64-v8a", "x86_64"),
+    [switch]$EnableVulkan = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,15 +25,31 @@ if (-not (Test-Path "$llamaDir\CMakeLists.txt")) {
     git clone --depth 1 https://github.com/ggml-org/llama.cpp.git $llamaDir
 }
 
-# Copy C++ sources to ASCII cache directory so CMake/Ninja never choke on Chinese paths
+# Copy C++ sources (including third_party/) to ASCII cache directory so CMake/Ninja never choke on Chinese paths
 $srcDir = "$cacheRoot\ohos_napi_src"
-New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+New-Item -ItemType Directory -Force -Path "$srcDir\third_party" | Out-Null
 $cppSrcRoot = Join-Path $PSScriptRoot "entry\src\main\cpp"
-Copy-Item -Force "$cppSrcRoot\offline_ai_napi.cpp" "$srcDir\offline_ai_napi.cpp"
-Copy-Item -Force "$cppSrcRoot\fbank_extractor.h" "$srcDir\fbank_extractor.h"
-Copy-Item -Force "$cppSrcRoot\cann_llm_bridge.h" "$srcDir\cann_llm_bridge.h"
-Copy-Item -Force "$cppSrcRoot\ohos_compat.h" "$srcDir\ohos_compat.h"
-Copy-Item -Force "$cppSrcRoot\CMakeLists.txt" "$srcDir\CMakeLists.txt"
+$cppFiles = @(
+    "napi_bridge.cpp",
+    "segmenter_engine.h",
+    "segmenter_engine.cpp",
+    "funasr_engine.h",
+    "funasr_engine.cpp",
+    "campp_engine.h",
+    "campp_engine.cpp",
+    "translator_engine.h",
+    "translator_engine.cpp",
+    "audio_dsp.h",
+    "llama_shared.h",
+    "ort_dyn_runner.h",
+    "nnrt_omc_runner.h",
+    "ohos_compat.h",
+    "CMakeLists.txt"
+)
+foreach ($f in $cppFiles) {
+    Copy-Item -Force "$cppSrcRoot\$f" "$srcDir\$f"
+}
+Copy-Item -Force "$cppSrcRoot\third_party\onnxruntime_c_api.h" "$srcDir\third_party\onnxruntime_c_api.h"
 
 $libsOutRoot = Join-Path $PSScriptRoot "entry\libs"
 $jobs = [Environment]::ProcessorCount
@@ -41,14 +58,19 @@ foreach ($abi in $Targets) {
     $extraFlags = @()
     switch ($abi) {
         "arm64-v8a" {
-            # Flagship Kirin / ARM64 HarmonyOS 7.0: -O3 + dotprod + fp16 + KleidiAI (dynamic i8mm/dotprod dispatch)
+            # Flagship Kirin 9030 Pro / ARM64 HarmonyOS 7.0: confirmed neon+fp16+dotprod+i8mm+bf16 via getauxval
             $extraFlags += "-DGGML_CPU_KLEIDIAI=ON"
-            $extraFlags += "-DCMAKE_C_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
-            $extraFlags += "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16 -D_GNU_SOURCE"
+            $extraFlags += "-DCMAKE_C_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE"
+            $extraFlags += "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE"
+            if ($EnableVulkan) {
+                $extraFlags += "-DENABLE_VULKAN=ON"
+            } else {
+                $extraFlags += "-DENABLE_VULKAN=OFF"
+            }
         }
         "x86_64" {
-            # Mate 90 Pro x86_64 emulator
             $extraFlags += "-DGGML_CPU_KLEIDIAI=OFF"
+            $extraFlags += "-DENABLE_VULKAN=OFF"
             $extraFlags += "-DGGML_AVX=ON"
             $extraFlags += "-DGGML_AVX2=ON"
             $extraFlags += "-DGGML_FMA=ON"
@@ -61,8 +83,8 @@ foreach ($abi in $Targets) {
         }
     }
 
-    Write-Output "================ Building liboffline_ai_napi.so for OHOS $abi ================"
-    $buildDir = "$cacheRoot\ohos-build-$abi"
+    Write-Output "================ Building liboffline_ai_napi.so for OHOS $abi (Vulkan=$EnableVulkan) ================"
+    $buildDir = if ($EnableVulkan -and $abi -eq "arm64-v8a") { "$cacheRoot\ohos-build-$abi-vk" } else { "$cacheRoot\ohos-build-$abi" }
     New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
     & $cmakeExe -G Ninja `

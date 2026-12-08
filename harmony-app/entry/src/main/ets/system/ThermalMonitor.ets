@@ -8,10 +8,9 @@ const TAG: string = 'ThermalMonitor';
 export type ThermalChangeCallback = (tier: ThermalTier) => void;
 
 /**
- * 两级机身温控自适应监听器（@kit.BasicServicesKit thermal）：
- * - NORMAL: NNRt PERFORMANCE_HIGH (3)，llama.cpp 全线程运行；
- * - WARM:   NNRt 降至 PERFORMANCE_MEDIUM (2)，llama.cpp 减 2 核，语音播报照常；
- * - HOT:    自动暂停 TTS 切入「高温仅字幕保护」，降温后自动恢复。
+ * 单级核心机身温控保护（@kit.BasicServicesKit thermal）：
+ * - NORMAL: 全速固定 4d/4p，开启神经分割周期抢切与 TTS 播报；
+ * - HOT:    暂停 TTS 播报并关闭周期抢切，切入「高温仅字幕保护」，降温自动恢复。
  */
 export class ThermalMonitor {
   private currentTier: ThermalTier = 'NORMAL';
@@ -19,11 +18,12 @@ export class ThermalMonitor {
   private callback: ThermalChangeCallback | null = null;
 
   static mapThermalLevel(level: thermal.ThermalLevel): ThermalTier {
-    if (level === thermal.ThermalLevel.COOL || level === thermal.ThermalLevel.NORMAL) {
+    if (
+      level === thermal.ThermalLevel.COOL ||
+      level === thermal.ThermalLevel.NORMAL ||
+      level === thermal.ThermalLevel.WARM
+    ) {
       return 'NORMAL';
-    }
-    if (level === thermal.ThermalLevel.WARM) {
-      return 'WARM';
     }
     return 'HOT';
   }
@@ -54,7 +54,7 @@ export class ThermalMonitor {
         }
       });
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'Thermal monitor unavailable on device: %{public}s', JSON.stringify(err));
+      hilog.warn(DOMAIN, TAG, 'Thermal monitor unavailable: %{public}s', JSON.stringify(err));
       this.currentTier = 'NORMAL';
       onChange('NORMAL');
     }

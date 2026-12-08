@@ -1,4 +1,27 @@
 export type TargetLangCode = 'zh' | 'en' | 'ja' | 'ko' | 'yue';
+export type SourceLangLockCode = 'auto' | TargetLangCode;
+
+export interface SourceLangOption {
+  code: SourceLangLockCode;
+  label: string;
+}
+
+export const SOURCE_LANG_OPTIONS: SourceLangOption[] = [
+  { code: 'auto', label: '自动' },
+  { code: 'zh', label: '中文' },
+  { code: 'en', label: '英语' },
+  { code: 'ja', label: '日语' },
+  { code: 'ko', label: '韩语' },
+  { code: 'yue', label: '粤语' },
+];
+
+export function normalizeSourceLangLock(code: string): SourceLangLockCode {
+  const c: string = code.trim().toLowerCase();
+  if (c === 'zh' || c === 'en' || c === 'ja' || c === 'ko' || c === 'yue') {
+    return c as SourceLangLockCode;
+  }
+  return 'auto';
+}
 
 export interface LanguageOption {
   code: TargetLangCode;
@@ -72,12 +95,57 @@ export function findSpeechSpeedConfig(id: string): SpeechSpeedConfig {
   return SPEECH_SPEED_OPTIONS[1];
 }
 
-export type ThermalTier = 'NORMAL' | 'WARM' | 'HOT';
+export type VadSegmentationPresetId = 'FAST' | 'BALANCED' | 'LONG';
+
+export interface VadSegmentationConfig {
+  id: VadSegmentationPresetId;
+  label: string;
+  detail: string;
+  threshold: number;
+  minSpeechSec: number;
+  minSilenceSec: number;
+  maxSpeechSec: number;
+}
+
+export const VAD_SEGMENTATION_PRESETS: VadSegmentationConfig[] = [
+  { id: 'FAST', label: '较快', detail: '0.45s 停顿', threshold: 0.42, minSpeechSec: 0.30, minSilenceSec: 0.45, maxSpeechSec: 10.0 },
+  { id: 'BALANCED', label: '标准整句', detail: '0.65s 停顿', threshold: 0.40, minSpeechSec: 0.35, minSilenceSec: 0.65, maxSpeechSec: 10.0 },
+  { id: 'LONG', label: '长句连贯', detail: '1.00s 停顿', threshold: 0.38, minSpeechSec: 0.45, minSilenceSec: 1.00, maxSpeechSec: 10.0 },
+];
+
+export function findVadSegmentationConfig(id: string): VadSegmentationConfig {
+  for (let i = 0; i < VAD_SEGMENTATION_PRESETS.length; i++) {
+    if (VAD_SEGMENTATION_PRESETS[i].id === id) {
+      return VAD_SEGMENTATION_PRESETS[i];
+    }
+  }
+  return VAD_SEGMENTATION_PRESETS[1];
+}
+
+export type ThermalTier = 'NORMAL' | 'HOT';
+
+export interface LocalTurnSegmentItem {
+  samples: Float32Array;
+  cleanMask: Uint8Array;
+  frameHopSamples: number;
+  cleanDurationSec: number;
+  overlapRatio: number;
+  capturedAtMs: number;
+}
 
 export interface AsrRecognizedOutput {
   text: string;
   detectedLang: string;
   backend: string;
+  encoderMs?: number;
+  decodeMs?: number;
+  genTokens?: number;
+}
+
+export interface SpeakerExtractOutput {
+  embedding: Float32Array;
+  cleanDurationSec: number;
+  lowQuality: boolean;
 }
 
 export interface SpeakerDecisionResult {
@@ -91,6 +159,7 @@ export interface TranslationMetricStats {
   prefillMs: number;
   decodeMs: number;
   promptTokens: number;
+  cachedTokens: number;
   genTokens: number;
   totalMs: number;
   tokensPerSec: number;
@@ -98,43 +167,12 @@ export interface TranslationMetricStats {
 }
 
 export interface StageLatencyInfo {
-  vadTailSilenceMs: number;
-  queueWaitMs: number;
   asrMs: number;
   speakerMs: number;
-  parallelVoiceMs: number;
   translateMs: number;
-  translatePrefillMs: number | null;
-  translateDecodeMs: number | null;
-  translateGenTokens: number | null;
   translateTokensPerSec: number | null;
-  ttsFirstClauseMs: number | null;
   totalSubtitleMs: number;
   totalAudioTtfaMs: number | null;
-}
-
-export interface PipelinePerfStats {
-  sampleCount: number;
-  latest: StageLatencyInfo | null;
-  avgQueueWaitMs: number;
-  avgAsrMs: number;
-  avgSpeakerMs: number;
-  avgTranslateMs: number;
-  avgTokensPerSec: number;
-  avgTtsFirstClauseMs: number | null;
-  avgSubtitleTotalMs: number;
-  avgAudioTtfaMs: number | null;
-}
-
-export interface BenchmarkReportData {
-  runAtMs: number;
-  sampleDurationSec: number;
-  asrRecognizedPreview: string;
-  sourceText: string;
-  translatedText: string;
-  breakdown: StageLatencyInfo;
-  ttsFullSentenceMs: number;
-  backendSummary: string;
 }
 
 export interface SessionSpeakerItem {
@@ -155,9 +193,9 @@ export function getSpeakerDisplayName(profile: SessionSpeakerItem): string {
 @ObservedV2
 export class SubtitleRecord {
   public id: number;
-  public role: SpeakerRoleType;
-  public detectedLang: string;
-  public originalText: string;
+  @Trace public role: SpeakerRoleType;
+  @Trace public detectedLang: string;
+  @Trace public originalText: string;
   @Trace public translatedText: string | null;
   @Trace public isTranslating: boolean;
   @Trace public speakerId: string | null;
@@ -192,19 +230,12 @@ export class SubtitleRecord {
 
 export interface AudioRouteInfo {
   builtInMicName: string | null;
-  headphoneName: string | null;
-  headphoneTypeLabel: string | null;
-  isHeadphoneConnected: boolean;
   isBuiltInMicAvailable: boolean;
-  isSingleStreamLocked: boolean;
+  isMicLocked: boolean;
 }
 
-export interface NpuRuntimeInfo {
-  arch: string;
-  cpuFeatures: string;
-  hasNnrtAccelerator: boolean;
-  nnrtDeviceSummary: string;
-  hasCannLlmLibrary: boolean;
+export interface EngineStatusSummary {
+  segmenterBackend: string;
   asrBackend: string;
   speakerBackend: string;
   translatorBackend: string;
@@ -213,7 +244,8 @@ export interface NpuRuntimeInfo {
 
 export type OfflineModelKind =
   | 'SILERO_VAD'
-  | 'SENSE_VOICE_ASR'
+  | 'SPEAKER_SEGMENTATION'
+  | 'FUN_ASR_MLT_NANO'
   | 'CAMPP_SPEAKER'
   | 'HY_MT3_TRANSLATOR'
   | 'KOKORO_MULTILINGUAL_TTS';

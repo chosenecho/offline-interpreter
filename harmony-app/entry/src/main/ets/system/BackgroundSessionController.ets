@@ -3,7 +3,6 @@ import { window } from '@kit.ArkUI';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { vibrator } from '@kit.SensorServiceKit';
 
 const DOMAIN: number = 0x3202;
 const TAG: string = 'BgSessionCtrl';
@@ -14,11 +13,10 @@ export interface MediaControlHooks {
 }
 
 /**
- * 鸿蒙原生后台保活 + 锁屏播控 + 常亮 + 线性马达触感管理器：
- * - @kit.BackgroundTasksKit: AUDIO_RECORDING + AUDIO_PLAYBACK 长时任务；
+ * 鸿蒙原生后台保活 + 锁屏播控 + 常亮管理器：
+ * - @kit.BackgroundTasksKit: audioRecording + audioPlayback 长时任务；
  * - @kit.AVSessionKit: 锁屏/控制中心一键暂停与恢复；
- * - window.setWindowKeepScreenOn: 听译中屏幕常亮；
- * - @kit.SensorServiceKit: 0.65s 长按停止触感震动反馈。
+ * - window.setWindowKeepScreenOn: 听译中屏幕常亮。
  */
 export class BackgroundSessionController {
   private context: common.UIAbilityContext | null = null;
@@ -76,17 +74,6 @@ export class BackgroundSessionController {
     await this.setKeepScreenOn(false);
     await this.stopAvSession();
     await this.stopBackgroundTask();
-  }
-
-  triggerHaptic(durationMs: number = 35): void {
-    try {
-      vibrator.startVibration(
-        { type: 'time', duration: durationMs },
-        { id: 0, usage: 'touch' }
-      ).catch(() => {});
-    } catch (_err) {
-      // ignore on devices without vibrator
-    }
   }
 
   private async startBackgroundTask(): Promise<void> {

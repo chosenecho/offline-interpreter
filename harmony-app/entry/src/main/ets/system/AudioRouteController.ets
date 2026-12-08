@@ -5,48 +5,26 @@ import { AudioRouteInfo } from '../model/InterpreterModels';
 const DOMAIN: number = 0x3201;
 const TAG: string = 'AudioRouteCtrl';
 
-export type RouteChangeListener = (info: AudioRouteInfo) => void;
 export type PcmFrameCallback = (samples: Float32Array) => void;
 
 /**
- * 强制音频路由锁死控制器（HarmonyOS 26.0.0+ AudioDeviceEnhanceManager）：
- * - 录音：SOURCE_TYPE_MIC + 单流硬锁 DeviceType.MIC（手机内置麦），杜绝拉起蓝牙 HFP 窄带；
- * - 播报：STREAM_USAGE_MUSIC + 单流硬锁 DeviceType.BLUETOOTH_A2DP（或有线/USB 耳机），
- *   耳机热拔出瞬断静音切「仅字幕模式」，彻底杜绝公放社死。
+ * 极简鸿蒙音频采集与流式播报控制器（v2.0）：
+ * - 录音：使用官方语音识别源 SOURCE_TYPE_VOICE_RECOGNITION + 仅强制锁定手机内置麦克风（防蓝牙 HFP 窄带劣化）；
+ * - 播报：单一流式 AudioRenderer（STREAM_USAGE_MUSIC），输出设备路由完全交由鸿蒙系统自动调度。
  */
 export class AudioRouteController {
   private audioManager: audio.AudioManager;
   private routingManager: audio.AudioRoutingManager;
   private deviceEnhanceManager: audio.AudioDeviceEnhanceManager | null = null;
-  private listeners: RouteChangeListener[] = [];
-
-  private currentRoute: AudioRouteInfo = {
-    builtInMicName: null,
-    headphoneName: null,
-    headphoneTypeLabel: null,
-    isHeadphoneConnected: false,
-    isBuiltInMicAvailable: false,
-    isSingleStreamLocked: false,
-  };
 
   private capturer: audio.AudioCapturer | null = null;
   private isCapturing: boolean = false;
-  private renderer: audio.AudioRenderer | null = null;
+  private activeRenderer: audio.AudioRenderer | null = null;
   private playbackAborted: boolean = false;
-  private monitoring: boolean = false;
-  private abortOnHeadphoneDisconnect: boolean = true;
 
   constructor() {
     this.audioManager = audio.getAudioManager();
     this.routingManager = this.audioManager.getRoutingManager();
-    try {
-      this.routingManager.declareDeviceTypesCompatibility([
-        audio.DeviceType.NEARLINK,
-        audio.DeviceType.HEARING_AID,
-      ]);
-    } catch (_e) {
-      // ignore on devices below API 26
-    }
     try {
       if (canIUse('SystemCapability.Multimedia.Audio.DeviceEnhance')) {
         this.deviceEnhanceManager = this.audioManager.getDeviceEnhanceManager();
@@ -55,122 +33,21 @@ export class AudioRouteController {
       hilog.warn(DOMAIN, TAG, 'AudioDeviceEnhanceManager unavailable: %{public}s', JSON.stringify(err));
       this.deviceEnhanceManager = null;
     }
-    this.refreshDevices();
-  }
-
-  setAbortOnHeadphoneDisconnect(enabled: boolean): void {
-    this.abortOnHeadphoneDisconnect = enabled;
   }
 
   getRouteInfo(): AudioRouteInfo {
-    return this.currentRoute;
-  }
-
-  addListener(cb: RouteChangeListener): void {
-    this.listeners.push(cb);
-    cb(this.currentRoute);
-  }
-
-  removeListener(cb: RouteChangeListener): void {
-    const idx: number = this.listeners.indexOf(cb);
-    if (idx >= 0) {
-      this.listeners.splice(idx, 1);
-    }
-  }
-
-  startMonitoring(): void {
-    if (this.monitoring) {
-      return;
-    }
-    this.monitoring = true;
-    try {
-      this.routingManager.on('deviceChange', audio.DeviceFlag.ALL_DEVICES_FLAG, () => {
-        const wasConnected: boolean = this.currentRoute.isHeadphoneConnected;
-        this.refreshDevices();
-        if (wasConnected && !this.currentRoute.isHeadphoneConnected && this.abortOnHeadphoneDisconnect) {
-          hilog.warn(DOMAIN, TAG, 'Headphone disconnected -> aborting playback immediately to prevent speaker leak');
-          this.abortPlayback();
-        }
-      });
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'deviceChange listener failed: %{public}s', JSON.stringify(err));
-    }
-    this.refreshDevices();
-  }
-
-  stopMonitoring(): void {
-    if (!this.monitoring) {
-      return;
-    }
-    this.monitoring = false;
-    try {
-      this.routingManager.off('deviceChange');
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'off deviceChange error: %{public}s', JSON.stringify(err));
-    }
-  }
-
-  refreshDevices(): AudioRouteInfo {
-    let builtInMic: audio.AudioDeviceDescriptor | null = null;
-    let headphone: audio.AudioDeviceDescriptor | null = null;
-    let headphoneTypeLabel: string | null = null;
-
-    try {
-      const inputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.INPUT_DEVICES_FLAG);
-      for (let i = 0; i < inputs.length; i++) {
-        const d: audio.AudioDeviceDescriptor = inputs[i];
-        if (d.deviceType === audio.DeviceType.MIC) {
-          builtInMic = d;
-          break;
-        }
-      }
-      if (builtInMic === null && inputs.length > 0) {
-        builtInMic = inputs[0];
-      }
-
-      const outputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
-      for (let i = 0; i < outputs.length; i++) {
-        const d: audio.AudioDeviceDescriptor = outputs[i];
-        if (d.deviceType === audio.DeviceType.NEARLINK) {
-          headphone = d;
-          headphoneTypeLabel = '星闪耳机';
-          break;
-        } else if (d.deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
-          headphone = d;
-          headphoneTypeLabel = '蓝牙耳机';
-          break;
-        } else if (
-          d.deviceType === audio.DeviceType.WIRED_HEADSET ||
-          d.deviceType === audio.DeviceType.WIRED_HEADPHONES ||
-          d.deviceType === audio.DeviceType.USB_HEADSET ||
-          d.deviceType === audio.DeviceType.HEARING_AID
-        ) {
-          headphone = d;
-          headphoneTypeLabel = '有线/USB 耳机';
-        }
-      }
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'getDevicesSync failed: %{public}s', JSON.stringify(err));
-    }
-
-    const updated: AudioRouteInfo = {
-      builtInMicName: builtInMic !== null ? (builtInMic.name || '内置麦克风') : null,
-      headphoneName: headphone !== null ? (headphone.name || headphoneTypeLabel || '蓝牙耳机') : null,
-      headphoneTypeLabel: headphoneTypeLabel,
-      isHeadphoneConnected: headphone !== null,
-      isBuiltInMicAvailable: builtInMic !== null,
-      isSingleStreamLocked: this.deviceEnhanceManager !== null,
+    const mic: audio.AudioDeviceDescriptor | null = this.findBuiltInMicDescriptor();
+    return {
+      builtInMicName: mic !== null ? (mic.name || '内置麦克风') : null,
+      isBuiltInMicAvailable: mic !== null,
+      isMicLocked: this.deviceEnhanceManager !== null && mic !== null,
     };
-    this.currentRoute = updated;
-    for (let i = 0; i < this.listeners.length; i++) {
-      this.listeners[i](updated);
-    }
-    return updated;
   }
 
   private findBuiltInMicDescriptor(): audio.AudioDeviceDescriptor | null {
     try {
-      const inputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.INPUT_DEVICES_FLAG);
+      const inputs: audio.AudioDeviceDescriptors =
+        this.routingManager.getDevicesSync(audio.DeviceFlag.INPUT_DEVICES_FLAG);
       for (let i = 0; i < inputs.length; i++) {
         if (inputs[i].deviceType === audio.DeviceType.MIC) {
           return inputs[i];
@@ -178,30 +55,6 @@ export class AudioRouteController {
       }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'findBuiltInMicDescriptor failed: %{public}s', JSON.stringify(err));
-    }
-    return null;
-  }
-
-  private findHeadphoneDescriptor(): audio.AudioDeviceDescriptor | null {
-    try {
-      const outputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
-      for (let i = 0; i < outputs.length; i++) {
-        if (outputs[i].deviceType === audio.DeviceType.NEARLINK ||
-          outputs[i].deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
-          return outputs[i];
-        }
-      }
-      for (let i = 0; i < outputs.length; i++) {
-        const dt: audio.DeviceType = outputs[i].deviceType;
-        if (dt === audio.DeviceType.WIRED_HEADSET ||
-          dt === audio.DeviceType.WIRED_HEADPHONES ||
-          dt === audio.DeviceType.USB_HEADSET ||
-          dt === audio.DeviceType.HEARING_AID) {
-          return outputs[i];
-        }
-      }
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'findHeadphoneDescriptor failed: %{public}s', JSON.stringify(err));
     }
     return null;
   }
@@ -217,7 +70,7 @@ export class AudioRouteController {
       encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
     };
     const capturerInfo: audio.AudioCapturerInfo = {
-      source: audio.SourceType.SOURCE_TYPE_MIC,
+      source: audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION,
       capturerFlags: 0,
     };
     const options: audio.AudioCapturerOptions = {
@@ -229,12 +82,12 @@ export class AudioRouteController {
       const cap: audio.AudioCapturer = await audio.createAudioCapturer(options);
       this.capturer = cap;
 
-      // HarmonyOS 26.0.0 单流硬锁手机内置麦克风
+      // 仅锁定输入为手机内置麦克风，防止系统拉起蓝牙 HFP 窄带通话链路
       const micDesc: audio.AudioDeviceDescriptor | null = this.findBuiltInMicDescriptor();
       if (this.deviceEnhanceManager !== null && micDesc !== null) {
         try {
           await this.deviceEnhanceManager.selectInputDeviceForAudioCapturer(cap, micDesc);
-          hilog.info(DOMAIN, TAG, 'Locked AudioCapturer input to built-in MIC: %{public}s', micDesc.name);
+          hilog.info(DOMAIN, TAG, 'Locked capture input to built-in MIC: %{public}s', micDesc.name);
         } catch (lockErr) {
           hilog.warn(DOMAIN, TAG, 'selectInputDeviceForAudioCapturer fallback: %{public}s', JSON.stringify(lockErr));
         }
@@ -280,7 +133,7 @@ export class AudioRouteController {
   }
 
   /**
-   * 录制固定时长（用于 5 秒本人声纹注册），全程内存处理零落盘。
+   * 录制固定时长音频（用于 7 秒中英双语本人声纹录入），全程内存流转零落盘。
    */
   async recordClip(
     durationMs: number,
@@ -316,8 +169,7 @@ export class AudioRouteController {
           collected.set(frame.subarray(0, copyLen), offset);
           offset += copyLen;
         }
-        const prog: number = Math.min(1.0, offset / Math.max(1, targetSamples));
-        onProgress(prog, rms);
+        onProgress(Math.min(1.0, offset / Math.max(1, targetSamples)), rms);
         if (offset >= targetSamples) {
           finish();
         }
@@ -339,7 +191,7 @@ export class AudioRouteController {
 
   abortPlayback(): void {
     this.playbackAborted = true;
-    const rend: audio.AudioRenderer | null = this.renderer;
+    const rend: audio.AudioRenderer | null = this.activeRenderer;
     if (rend !== null) {
       try {
         rend.stop().catch(() => {});
@@ -350,185 +202,40 @@ export class AudioRouteController {
   }
 
   /**
-   * 仅在耳机连接状态下通过 STREAM_USAGE_MUSIC + A2DP 通道播报 PCM16 音频。
-   * 未连接耳机时立即返回 false（绝不走扬声器公放）。
-   */
-  async playPcm16ToHeadphone(
-    pcm16: Int16Array,
-    sampleRate: number,
-    speed: number = 1.0,
-    allowWithoutHeadphone: boolean = false
-  ): Promise<boolean> {
-    if (pcm16.length === 0) {
-      return false;
-    }
-    this.refreshDevices();
-    if (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected) {
-      hilog.info(DOMAIN, TAG, 'No headphone connected -> skipping audio playback');
-      return false;
-    }
-
-    this.playbackAborted = false;
-    const mappedRate: audio.AudioSamplingRate = this.mapSampleRate(sampleRate);
-    const streamInfo: audio.AudioStreamInfo = {
-      samplingRate: mappedRate,
-      channels: audio.AudioChannel.CHANNEL_1,
-      sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
-      encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
-    };
-    const rendererInfo: audio.AudioRendererInfo = {
-      usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
-      rendererFlags: 0,
-    };
-    const options: audio.AudioRendererOptions = {
-      streamInfo: streamInfo,
-      rendererInfo: rendererInfo,
-    };
-
-    let rend: audio.AudioRenderer | null = null;
-    try {
-      rend = await audio.createAudioRenderer(options);
-      this.renderer = rend;
-
-      // HarmonyOS 26.0.0 单流硬锁蓝牙 A2DP 耳机
-      const hpDesc: audio.AudioDeviceDescriptor | null = this.findHeadphoneDescriptor();
-      if (this.deviceEnhanceManager !== null && hpDesc !== null) {
-        try {
-          await this.deviceEnhanceManager.selectOutputDeviceForAudioRenderer(rend, hpDesc);
-        } catch (lockErr) {
-          hilog.warn(DOMAIN, TAG, 'selectOutputDeviceForAudioRenderer fallback: %{public}s', JSON.stringify(lockErr));
-        }
-      }
-
-      const clampedSpeed: number = Math.max(0.5, Math.min(2.0, speed));
-      try {
-        rend.setSpeed(clampedSpeed);
-      } catch (_e) {
-        // ignore if unsupported on emulator
-      }
-
-      const byteBuffer: Uint8Array = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
-      let cursor: number = 0;
-
-      await new Promise<void>(async (resolve: () => void) => {
-        let done: boolean = false;
-        const finish = (): void => {
-          if (!done) {
-            done = true;
-            resolve();
-          }
-        };
-
-        if (rend === null) {
-          finish();
-          return;
-        }
-
-        rend.on('writeData', (buf: ArrayBuffer): audio.AudioDataCallbackResult => {
-          if (this.playbackAborted || (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected)) {
-            finish();
-            return audio.AudioDataCallbackResult.INVALID;
-          }
-          const remain: number = byteBuffer.byteLength - cursor;
-          if (remain <= 0) {
-            finish();
-            return audio.AudioDataCallbackResult.INVALID;
-          }
-          const dst: Uint8Array = new Uint8Array(buf);
-          const toCopy: number = Math.min(dst.byteLength, remain);
-          dst.set(byteBuffer.subarray(cursor, cursor + toCopy), 0);
-          if (toCopy < dst.byteLength) {
-            dst.fill(0, toCopy);
-          }
-          cursor += toCopy;
-          if (cursor >= byteBuffer.byteLength) {
-            setTimeout(() => {
-              finish();
-            }, 60);
-          }
-          return audio.AudioDataCallbackResult.VALID;
-        });
-
-        try {
-          await rend.start();
-        } catch (startErr) {
-          hilog.warn(DOMAIN, TAG, 'AudioRenderer start error: %{public}s', JSON.stringify(startErr));
-          finish();
-        }
-      });
-
-      return !this.playbackAborted;
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'playPcm16ToHeadphone failed: %{public}s', JSON.stringify(err));
-      return false;
-    } finally {
-      if (rend !== null) {
-        try {
-          rend.off('writeData');
-          await rend.stop();
-          await rend.release();
-        } catch (_e) {
-          // ignore
-        }
-      }
-      if (this.renderer === rend) {
-        this.renderer = null;
-      }
-    }
-  }
-
-  /**
-   * 创建边收边播的流式 AudioRenderer 会话（CoreSpeechKit onData 首个分片到达即发声，零整句缓冲）
+   * 创建单一流式播报会话：遵循系统默认音频路由（星闪/蓝牙 A2DP/有线/扬声器均由鸿蒙系统调度）。
    */
   async createStreamingPlayback(
     sampleRate: number,
-    speed: number = 1.0,
-    allowWithoutHeadphone: boolean = false
+    speed: number = 1.0
   ): Promise<StreamingAudioSession | null> {
-    this.refreshDevices();
-    if (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected) {
-      return null;
-    }
     this.playbackAborted = false;
-    const mappedRate: audio.AudioSamplingRate = this.mapSampleRate(sampleRate);
-    const streamInfo: audio.AudioStreamInfo = {
-      samplingRate: mappedRate,
-      channels: audio.AudioChannel.CHANNEL_1,
-      sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
-      encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
-    };
-    const rendererInfo: audio.AudioRendererInfo = {
-      usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
-      rendererFlags: 0,
-    };
     const options: audio.AudioRendererOptions = {
-      streamInfo: streamInfo,
-      rendererInfo: rendererInfo,
+      streamInfo: {
+        samplingRate: this.mapSampleRate(sampleRate),
+        channels: audio.AudioChannel.CHANNEL_1,
+        sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+        encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
+      },
+      rendererInfo: {
+        usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
+        rendererFlags: 0,
+      },
     };
 
     try {
       const rend: audio.AudioRenderer = await audio.createAudioRenderer(options);
-      this.renderer = rend;
-      const hpDesc: audio.AudioDeviceDescriptor | null = this.findHeadphoneDescriptor();
-      if (this.deviceEnhanceManager !== null && hpDesc !== null) {
-        try {
-          await this.deviceEnhanceManager.selectOutputDeviceForAudioRenderer(rend, hpDesc);
-        } catch (lockErr) {
-          hilog.warn(DOMAIN, TAG, 'stream selectOutputDevice fallback: %{public}s', JSON.stringify(lockErr));
-        }
-      }
-      const clampedSpeed: number = Math.max(0.5, Math.min(2.0, speed));
+      this.activeRenderer = rend;
       try {
-        rend.setSpeed(clampedSpeed);
+        rend.setSpeed(Math.max(0.5, Math.min(2.0, speed)));
       } catch (_e) {
-        // ignore if unsupported
+        // ignore on devices without renderer speed support
       }
       return new StreamingAudioSession(
         rend,
-        () => this.playbackAborted || (!allowWithoutHeadphone && !this.currentRoute.isHeadphoneConnected),
-        () => {
-          if (this.renderer === rend) {
-            this.renderer = null;
+        (): boolean => this.playbackAborted,
+        (): void => {
+          if (this.activeRenderer === rend) {
+            this.activeRenderer = null;
           }
         }
       );
