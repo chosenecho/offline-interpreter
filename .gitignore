@@ -1,0 +1,42 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+
+# Logs & JVM crash dumps
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# Android / Gradle
+android-app/.gradle/
+android-app/.idea/
+android-app/.kotlin/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/captures/
+android-app/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Native binaries & downloaded third-party deps (fetch/build via scripts)
+android-app/app/libs/*.aar
+android-app/app/src/main/jniLibs/**/*.so
+android-app/app/src/main/cpp/third_party/
+
+# Python / PC PoC
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+pc-poc/models/
+pc-poc/data/*.wav
+pc-poc/data/*.npy
