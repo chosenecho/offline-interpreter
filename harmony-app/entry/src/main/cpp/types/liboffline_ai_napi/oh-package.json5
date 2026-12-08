@@ -1,0 +1,6 @@
+{
+  "name": "liboffline_ai_napi.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "Native C++ N-API AI runtime (llama.cpp KleidiAI/AVX2 + CANNKit LLM dlopen + MindSpore Lite NNRt NPU)"
+}

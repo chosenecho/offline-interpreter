@@ -40,3 +40,19 @@ venv/
 pc-poc/models/
 pc-poc/data/*.wav
 pc-poc/data/*.npy
+
+# HarmonyOS / DevEco / Hvigor
+harmony-app/.hvigor/
+harmony-app/.idea/
+harmony-app/oh_modules/
+harmony-app/build/
+harmony-app/entry/oh_modules/
+harmony-app/entry/build/
+harmony-app/entry/.cxx/
+harmony-app/entry/libs/**/*.so
+harmony-app/oh-package-lock.json5
+harmony-app/entry/oh-package-lock.json5
+*.hap
+*.hsp
+*.app
+

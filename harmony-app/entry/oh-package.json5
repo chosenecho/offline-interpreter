@@ -1,0 +1,14 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "HarmonyOS native offline simultaneous interpreter",
+  "main": "",
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "sherpa_onnx": "1.13.3",
+    "liboffline_ai_napi.so": "file:./src/main/cpp/types/liboffline_ai_napi"
+  },
+  "devDependencies": {},
+  "dynamicDependencies": {}
+}

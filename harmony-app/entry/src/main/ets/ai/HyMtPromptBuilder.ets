@@ -1,0 +1,122 @@
+import { LanguageOption } from '../model/InterpreterModels';
+
+interface PromptTurnEntry {
+  source: string;
+  target: string | null;
+  speakerLabel: string | null;
+  tsMs: number;
+}
+
+const GENERIC_SPEAKER_PREFIX_RE: RegExp =
+  /^\s*(?:[\(\[【]\s*(?:说话人\s*[A-F]|我|对方)\s*[\)\]】]|(?:说话人\s*[A-F]|译文|翻译结果))\s*[:：]?\s*/;
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 1:1 对齐 Hy-MT3-1.8B 官方 Prompt 规范与多说话人 2 轮 / 260 字符 / 60 秒上下文滑动窗口。
+ */
+export class HyMtPromptBuilder {
+  private readonly maxTurns: number;
+  private readonly maxChars: number;
+  private readonly expireMs: number;
+  private history: PromptTurnEntry[] = [];
+
+  constructor(maxTurns: number = 2, maxChars: number = 260, expireMs: number = 60000) {
+    this.maxTurns = maxTurns;
+    this.maxChars = maxChars;
+    this.expireMs = expireMs;
+  }
+
+  buildPrompt(
+    sourceText: string,
+    targetLang: LanguageOption,
+    nowMs: number = Date.now(),
+    currentSpeakerLabel: string | null = null
+  ): string {
+    const bg: string = this.buildBackground(nowMs);
+    const src: string = sourceText.trim();
+    if (bg.length > 0) {
+      const speakerHint: string =
+        currentSpeakerLabel !== null && currentSpeakerLabel.trim().length > 0
+          ? `（当前发言：${currentSpeakerLabel.trim()}）`
+          : '';
+      return `【背景信息】\n${bg}\n\n` +
+        `请结合背景信息将以下文本翻译为${targetLang.displayName}${speakerHint}，` +
+        `注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。\n\n` +
+        `【待翻译文本】\n${src}`;
+    }
+    return this.buildDirectPrompt(src, targetLang);
+  }
+
+  buildDirectPrompt(sourceText: string, targetLang: LanguageOption): string {
+    return `将以下文本翻译为${targetLang.displayName}，注意只需要输出翻译后的结果，不要额外解释：\n\n${sourceText.trim()}`;
+  }
+
+  recordTurn(
+    source: string,
+    target: string | null,
+    nowMs: number = Date.now(),
+    speakerLabel: string | null = null
+  ): void {
+    const cleanSrc: string = source.trim();
+    if (cleanSrc.length === 0) {
+      return;
+    }
+    const cleanTarget: string | null = target !== null && target.trim().length > 0 ? target.trim() : null;
+    const cleanSpeaker: string | null =
+      speakerLabel !== null && speakerLabel.trim().length > 0 ? speakerLabel.trim() : null;
+    this.history.push({
+      source: cleanSrc,
+      target: cleanTarget,
+      speakerLabel: cleanSpeaker,
+      tsMs: nowMs,
+    });
+    while (this.history.length > this.maxTurns) {
+      this.history.shift();
+    }
+  }
+
+  sanitizeOutput(rawOutput: string, currentSpeakerLabel: string | null = null): string {
+    let cleaned: string = rawOutput.trim().replace(GENERIC_SPEAKER_PREFIX_RE, '').trim();
+    if (currentSpeakerLabel !== null && currentSpeakerLabel.trim().length > 0) {
+      const escaped: string = escapeRegExp(currentSpeakerLabel.trim());
+      const customRe: RegExp = new RegExp(`^\\s*(?:[\\(\\[【]\\s*${escaped}\\s*[\\)\\]】]|${escaped})\\s*[:：]\\s*`);
+      cleaned = cleaned.replace(customRe, '').trim();
+    }
+    return cleaned;
+  }
+
+  clear(): void {
+    this.history = [];
+  }
+
+  private buildBackground(nowMs: number): string {
+    if (this.history.length === 0) {
+      return '';
+    }
+    const last: PromptTurnEntry = this.history[this.history.length - 1];
+    if (nowMs - last.tsMs > this.expireMs) {
+      this.history = [];
+      return '';
+    }
+    let out: string = '';
+    for (let i = 0; i < this.history.length; i++) {
+      const turn: PromptTurnEntry = this.history[i];
+      const prefix: string = turn.speakerLabel !== null ? `[${turn.speakerLabel}] ` : '';
+      const block: string =
+        turn.target !== null
+          ? `${prefix}原文：${turn.source}\n译文：${turn.target}`
+          : `${prefix}发言：${turn.source}`;
+      if (out.length + block.length > this.maxChars && out.length > 0) {
+        break;
+      }
+      if (out.length > 0) {
+        out += '\n';
+      }
+      out += block;
+    }
+    return out;
+  }
+}

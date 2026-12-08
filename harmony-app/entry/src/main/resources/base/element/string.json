@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "全离线端侧同声传译核心模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "离线同声传译主界面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "离线同传"
+    },
+    {
+      "name": "reason_microphone",
+      "value": "用于本地实时采集环境语音与 5 秒本人声纹注册，音频全程仅在设备内存处理、零落盘不上传。"
+    },
+    {
+      "name": "reason_background_running",
+      "value": "用于息屏或切后台时保持同声传译录音与蓝牙耳机译文播报不断线。"
+    },
+    {
+      "name": "reason_internet",
+      "value": "仅用于首次从 ModelScope 下载离线语音与翻译模型权重，听译过程零网络请求。"
+    }
+  ]
+}
