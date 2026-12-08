@@ -6,9 +6,19 @@ import { SpeakerAssignOutcome, SpeakerTracker } from '../main/ets/ai/SpeakerTrac
 import {
   findLanguageOption,
   findSensitivityConfig,
+  InterpretationSessionMeta,
   normalizeSourceLangLock,
+  SessionGroupSection,
+  StoredSessionPayload,
   SubtitleRecord,
 } from '../main/ets/model/InterpreterModels';
+import {
+  buildExportFilename,
+  deriveSmartSessionTitle,
+  formatSessionDuration,
+  formatSessionExport,
+  groupSessionsByDate,
+} from '../main/ets/model/SessionUtils';
 
 export default function coreLogicTest(): void {
   describe('OfflineInterpreterCoreLogic', () => {
@@ -96,25 +106,22 @@ export default function coreLogicTest(): void {
       expect(SpeakerTracker.shouldMergeWithPrevious(closed, 'OTHER', 'A', 400)).assertFalse();
     });
 
-    it('promptBuilderKeepsStaticPrefixFirstForLcpKvCache', 0, () => {
-      const builder: HyMtPromptBuilder = new HyMtPromptBuilder(2, 260, 60000);
+    it('promptBuilderUsesDirectStaticPrefixForLcpKvCache', 0, () => {
+      const builder: HyMtPromptBuilder = new HyMtPromptBuilder();
       const zh = findLanguageOption('zh');
-      const direct: string = builder.buildDirectPrompt('Hello world.', zh);
-      builder.recordTurn('We should ship on Friday.', '我们应该周五发布。', 1000, '说话人 A');
-      const multi: string = builder.buildPrompt('I agree with him.', zh, 5000, '说话人 B');
+      const fr = findLanguageOption('fr');
+      const p1: string = builder.buildPrompt('Hello world.', zh);
+      const p2: string = builder.buildPrompt('I agree with him.', zh);
+      const pFr: string = builder.buildPrompt('Hello world.', fr);
 
-      // Both single-speaker and multi-speaker prompts must start with the exact same static instruction
-      const expectedPrefix: string = '请将以下文本翻译为中文，注意只需要输出翻译后的结果，不要输出说话人标签或额外解释。';
-      expect(direct.indexOf(expectedPrefix)).assertEqual(0);
-      expect(multi.indexOf(expectedPrefix)).assertEqual(0);
-      expect(multi.indexOf('[说话人 A]') >= 0).assertTrue();
-      expect(multi.indexOf('（当前发言：说话人 B）') >= 0).assertTrue();
+      const expectedPrefix: string = '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：';
+      expect(p1.indexOf(expectedPrefix)).assertEqual(0);
+      expect(p2.indexOf(expectedPrefix)).assertEqual(0);
+      expect(p1.indexOf('【背景信息】') < 0).assertTrue();
+      expect(pFr.indexOf('将以下文本翻译为法语') === 0).assertTrue();
 
-      expect(builder.sanitizeOutput('[说话人 B]：我同意他的看法。', '说话人 B')).assertEqual('我同意他的看法。');
-      expect(builder.sanitizeOutput('[Alex]: 我也同意。', 'Alex')).assertEqual('我也同意。');
-
-      const expiredPrompt: string = builder.buildPrompt('Hello again.', zh, 70000, '说话人 A');
-      expect(expiredPrompt.indexOf('【背景信息】') < 0).assertTrue();
+      expect(builder.sanitizeOutput('[说话人 B]：我同意他的看法。')).assertEqual('我同意他的看法。');
+      expect(builder.sanitizeOutput('译文：我也同意。')).assertEqual('我也同意。');
     });
 
     it('textLidAndClauseSplitterWorkCorrectly', 0, () => {
@@ -122,9 +129,9 @@ export default function coreLogicTest(): void {
       expect(detectTextLanguage('Hello everyone, let us begin.', 'auto')).assertEqual('en');
       expect(detectTextLanguage('おはようございます', 'auto')).assertEqual('ja');
       expect(detectTextLanguage('안녕하세요 반갑습니다', 'auto')).assertEqual('ko');
-      expect(detectTextLanguage('你今日食咗饭未呀？', 'auto')).assertEqual('yue');
       expect(detectTextLanguage('Hello', 'ja')).assertEqual('ja');
-      expect(normalizeSourceLangLock('JA')).assertEqual('ja');
+      expect(normalizeSourceLangLock('FR')).assertEqual('fr');
+      expect(normalizeSourceLangLock('DE')).assertEqual('de');
       expect(normalizeSourceLangLock('unknown')).assertEqual('auto');
 
       const clauses: string[] = ClauseSplitter.splitForStreaming(
@@ -132,6 +139,77 @@ export default function coreLogicTest(): void {
       );
       expect(clauses.length).assertEqual(2);
       expect(ClauseSplitter.findReadyClauseEnd('你好世界，今天天气不错。', 0, 'zh') > 0).assertTrue();
+    });
+
+    it('sessionSmartTitleGroupingAndExportWorkCorrectly', 0, () => {
+      // 1. Smart title skips filler utterances
+      const subs: SubtitleRecord[] = [
+        new SubtitleRecord(1, 'OTHER', 'en', 'Um...', '嗯', false, 'A'),
+        new SubtitleRecord(2, 'OTHER', 'en', 'Okay.', '好的。', false, 'A'),
+        new SubtitleRecord(3, 'OTHER', 'en', 'Let us review Q4 budget.', '我们来评审第四季度预算方案。', false, 'A'),
+      ];
+      expect(deriveSmartSessionTitle(subs, 1700000000000)).assertEqual('我们来评审第四季度预算方案。');
+
+      // 2. Duration formatting
+      expect(formatSessionDuration(0)).assertEqual('');
+      expect(formatSessionDuration(45)).assertEqual('45秒');
+      expect(formatSessionDuration(125)).assertEqual('02:05');
+      expect(formatSessionDuration(3661)).assertEqual('1:01:01');
+
+      // 3. Date grouping (今天 / 昨天 / 近 7 天 / 更早)
+      const nowMs: number = new Date(2026, 4, 15, 14, 0, 0).getTime();
+      const dayMs: number = 24 * 60 * 60 * 1000;
+      const sampleSessions: InterpretationSessionMeta[] = [
+        {
+          id: 's1', title: '今天会议', createdAtMs: nowMs - 1000, updatedAtMs: nowMs - 1000,
+          targetLangCode: 'zh', itemCount: 5, previewText: 'a', durationSec: 60,
+        },
+        {
+          id: 's2', title: '昨天会议', createdAtMs: nowMs - dayMs, updatedAtMs: nowMs - dayMs,
+          targetLangCode: 'en', itemCount: 3, previewText: 'b', durationSec: 30,
+        },
+        {
+          id: 's3', title: '三天前', createdAtMs: nowMs - 3 * dayMs, updatedAtMs: nowMs - 3 * dayMs,
+          targetLangCode: 'ja', itemCount: 2, previewText: 'c', durationSec: 20,
+        },
+        {
+          id: 's4', title: '上个月', createdAtMs: nowMs - 20 * dayMs, updatedAtMs: nowMs - 20 * dayMs,
+          targetLangCode: 'zh', itemCount: 8, previewText: 'd', durationSec: 200,
+        },
+      ];
+      const groups: SessionGroupSection[] = groupSessionsByDate(sampleSessions, nowMs);
+      expect(groups.length).assertEqual(4);
+      expect(groups[0].label).assertEqual('今天');
+      expect(groups[1].label).assertEqual('昨天');
+      expect(groups[2].label).assertEqual('近 7 天');
+      expect(groups[3].label).assertEqual('更早');
+
+      // 4. Export formatting & filename sanitization
+      const payload: StoredSessionPayload = {
+        meta: sampleSessions[0],
+        subtitles: [
+          {
+            id: 1, role: 'OTHER', detectedLang: 'en',
+            originalText: 'Good morning.', translatedText: '早上好。',
+            speakerId: 'A', timestampMs: nowMs,
+          },
+          {
+            id: 2, role: 'SELF', detectedLang: 'zh',
+            originalText: '我们开始吧。', translatedText: null,
+            speakerId: null, timestampMs: nowMs + 5000,
+          },
+        ],
+        speakers: [
+          { id: 'A', defaultLabel: '说话人 A', customName: 'Alex', colorIndex: 0, sampleCount: 1 },
+        ],
+      };
+      expect(formatSessionExport(payload, 'TRANSLATION_ONLY')).assertEqual('早上好。\n\n我们开始吧。');
+      const bi: string = formatSessionExport(payload, 'BILINGUAL');
+      expect(bi.indexOf('Alex：Good morning.\n译文：早上好。') >= 0).assertTrue();
+      const md: string = formatSessionExport(payload, 'MARKDOWN_FULL');
+      expect(md.indexOf('# 今天会议') === 0).assertTrue();
+      expect(md.indexOf('时长：01:00') > 0).assertTrue();
+      expect(buildExportFilename('Q4/预算:评审?', 'md')).assertEqual('Q4_预算_评审_.md');
     });
   });
 }

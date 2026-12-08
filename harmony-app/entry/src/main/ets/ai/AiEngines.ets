@@ -671,7 +671,7 @@ export class TranslatorEngineAdapter {
       return;
     }
     try {
-      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 4, 512);
+      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 4, 768);
       if (res.handle > 0) {
         this.handle = res.handle;
         this.backendLabel = `Hy-MT3-1.8B Q4_K_M (${res.backend})`;
@@ -684,34 +684,25 @@ export class TranslatorEngineAdapter {
     }
   }
 
-  recordSelfUtterance(text: string): void {
-    this.promptBuilder.recordTurn(text, null, Date.now(), '我');
-  }
-
-  clearContext(): void {
-    this.promptBuilder.clear();
-  }
-
   async translateStream(
     sourceText: string,
     targetLang: LanguageOption,
-    speakerLabel: string | null,
     onPartial: (partialText: string) => void
   ): Promise<string> {
     const cleanSrc: string = sourceText.trim();
     if (cleanSrc.length === 0 || this.handle <= 0) {
       return '';
     }
-    const prompt: string = this.promptBuilder.buildPrompt(cleanSrc, targetLang, Date.now(), speakerLabel);
+    const prompt: string = this.promptBuilder.buildPrompt(cleanSrc, targetLang);
     let accum: string = '';
     const res: NativeTranslateResult = await nativeAi.translateStreamAsync(
       this.handle,
       prompt,
       0.0,
-      160,
+      192,
       (piece: string): void => {
         accum += piece;
-        const cleaned: string = this.promptBuilder.sanitizeOutput(accum, speakerLabel);
+        const cleaned: string = this.promptBuilder.sanitizeOutput(accum);
         if (cleaned.length > 0) {
           onPartial(cleaned);
         }
@@ -720,7 +711,7 @@ export class TranslatorEngineAdapter {
     if (res.errorMessage.length > 0) {
       hilog.warn(DOMAIN, TAG, 'translateStreamAsync error: %{public}s', res.errorMessage);
     }
-    const translated: string = this.promptBuilder.sanitizeOutput(res.text, speakerLabel);
+    const translated: string = this.promptBuilder.sanitizeOutput(res.text);
     const tps: number = res.decodeMs > 0 ? (res.genTokens * 1000.0) / res.decodeMs : 0;
     this.lastStats = {
       prefillMs: res.prefillMs,
@@ -732,9 +723,6 @@ export class TranslatorEngineAdapter {
       tokensPerSec: tps,
       backend: res.backend,
     };
-    if (translated.length > 0) {
-      this.promptBuilder.recordTurn(cleanSrc, translated, Date.now(), speakerLabel);
-    }
     return translated;
   }
 

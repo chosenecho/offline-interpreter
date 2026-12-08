@@ -1,27 +1,29 @@
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
-const HOLD_GRACE_MS: number = 150;
-const HOLD_DURATION_MS: number = 500;
-const TAP_MAX_MS: number = 340;
+const HOLD_GRACE_MS: number = 140;
+const HOLD_DURATION_MS: number = 510; // 140 + 510 = 650ms
+const TAP_MAX_MS: number = 320;
 
 /**
  * 底部悬浮毛玻璃主控坞（AcousticDockBar）：
- * - 胶囊内三枚圆形按钮严格共线对称（左：静音/播报 · 中：开始/暂停/长按结束 · 右：我的声音）；
- * - 胶囊外下方配备对齐的独立标签行，确保每个图标的功能不言自明且不破坏按钮中轴对齐。
+ * - 防误触交互逻辑：
+ *   1. 待机态：轻点开始听译；
+ *   2. 听译中：轻点忽略防误触（轻提示“长按暂停”），长按 0.65s 进度环满后暂停；
+ *   3. 已暂停：轻点恢复听译，长按 0.65s 赤红进度环满后结束并保存会话。
  */
 @ComponentV2
 export struct AcousticDockBar {
   @Param onOpenVoiceprint: () => void = (): void => {};
 
   @Local holdProgress: number = 0;
-  @Local holdingStop: boolean = false;
+  @Local holdingAction: 'NONE' | 'PAUSE' | 'STOP' = 'NONE';
   @Local idleBreath: number = 0;
 
   private readonly storeRef = interpreterStore;
   private holdTimerId: number = -1;
   private breathTimerId: number = -1;
   private pressStartMs: number = 0;
-  private stopTriggered: boolean = false;
+  private holdCompleted: boolean = false;
 
   aboutToAppear(): void {
     this.breathTimerId = setInterval(() => {
@@ -50,8 +52,12 @@ export struct AcousticDockBar {
     return (Math.sin((this.idleBreath * Math.PI) / 20) + 1) * 0.5;
   }
 
+  private isHolding(): boolean {
+    return this.holdingAction !== 'NONE';
+  }
+
   private outerRingScale(): number {
-    if (this.holdingStop) {
+    if (this.isHolding()) {
       return 1.12;
     }
     if (this.storeRef.isRunning && !this.storeRef.isPaused) {
@@ -61,7 +67,7 @@ export struct AcousticDockBar {
   }
 
   private innerRingScale(): number {
-    if (this.holdingStop) {
+    if (this.isHolding()) {
       return 1.06;
     }
     if (this.storeRef.isRunning && !this.storeRef.isPaused) {
@@ -71,7 +77,10 @@ export struct AcousticDockBar {
   }
 
   private getCenterHintText(): string {
-    if (this.holdingStop) {
+    if (this.holdingAction === 'PAUSE') {
+      return '继续按住暂停';
+    }
+    if (this.holdingAction === 'STOP') {
       return '继续按住结束';
     }
     if (this.storeRef.loadingEngines) {
@@ -83,7 +92,7 @@ export struct AcousticDockBar {
     if (!this.storeRef.isRunning) {
       return '点击开始';
     }
-    return this.storeRef.isPaused ? '点击继续 · 长按结束' : '点击暂停 · 长按结束';
+    return this.storeRef.isPaused ? '点击继续 · 长按结束' : '长按暂停';
   }
 
   private handleCoreTouch(event: TouchEvent): void {
@@ -92,25 +101,30 @@ export struct AcousticDockBar {
     }
     if (event.type === TouchType.Down) {
       this.pressStartMs = Date.now();
-      this.stopTriggered = false;
+      this.holdCompleted = false;
       this.holdProgress = 0;
-      this.holdingStop = false;
+      this.holdingAction = 'NONE';
 
       if (this.storeRef.isRunning) {
+        const targetAction: 'PAUSE' | 'STOP' = this.storeRef.isPaused ? 'STOP' : 'PAUSE';
         this.cancelHoldTimer();
         this.holdTimerId = setInterval(() => {
           const elapsed: number = Date.now() - this.pressStartMs;
           if (elapsed >= HOLD_GRACE_MS) {
-            this.holdingStop = true;
+            this.holdingAction = targetAction;
             const prog: number = Math.min(1.0, (elapsed - HOLD_GRACE_MS) / HOLD_DURATION_MS);
             this.holdProgress = prog;
-            if (prog >= 1.0 && !this.stopTriggered) {
-              this.stopTriggered = true;
+            if (prog >= 1.0 && !this.holdCompleted) {
+              this.holdCompleted = true;
               this.cancelHoldTimer();
-              this.holdingStop = false;
+              this.holdingAction = 'NONE';
               this.holdProgress = 0;
               this.storeRef.triggerHaptic(35);
-              this.storeRef.stopInterpreting();
+              if (targetAction === 'PAUSE') {
+                this.storeRef.setPaused(true);
+              } else {
+                this.storeRef.stopInterpreting();
+              }
             }
           }
         }, 25);
@@ -118,8 +132,8 @@ export struct AcousticDockBar {
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       this.cancelHoldTimer();
       const elapsed: number = Date.now() - this.pressStartMs;
-      const wasTap: boolean = event.type === TouchType.Up && !this.stopTriggered && elapsed < TAP_MAX_MS;
-      this.holdingStop = false;
+      const wasTap: boolean = event.type === TouchType.Up && !this.holdCompleted && elapsed < TAP_MAX_MS;
+      this.holdingAction = 'NONE';
       this.holdProgress = 0;
 
       if (wasTap) {
@@ -135,17 +149,22 @@ export struct AcousticDockBar {
       }
       return;
     }
-    this.storeRef.triggerHaptic(14);
     if (!this.storeRef.isRunning) {
+      this.storeRef.triggerHaptic(14);
       this.storeRef.startInterpreting();
-    } else {
-      this.storeRef.togglePause();
+      return;
     }
+    if (this.storeRef.isPaused) {
+      this.storeRef.triggerHaptic(14);
+      this.storeRef.setPaused(false);
+      return;
+    }
+    // 听译运行中轻点不暂停（防误触），仅轻提醒用户长按即可暂停
+    this.storeRef.showTransientNotice('长按按钮即可暂停', 'info', 1300);
   }
 
   build() {
     Column({ space: 7 }) {
-      // 悬浮毛玻璃胶囊（三枚按钮严格共享同一水平中轴线）
       Row() {
         // 左键：静音/播报
         Button() {
@@ -159,8 +178,8 @@ export struct AcousticDockBar {
                 : $r('app.color.fluid_blue'),
             ])
         }
-        .width(46)
-        .height(46)
+        .width(44)
+        .height(44)
         .type(ButtonType.Circle)
         .backgroundColor(
           this.storeRef.isMuted
@@ -174,16 +193,22 @@ export struct AcousticDockBar {
 
         Blank()
 
-        // 中键：主控声球 + 0.65s 长按停止环
+        // 中键：主控声球 + 0.65s 长按暂停/结束环
         Stack({ alignContent: Alignment.Center }) {
           Column()
             .width(70)
             .height(70)
             .borderRadius(35)
-            .backgroundColor(this.holdingStop ? $r('app.color.danger_soft') : $r('app.color.fluid_aura_soft'))
+            .backgroundColor(
+              this.holdingAction === 'STOP'
+                ? $r('app.color.danger_soft')
+                : (this.holdingAction === 'PAUSE'
+                  ? $r('app.color.warn_soft')
+                  : $r('app.color.fluid_aura_soft'))
+            )
             .opacity(this.storeRef.isRunning && !this.storeRef.isPaused
               ? (0.45 + this.storeRef.liveAudioLevel * 0.45)
-              : (this.holdingStop ? 0.9 : 0.28 + this.breathWave() * 0.16))
+              : (this.isHolding() ? 0.9 : 0.28 + this.breathWave() * 0.16))
             .scale({ x: this.outerRingScale(), y: this.outerRingScale() })
             .animation({ duration: 120, curve: Curve.Friction })
 
@@ -191,12 +216,16 @@ export struct AcousticDockBar {
             .width(62)
             .height(62)
             .borderRadius(31)
-            .backgroundColor(this.holdingStop ? $r('app.color.danger_soft') : $r('app.color.fluid_cyan_soft'))
+            .backgroundColor(
+              this.holdingAction === 'STOP'
+                ? $r('app.color.danger_soft')
+                : $r('app.color.fluid_cyan_soft')
+            )
             .opacity(this.storeRef.isRunning && !this.storeRef.isPaused ? 0.65 : 0.35)
             .scale({ x: this.innerRingScale(), y: this.innerRingScale() })
             .animation({ duration: 120, curve: Curve.Friction })
 
-          if (this.holdingStop || this.holdProgress > 0) {
+          if (this.isHolding() || this.holdProgress > 0) {
             Progress({
               value: Math.round(this.holdProgress * 100),
               total: 100,
@@ -204,7 +233,7 @@ export struct AcousticDockBar {
             })
               .width(66)
               .height(66)
-              .color($r('app.color.danger_solid'))
+              .color(this.holdingAction === 'STOP' ? $r('app.color.danger_solid') : $r('app.color.fluid_blue'))
               .backgroundColor(Color.Transparent)
               .style({ strokeWidth: 3.5, shadow: false })
           }
@@ -216,7 +245,7 @@ export struct AcousticDockBar {
               .borderRadius(28)
               .linearGradient({
                 angle: 135,
-                colors: this.holdingStop
+                colors: this.holdingAction === 'STOP'
                   ? [
                       [$r('app.color.danger_solid'), 0.0],
                       [$r('app.color.danger_solid'), 1.0],
@@ -229,7 +258,7 @@ export struct AcousticDockBar {
               })
               .shadow({
                 radius: 16,
-                color: this.holdingStop ? $r('app.color.danger_soft') : $r('app.color.fluid_aura_soft'),
+                color: this.holdingAction === 'STOP' ? $r('app.color.danger_soft') : $r('app.color.fluid_aura_soft'),
                 offsetY: 5,
               })
 
@@ -256,7 +285,7 @@ export struct AcousticDockBar {
           .height(56)
           .borderRadius(28)
           .clip(true)
-          .scale({ x: this.holdingStop ? 0.94 : 1.0, y: this.holdingStop ? 0.94 : 1.0 })
+          .scale({ x: this.isHolding() ? 0.94 : 1.0, y: this.isHolding() ? 0.94 : 1.0 })
           .animation({ duration: 140, curve: Curve.EaseOut })
         }
         .width(72)
@@ -267,7 +296,7 @@ export struct AcousticDockBar {
 
         Blank()
 
-        // 右键：我的声音与多人设置
+        // 右键：我的声音
         Stack({ alignContent: Alignment.TopEnd }) {
           Button() {
             SymbolGlyph($r('sys.symbol.waveform'))
@@ -278,8 +307,8 @@ export struct AcousticDockBar {
                   : $r('sys.color.icon_primary'),
               ])
           }
-          .width(46)
-          .height(46)
+          .width(44)
+          .height(44)
           .type(ButtonType.Circle)
           .backgroundColor(
             this.storeRef.hasVoiceprint && this.storeRef.voiceprintEnabled
@@ -299,14 +328,13 @@ export struct AcousticDockBar {
               .margin({ top: 3, right: 3 })
           }
         }
-        .width(46)
-        .height(46)
+        .width(44)
+        .height(44)
       }
-      .width('84%')
-      .constraintSize({ maxWidth: 296 })
-      .height(76)
-      .padding({ left: 18, right: 18 })
-      .borderRadius(38)
+      .width(232)
+      .height(74)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(37)
       .backgroundColor($r('app.color.glass_dock_bg'))
       .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
       .border({ width: 0.6, color: $r('app.color.glass_dock_border') })
@@ -318,12 +346,18 @@ export struct AcousticDockBar {
         Text(this.storeRef.isMuted ? '已静音' : '播报')
           .fontSize(11)
           .fontColor($r('sys.color.font_tertiary'))
-          .width(54)
+          .width(52)
           .textAlign(TextAlign.Center)
 
         Text(this.getCenterHintText())
           .fontSize(11)
-          .fontColor(this.holdingStop ? $r('app.color.danger_solid') : $r('sys.color.font_tertiary'))
+          .fontColor(
+            this.holdingAction === 'STOP'
+              ? $r('app.color.danger_solid')
+              : (this.holdingAction === 'PAUSE'
+                ? $r('app.color.fluid_blue')
+                : $r('sys.color.font_tertiary'))
+          )
           .layoutWeight(1)
           .textAlign(TextAlign.Center)
           .maxLines(1)
@@ -331,12 +365,11 @@ export struct AcousticDockBar {
         Text('我的声音')
           .fontSize(11)
           .fontColor($r('sys.color.font_tertiary'))
-          .width(54)
+          .width(52)
           .textAlign(TextAlign.Center)
       }
-      .width('84%')
-      .constraintSize({ maxWidth: 296 })
-      .padding({ left: 14, right: 14 })
+      .width(232)
+      .padding({ left: 10, right: 10 })
     }
     .width('100%')
     .padding({ bottom: 18 })

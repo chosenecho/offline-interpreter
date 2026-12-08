@@ -513,7 +513,7 @@ export struct TranscriptStreamView {
         .height('100%')
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
-        .padding({ left: 16, right: 16, top: 72, bottom: 156 })
+        .padding({ left: 16, right: 16, top: 104, bottom: 156 })
         .onScrollIndex((_start: number, end: number) => {
           const total: number = this.storeRef.subtitles.length;
           this.isNearBottom = total === 0 || end >= total - 2;

@@ -153,6 +153,7 @@ export class InterpretationPipeline {
   setPaused(paused: boolean): void {
     this.paused = paused;
     if (paused) {
+      this.vadWatchdog.reset();
       this.smoothedLevel = 0;
       this.callbacks.onAudioLevelChanged(0);
     }
@@ -424,7 +425,6 @@ export class InterpretationPipeline {
 
     // 3. 双轨说话人聚类（快轨在线匹配 + 慢轨后台 AHC 重聚）
     let assignedSpeakerId: string | null = null;
-    let speakerLabelForPrompt: string | null = null;
     if (decision.role === 'OTHER' && this.multiSpeakerEnabled) {
       const outcome: SpeakerAssignOutcome = this.speakerTracker.assignOtherSpeaker(
         itemId,
@@ -434,7 +434,6 @@ export class InterpretationPipeline {
         spkOut !== null ? spkOut.lowQuality : false
       );
       assignedSpeakerId = outcome.speakerId;
-      speakerLabelForPrompt = this.speakerTracker.displayNameFor(assignedSpeakerId);
       if (outcome.merges.length > 0) {
         this.applyClusterMergesToHistory(outcome.merges);
       }
@@ -487,15 +486,11 @@ export class InterpretationPipeline {
     }
     this.callbacks.onSubtitlesChanged(this.subtitles.slice());
 
-    if (decision.role === 'SELF') {
-      this.translatorEngine.recordSelfUtterance(asr.text);
-      return;
-    }
-    if (!decision.shouldTranslate) {
+    if (decision.role === 'SELF' || !decision.shouldTranslate) {
       return;
     }
 
-    // 5. Hy-MT3 流式翻译（LCP KV-Cache 复用）+ 首子句标点即刻并发播报
+    // 5. Hy-MT3 流式直译（100% 命中静态指令前缀 LCP KV-Cache 复用）+ 首子句标点即刻并发播报
     const langSnap: LanguageOption = this.targetLang;
     const tMtStart: number = Date.now();
     let dispatchedLen: number = 0;
@@ -504,7 +499,6 @@ export class InterpretationPipeline {
     const translated: string = await this.translatorEngine.translateStream(
       asr.text,
       langSnap,
-      speakerLabelForPrompt,
       (partial: string): void => {
         const now: number = Date.now();
         if (now - lastUiMs >= 40) {
@@ -676,7 +670,6 @@ export class InterpretationPipeline {
     };
     this.subtitles = [];
     this.speakerTracker.reset();
-    this.translatorEngine.clearContext();
     this.callbacks.onSubtitlesChanged([]);
     this.callbacks.onSpeakersChanged([]);
     return snap;
@@ -685,6 +678,20 @@ export class InterpretationPipeline {
   restoreClearedSession(snap: SessionClearSnapshot): void {
     this.subtitles = snap.subtitles.slice();
     this.speakerTracker.restore(snap.clusterSnapshot);
+    this.callbacks.onSubtitlesChanged(this.subtitles);
+    this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
+  }
+
+  loadSessionRecords(records: SubtitleRecord[], speakers: SessionSpeakerItem[]): void {
+    this.subtitles = records.slice();
+    let maxId: number = 0;
+    for (let i = 0; i < records.length; i++) {
+      if (records[i].id > maxId) {
+        maxId = records[i].id;
+      }
+    }
+    this.idCounter = maxId + 1;
+    this.speakerTracker.restoreProfiles(speakers);
     this.callbacks.onSubtitlesChanged(this.subtitles);
     this.callbacks.onSpeakersChanged(this.speakerTracker.profileList());
   }

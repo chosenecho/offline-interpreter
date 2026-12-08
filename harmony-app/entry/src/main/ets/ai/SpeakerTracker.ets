@@ -473,6 +473,23 @@ export class SpeakerTracker {
     this.nextSlotIndex = snap.nextSlotIndex;
   }
 
+  restoreProfiles(profiles: SessionSpeakerItem[]): void {
+    this.reset();
+    for (let i = 0; i < profiles.length; i++) {
+      const p: SessionSpeakerItem = profiles[i];
+      this.clusters.set(p.id, {
+        id: p.id,
+        defaultLabel: p.defaultLabel,
+        customName: p.customName,
+        colorIndex: p.colorIndex,
+        centroid: new Float32Array(0),
+        sampleCount: p.sampleCount,
+        userLocked: p.customName !== null && p.customName.trim().length > 0,
+      });
+    }
+    this.nextSlotIndex = profiles.length;
+  }
+
   reset(): void {
     this.clusters.clear();
     this.historyPool = [];

@@ -1,42 +1,65 @@
-export type TargetLangCode = 'zh' | 'en' | 'ja' | 'ko' | 'yue';
+export type TargetLangCode =
+  | 'zh' | 'en' | 'ja' | 'ko'
+  | 'fr' | 'de' | 'es' | 'ru'
+  | 'pt' | 'it' | 'th' | 'vi';
 export type SourceLangLockCode = 'auto' | TargetLangCode;
 
 export interface SourceLangOption {
   code: SourceLangLockCode;
+  flag: string;
+  shortLabel: string;
   label: string;
 }
 
 export const SOURCE_LANG_OPTIONS: SourceLangOption[] = [
-  { code: 'auto', label: '自动' },
-  { code: 'zh', label: '中文' },
-  { code: 'en', label: '英语' },
-  { code: 'ja', label: '日语' },
-  { code: 'ko', label: '韩语' },
-  { code: 'yue', label: '粤语' },
+  { code: 'auto', flag: '🌐', shortLabel: '自动', label: '自动识别' },
+  { code: 'zh', flag: '🇨🇳', shortLabel: '中', label: '中文' },
+  { code: 'en', flag: '🇺🇸', shortLabel: '英', label: '英语' },
+  { code: 'ja', flag: '🇯🇵', shortLabel: '日', label: '日语' },
+  { code: 'ko', flag: '🇰🇷', shortLabel: '韩', label: '韩语' },
+  { code: 'fr', flag: '🇫🇷', shortLabel: '法', label: '法语' },
+  { code: 'de', flag: '🇩🇪', shortLabel: '德', label: '德语' },
+  { code: 'es', flag: '🇪🇸', shortLabel: '西', label: '西班牙语' },
+  { code: 'ru', flag: '🇷🇺', shortLabel: '俄', label: '俄语' },
+  { code: 'pt', flag: '🇵🇹', shortLabel: '葡', label: '葡萄牙语' },
+  { code: 'it', flag: '🇮🇹', shortLabel: '意', label: '意大利语' },
+  { code: 'th', flag: '🇹🇭', shortLabel: '泰', label: '泰语' },
+  { code: 'vi', flag: '🇻🇳', shortLabel: '越', label: '越南语' },
 ];
 
 export function normalizeSourceLangLock(code: string): SourceLangLockCode {
   const c: string = code.trim().toLowerCase();
-  if (c === 'zh' || c === 'en' || c === 'ja' || c === 'ko' || c === 'yue') {
-    return c as SourceLangLockCode;
+  for (let i = 0; i < SOURCE_LANG_OPTIONS.length; i++) {
+    if (SOURCE_LANG_OPTIONS[i].code === c) {
+      return SOURCE_LANG_OPTIONS[i].code;
+    }
   }
   return 'auto';
 }
 
 export interface LanguageOption {
   code: TargetLangCode;
+  flag: string;
   displayName: string;
   shortLabel: string;
   coreSpeechCode: string;
   supportsSystemNpuTts: boolean;
+  supportsKokoroTts: boolean;
 }
 
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
-  { code: 'zh', displayName: '中文', shortLabel: '中', coreSpeechCode: 'zh-CN', supportsSystemNpuTts: true },
-  { code: 'en', displayName: '英语', shortLabel: '英', coreSpeechCode: 'en-US', supportsSystemNpuTts: true },
-  { code: 'ja', displayName: '日语', shortLabel: '日', coreSpeechCode: '', supportsSystemNpuTts: false },
-  { code: 'ko', displayName: '韩语', shortLabel: '韩', coreSpeechCode: '', supportsSystemNpuTts: false },
-  { code: 'yue', displayName: '粤语', shortLabel: '粤', coreSpeechCode: '', supportsSystemNpuTts: false },
+  { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', coreSpeechCode: 'zh-CN', supportsSystemNpuTts: true, supportsKokoroTts: true },
+  { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', coreSpeechCode: 'en-US', supportsSystemNpuTts: true, supportsKokoroTts: true },
+  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
+  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
+  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
+  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
+  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
+  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
+  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
+  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
+  { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
+  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
 ];
 
 export function findLanguageOption(code: string): LanguageOption {
@@ -277,6 +300,40 @@ export interface SpeakerColorSwatch {
   accentHex: string;
   bgLightHex: string;
   bgDarkHex: string;
+}
+
+export interface InterpretationSessionMeta {
+  id: string;
+  title: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  targetLangCode: TargetLangCode;
+  itemCount: number;
+  previewText: string;
+  durationSec: number;
+}
+
+export type SessionExportFormat = 'TRANSLATION_ONLY' | 'BILINGUAL' | 'MARKDOWN_FULL';
+
+export interface SessionGroupSection {
+  label: string;
+  items: InterpretationSessionMeta[];
+}
+
+export interface StoredSubtitleItem {
+  id: number;
+  role: SpeakerRoleType;
+  detectedLang: string;
+  originalText: string;
+  translatedText: string | null;
+  speakerId: string | null;
+  timestampMs: number;
+}
+
+export interface StoredSessionPayload {
+  meta: InterpretationSessionMeta;
+  subtitles: StoredSubtitleItem[];
+  speakers: SessionSpeakerItem[];
 }
 
 export const SPEAKER_PALETTE: SpeakerColorSwatch[] = [

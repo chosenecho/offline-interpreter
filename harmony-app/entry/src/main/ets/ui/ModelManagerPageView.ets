@@ -3,24 +3,11 @@ import { interpreterStore } from '../viewmodel/InterpreterState';
 
 /**
  * 离线语音与翻译包管理页（ModelManagerPageView）：
- * - 全部名称与说明用自然语言表达，一看即懂；
- * - 顶部预留 HdsTitleBar 安全距离，Scroll 顶部对齐。
+ * - 全部 6 项统一为必需离线包，一键下载即启用完整多人抢话切分与多语播报能力。
  */
 @ComponentV2
 export struct ModelManagerPageView {
   private readonly storeRef = interpreterStore;
-
-  private requiredModels(): OfflineModelCatalogItem[] {
-    return this.storeRef.modelManager.catalog.filter(
-      (item: OfflineModelCatalogItem): boolean => item.required
-    );
-  }
-
-  private optionalModels(): OfflineModelCatalogItem[] {
-    return this.storeRef.modelManager.catalog.filter(
-      (item: OfflineModelCatalogItem): boolean => !item.required
-    );
-  }
 
   private statusOf(spec: OfflineModelCatalogItem): ModelDownloadStatus {
     return this.storeRef.modelManager.getStatus(spec.id);
@@ -31,32 +18,6 @@ export struct ModelManagerPageView {
       return `${(mb / 1024).toFixed(2)} GB`;
     }
     return `${mb} MB`;
-  }
-
-  private tagLabel(spec: OfflineModelCatalogItem): string {
-    if (spec.required) {
-      return '必需';
-    }
-    if (spec.kind === 'SPEAKER_SEGMENTATION') {
-      return '推荐';
-    }
-    return '按需';
-  }
-
-  @Builder
-  private buildGroupTitle(title: string, subtitle: string): void {
-    Row() {
-      Text(title)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('sys.color.font_primary'))
-      Blank()
-      Text(subtitle)
-        .fontSize(11)
-        .fontColor($r('sys.color.font_tertiary'))
-    }
-    .width('100%')
-    .padding({ left: 6, right: 6, top: 4 })
   }
 
   @Builder
@@ -73,26 +34,14 @@ export struct ModelManagerPageView {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            Text(this.tagLabel(spec))
-              .fontSize(10)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(
-                spec.required || spec.kind === 'SPEAKER_SEGMENTATION'
-                  ? $r('app.color.fluid_blue')
-                  : $r('sys.color.font_secondary')
-              )
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .borderRadius(8)
-              .backgroundColor(
-                spec.required || spec.kind === 'SPEAKER_SEGMENTATION'
-                  ? $r('app.color.playing_highlight_bg')
-                  : $r('app.color.surface_elevated')
-              )
+            Text(this.formatSize(spec.sizeMb))
+              .fontSize(11)
+              .fontColor($r('sys.color.font_tertiary'))
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          Text(`${this.formatSize(spec.sizeMb)} · ${spec.description}`)
+          Text(spec.description)
             .fontSize(12)
             .fontColor($r('sys.color.font_secondary'))
             .lineHeight(18)
@@ -112,8 +61,8 @@ export struct ModelManagerPageView {
                 .fontSize(15)
                 .fontColor([$r('sys.color.icon_secondary')])
             }
-            .width(32)
-            .height(32)
+            .width(34)
+            .height(34)
             .type(ButtonType.Circle)
             .backgroundColor($r('app.color.surface_elevated'))
             .onClick(() => {
@@ -131,11 +80,11 @@ export struct ModelManagerPageView {
         } else {
           Button() {
             SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-              .fontSize(20)
+              .fontSize(22)
               .fontColor([$r('app.color.fluid_blue')])
           }
-          .width(36)
-          .height(36)
+          .width(38)
+          .height(38)
           .type(ButtonType.Circle)
           .backgroundColor($r('app.color.playing_highlight_bg'))
           .onClick(() => {
@@ -182,11 +131,11 @@ export struct ModelManagerPageView {
               .fontSize(20)
               .fontColor([$r('app.color.fluid_blue')])
             Column({ space: 2 }) {
-              Text(this.storeRef.requiredModelsReady ? '基础语音包已就绪' : '需要下载基础语音包')
+              Text(this.storeRef.requiredModelsReady ? '全部离线语音包已就绪' : '需要下载离线语音与翻译包')
                 .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('sys.color.font_primary'))
-              Text(`必需进度 ${this.storeRef.completedRequiredMb} / ${this.storeRef.totalRequiredMb} MB · 下载后全程断网可用`)
+              Text(`已安装 ${this.storeRef.completedRequiredMb} / ${this.storeRef.totalRequiredMb} MB · 下载后全程断网可用`)
                 .fontSize(12)
                 .fontColor($r('sys.color.font_secondary'))
             }
@@ -198,9 +147,9 @@ export struct ModelManagerPageView {
           Row({ space: 10 }) {
             Button(this.storeRef.isDownloadingAny
               ? '正在下载…'
-              : (this.storeRef.requiredModelsReady ? '检查完整性' : '一键下载全部必需'))
+              : (this.storeRef.requiredModelsReady ? '检查完整性' : '一键下载全部'))
               .layoutWeight(1)
-              .height(40)
+              .height(42)
               .type(ButtonType.Capsule)
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
@@ -214,16 +163,16 @@ export struct ModelManagerPageView {
             Button() {
               Row({ space: 5 }) {
                 SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-                  .fontSize(14)
+                  .fontSize(15)
                   .fontColor([$r('sys.color.icon_primary')])
                 Text('重新加载')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_primary'))
               }
-              .padding({ left: 12, right: 14 })
+              .padding({ left: 13, right: 15 })
             }
-            .height(40)
+            .height(42)
             .type(ButtonType.Capsule)
             .backgroundColor($r('app.color.surface_elevated'))
             .enabled(!this.storeRef.loadingEngines)
@@ -240,22 +189,22 @@ export struct ModelManagerPageView {
         .backgroundColor($r('app.color.surface_card'))
         .border({ width: 0.5, color: $r('app.color.hairline_divider') })
 
-        this.buildGroupTitle('基础必需（4 项）', '离线听写与翻译必需')
-        Column({ space: 10 }) {
-          ForEach(
-            this.requiredModels(),
-            (spec: OfflineModelCatalogItem) => {
-              this.buildModelCard(spec)
-            },
-            (spec: OfflineModelCatalogItem): string => `${spec.id}_${this.storeRef.modelVersionTick}`
-          )
+        Row() {
+          Text(`全部必需语音包（${this.storeRef.modelManager.catalog.length} 项）`)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+          Blank()
+          Text('均保存于手机本地')
+            .fontSize(11)
+            .fontColor($r('sys.color.font_tertiary'))
         }
         .width('100%')
+        .padding({ left: 6, right: 6, top: 4 })
 
-        this.buildGroupTitle('可选增强（2 项）', '多人抢话更准 / 更多语种播报')
         Column({ space: 10 }) {
           ForEach(
-            this.optionalModels(),
+            this.storeRef.modelManager.catalog,
             (spec: OfflineModelCatalogItem) => {
               this.buildModelCard(spec)
             },

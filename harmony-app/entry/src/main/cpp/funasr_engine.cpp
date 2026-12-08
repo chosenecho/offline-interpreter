@@ -13,6 +13,14 @@ std::string lang_code_to_funasr_name(const std::string& code) {
     if (code == "ja") return "日文";
     if (code == "ko") return "韩文";
     if (code == "yue") return "粤语";
+    if (code == "fr") return "法文";
+    if (code == "de") return "德文";
+    if (code == "es") return "西班牙文";
+    if (code == "ru") return "俄文";
+    if (code == "pt") return "葡萄牙文";
+    if (code == "it") return "意大利文";
+    if (code == "th") return "泰文";
+    if (code == "vi") return "越南文";
     return "";
 }
 
@@ -82,7 +90,7 @@ bool FunAsrEngine::init(
     }
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = 512;
+    cparams.n_ctx = 1024;
     cparams.n_batch = 512;
     cparams.n_threads = dec_t;
     cparams.n_threads_batch = pf_t;

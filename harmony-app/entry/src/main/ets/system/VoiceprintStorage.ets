@@ -18,6 +18,7 @@ export interface PersistedUiSettings {
   lockedSourceLang: string;
   asrHotwords: string;
   vadSegmentationId: string;
+  lastSessionId: string;
 }
 
 /**
@@ -98,6 +99,7 @@ export class VoiceprintStorage {
       lockedSourceLang: 'auto',
       asrHotwords: '',
       vadSegmentationId: 'BALANCED',
+      lastSessionId: '',
     };
     if (this.pref === null) {
       return defaults;
@@ -114,6 +116,7 @@ export class VoiceprintStorage {
         lockedSourceLang: this.pref.getSync('lockedSourceLang', 'auto') as string,
         asrHotwords: this.pref.getSync('asrHotwords', '') as string,
         vadSegmentationId: this.pref.getSync('vadSegmentationId', 'BALANCED') as string,
+        lastSessionId: this.pref.getSync('lastSessionId', '') as string,
       };
     } catch (_e) {
       return defaults;

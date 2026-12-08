@@ -46,7 +46,7 @@ export class OfflineModelManager {
       name: '多人抢话增强',
       description: '多人连续发言或插话时，更准确区分谁说了哪句',
       sizeMb: 6,
-      required: false,
+      required: true,
       files: [
         {
           url: `${MS_BASE}/pengzhendong/sherpa-onnx-reverb-diarization-v1/resolve/master/model.onnx`,
@@ -103,10 +103,10 @@ export class OfflineModelManager {
     {
       kind: 'KOKORO_MULTILINGUAL_TTS',
       id: 'kokoro_multilingual_tts',
-      name: '日/韩/粤语音播报包',
-      description: '中英文已自带播报；如需播报日/韩/粤语可下载',
+      name: '多语种语音播报包',
+      description: '支持日/法/西/意/葡等多语种离线语音播报',
       sizeMb: 160,
-      required: false,
+      required: true,
       files: [
         {
           url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/model.int8.onnx`,

@@ -148,8 +148,18 @@ TranslateResult TranslatorEngine::translate(
     }
     tokens.resize(static_cast<size_t>(n_prompt));
 
-    // LCP prefix KV-Cache reuse
+    // Fail-fast if prompt exceeds context window (never silently truncate)
     llama_memory_t mem = llama_get_memory(ctx_);
+    const uint32_t ctx_cap = llama_n_ctx(ctx_);
+    if (static_cast<uint32_t>(tokens.size()) >= ctx_cap) {
+        last_prompt_tokens_.clear();
+        if (mem != nullptr) llama_memory_clear(mem, true);
+        res.error = "Prompt exceeds translator context window (" + std::to_string(tokens.size()) +
+                    " >= " + std::to_string(ctx_cap) + ")";
+        return res;
+    }
+
+    // LCP prefix KV-Cache reuse
     size_t n_common = 0;
     const size_t max_common = std::min(last_prompt_tokens_.size(), tokens.size());
     while (n_common < max_common && last_prompt_tokens_[n_common] == tokens[n_common]) {
@@ -243,6 +253,7 @@ TranslateResult TranslatorEngine::translate(
         last_prompt_tokens_ = std::move(tokens);
     } else {
         last_prompt_tokens_.clear();
+        if (mem != nullptr) llama_memory_clear(mem, true);
     }
 
     const int64_t total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -127,7 +127,7 @@ export class TtsEngine {
       }
     }
 
-    if (this.kokoroTts !== null) {
+    if (this.kokoroTts !== null && targetLang.supportsKokoroTts) {
       return this.streamKokoro(clean, targetLang.code, speed, routeCtrl, onFirstAudioByte);
     }
     return false;
@@ -229,6 +229,28 @@ export class TtsEngine {
     return session.waitAndRelease();
   }
 
+  private mapKokoroSid(langCode: string): number {
+    if (langCode === 'ja') {
+      return 38;
+    }
+    if (langCode === 'es') {
+      return 28;
+    }
+    if (langCode === 'fr') {
+      return 31;
+    }
+    if (langCode === 'it') {
+      return 36;
+    }
+    if (langCode === 'pt') {
+      return 43;
+    }
+    if (langCode === 'zh') {
+      return 46;
+    }
+    return 0;
+  }
+
   private async streamKokoro(
     text: string,
     langCode: string,
@@ -242,7 +264,7 @@ export class TtsEngine {
     try {
       const input: TtsInput = new TtsInput();
       input.text = text;
-      input.sid = langCode === 'ja' ? 37 : (langCode === 'zh' || langCode === 'yue' ? 45 : 0);
+      input.sid = this.mapKokoroSid(langCode);
       input.speed = speed;
       const out: TtsOutput = await this.kokoroTts.generateAsync(input);
       if (out.samples.length === 0) {

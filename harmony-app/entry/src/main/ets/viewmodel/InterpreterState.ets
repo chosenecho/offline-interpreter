@@ -1,5 +1,7 @@
 import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import {
@@ -19,14 +21,18 @@ import {
   findSensitivityConfig,
   findSpeechSpeedConfig,
   findVadSegmentationConfig,
+  InterpretationSessionMeta,
   LanguageOption,
   ModelDownloadStatus,
   normalizeSourceLangLock,
   OfflineModelCatalogItem,
   SensitivityConfig,
+  SessionExportFormat,
   SessionSpeakerItem,
   SourceLangLockCode,
   SpeechSpeedConfig,
+  StoredSessionPayload,
+  StoredSubtitleItem,
   SubtitleRecord,
   TargetLangCode,
   ThermalTier,
@@ -35,6 +41,12 @@ import {
 } from '../model/InterpreterModels';
 import { AudioRouteController } from '../system/AudioRouteController';
 import { BackgroundSessionController } from '../system/BackgroundSessionController';
+import {
+  buildExportFilename,
+  deriveSmartSessionTitle,
+  formatSessionExport,
+  SessionStorage,
+} from '../system/SessionStorage';
 import { ThermalMonitor } from '../system/ThermalMonitor';
 import { PersistedUiSettings, VoiceprintStorage } from '../system/VoiceprintStorage';
 
@@ -80,6 +92,9 @@ export class InterpreterAppStore {
 
   @Trace public subtitles: SubtitleRecord[] = [];
   @Trace public speakerProfiles: SessionSpeakerItem[] = [];
+  @Trace public sessions: InterpretationSessionMeta[] = [];
+  @Trace public currentSessionId: string = '';
+  @Trace public currentSessionTitle: string = '';
   @Trace public canUndoClear: boolean = false;
 
   @Trace public routeInfo: AudioRouteInfo = {
@@ -97,13 +112,14 @@ export class InterpreterAppStore {
   };
 
   @Trace public requiredModelsReady: boolean = false;
-  @Trace public totalRequiredMb: number = 2310;
+  @Trace public totalRequiredMb: number = 2476;
   @Trace public completedRequiredMb: number = 0;
   @Trace public isDownloadingAny: boolean = false;
   @Trace public modelVersionTick: number = 0;
 
   public readonly modelManager: OfflineModelManager = new OfflineModelManager();
   private readonly storage: VoiceprintStorage = new VoiceprintStorage();
+  private readonly sessionStorage: SessionStorage = new SessionStorage();
   private readonly routeCtrl: AudioRouteController = new AudioRouteController();
   private readonly bgCtrl: BackgroundSessionController = new BackgroundSessionController();
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
@@ -121,6 +137,10 @@ export class InterpreterAppStore {
   private undoTimerId: number = -1;
   private elapsedTimerId: number = -1;
   private noticeTimerId: number = -1;
+  private persistTimerId: number = -1;
+  private currentSessionCreatedAtMs: number = Date.now();
+  private hasCustomSessionTitle: boolean = false;
+  private suppressPersist: boolean = false;
 
   async init(context: common.UIAbilityContext, mainWin: window.Window | null): Promise<void> {
     if (this.initialized) {
@@ -132,7 +152,9 @@ export class InterpreterAppStore {
     this.context = context;
     this.bgCtrl.attach(context, mainWin);
     await this.storage.init(context);
+    this.sessionStorage.init(context);
     this.modelManager.init(context);
+    this.sessions = this.sessionStorage.listSessions();
 
     const saved: PersistedUiSettings = this.storage.loadSettings();
     this.largeSubtitleFont = saved.largeSubtitleFont;
@@ -163,9 +185,11 @@ export class InterpreterAppStore {
       {
         onSubtitlesChanged: (items: SubtitleRecord[]): void => {
           this.subtitles = items;
+          this.scheduleSessionPersist();
         },
         onSpeakersChanged: (profiles: SessionSpeakerItem[]): void => {
           this.speakerProfiles = profiles;
+          this.scheduleSessionPersist();
         },
         onBackpressureChanged: (warning: boolean): void => {
           this.backpressureWarning = warning;
@@ -186,6 +210,9 @@ export class InterpreterAppStore {
     this.pipeline.setMultiSpeakerEnabled(this.multiSpeakerEnabled);
     this.pipeline.setLockedSourceLang(this.lockedSourceLang);
     this.pipeline.setHotwordsCsv(this.asrHotwords);
+
+    // 冷启动自动恢复上次打开的历史会话（本地无记录时保持空白新会话）
+    this.restoreLastSessionOnColdStart(saved.lastSessionId);
 
     this.modelManager.addListener((_states: Map<string, ModelDownloadStatus>) => {
       this.syncModelProgress();
@@ -329,7 +356,6 @@ export class InterpreterAppStore {
     }
     this.isRunning = true;
     this.isPaused = false;
-    this.sessionElapsedSec = 0;
     this.startElapsedTimer();
     await this.bgCtrl.startSession(
       {
@@ -357,6 +383,7 @@ export class InterpreterAppStore {
       await this.pipeline.stop();
     }
     await this.bgCtrl.stopSession();
+    this.persistCurrentSessionNow();
   }
 
   togglePause(): void {
@@ -369,6 +396,9 @@ export class InterpreterAppStore {
   setPaused(paused: boolean): void {
     this.isPaused = paused;
     this.pipeline?.setPaused(paused);
+    if (paused) {
+      this.persistCurrentSessionNow();
+    }
     this.bgCtrl.updatePlaybackState(!paused, paused ? '同传已暂停' : `实时同传 · ${this.targetLang.displayName}`);
   }
 
@@ -398,6 +428,9 @@ export class InterpreterAppStore {
     this.targetLang = findLanguageOption(code);
     this.pipeline?.setTargetLang(this.targetLang);
     await this.storage.saveString('targetLangCode', code);
+    if (this.subtitles.length > 0) {
+      this.scheduleSessionPersist();
+    }
   }
 
   async selectLockedSourceLang(code: SourceLangLockCode): Promise<void> {
@@ -552,10 +585,12 @@ export class InterpreterAppStore {
 
   renameSpeaker(speakerId: string, newName: string): void {
     this.pipeline?.renameSpeaker(speakerId, newName);
+    this.persistCurrentSessionNow();
   }
 
   mergeSpeakers(fromId: string, intoId: string): void {
     this.pipeline?.mergeSpeakers(fromId, intoId);
+    this.persistCurrentSessionNow();
   }
 
   async replaySubtitle(record: SubtitleRecord): Promise<boolean> {
@@ -593,7 +628,287 @@ export class InterpreterAppStore {
     }
   }
 
+  private startFreshSessionMeta(): void {
+    this.currentSessionId = `s_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    this.currentSessionCreatedAtMs = Date.now();
+    this.currentSessionTitle = '';
+    this.hasCustomSessionTitle = false;
+  }
+
+  private restoreLastSessionOnColdStart(savedLastId: string): void {
+    let targetId: string = savedLastId.trim();
+    let loaded: StoredSessionPayload | null = targetId.length > 0
+      ? this.sessionStorage.loadSession(targetId)
+      : null;
+    if (loaded === null && this.sessions.length > 0) {
+      targetId = this.sessions[0].id;
+      loaded = this.sessionStorage.loadSession(targetId);
+    }
+    if (loaded !== null) {
+      this.applyRestoredSession(loaded, false);
+    } else {
+      this.startFreshSessionMeta();
+    }
+  }
+
+  private applyRestoredSession(loaded: StoredSessionPayload, persistLangPref: boolean): void {
+    this.currentSessionId = loaded.meta.id;
+    this.currentSessionCreatedAtMs = loaded.meta.createdAtMs;
+    this.currentSessionTitle = loaded.meta.title;
+    this.hasCustomSessionTitle = true;
+    this.sessionElapsedSec = Math.max(0, Math.floor(loaded.meta.durationSec));
+
+    this.targetLang = findLanguageOption(loaded.meta.targetLangCode);
+    this.pipeline?.setTargetLang(this.targetLang);
+    if (persistLangPref) {
+      void this.storage.saveString('targetLangCode', this.targetLang.code);
+    }
+    void this.storage.saveString('lastSessionId', loaded.meta.id);
+
+    const restored: SubtitleRecord[] = [];
+    for (let i = 0; i < loaded.subtitles.length; i++) {
+      const it: StoredSubtitleItem = loaded.subtitles[i];
+      restored.push(new SubtitleRecord(
+        it.id,
+        it.role,
+        it.detectedLang,
+        it.originalText,
+        it.translatedText,
+        false,
+        it.speakerId,
+        null,
+        null,
+        it.timestampMs
+      ));
+    }
+    this.suppressPersist = true;
+    try {
+      this.pipeline?.loadSessionRecords(restored, loaded.speakers);
+    } finally {
+      this.suppressPersist = false;
+    }
+  }
+
+  private deriveSessionTitle(): string {
+    if (this.hasCustomSessionTitle && this.currentSessionTitle.trim().length > 0) {
+      return this.currentSessionTitle.trim();
+    }
+    return deriveSmartSessionTitle(this.subtitles, this.currentSessionCreatedAtMs);
+  }
+
+  private scheduleSessionPersist(): void {
+    if (this.suppressPersist || this.subtitles.length === 0) {
+      return;
+    }
+    if (this.persistTimerId >= 0) {
+      clearTimeout(this.persistTimerId);
+    }
+    this.persistTimerId = setTimeout(() => {
+      this.persistTimerId = -1;
+      this.persistCurrentSessionNow();
+    }, 800);
+  }
+
+  persistCurrentSessionNow(): void {
+    if (this.persistTimerId >= 0) {
+      clearTimeout(this.persistTimerId);
+      this.persistTimerId = -1;
+    }
+    if (this.suppressPersist || this.currentSessionId.length === 0 || this.subtitles.length === 0) {
+      return;
+    }
+    const title: string = this.deriveSessionTitle();
+    this.currentSessionTitle = title;
+    this.sessionStorage.saveSession(
+      this.currentSessionId,
+      title,
+      this.currentSessionCreatedAtMs,
+      this.targetLang.code,
+      this.subtitles,
+      this.speakerProfiles,
+      this.sessionElapsedSec
+    );
+    this.sessions = this.sessionStorage.listSessions();
+    void this.storage.saveString('lastSessionId', this.currentSessionId);
+  }
+
+  async createNewSession(): Promise<void> {
+    if (!this.isRunning && this.subtitles.length === 0) {
+      this.showTransientNotice('当前已是空白对话', 'info', 1400);
+      return;
+    }
+    this.persistCurrentSessionNow();
+    if (this.isRunning) {
+      await this.stopInterpreting();
+    }
+    this.startFreshSessionMeta();
+    this.sessionElapsedSec = 0;
+    this.suppressPersist = true;
+    try {
+      this.pipeline?.loadSessionRecords([], []);
+    } finally {
+      this.suppressPersist = false;
+    }
+    void this.storage.saveString('lastSessionId', '');
+  }
+
+  async switchSession(sessionId: string): Promise<void> {
+    if (sessionId === this.currentSessionId) {
+      return;
+    }
+    this.persistCurrentSessionNow();
+    if (this.isRunning) {
+      await this.stopInterpreting();
+    }
+    const loaded: StoredSessionPayload | null = this.sessionStorage.loadSession(sessionId);
+    if (loaded === null) {
+      this.showTransientNotice('该对话记录已不存在', 'warn', 1600);
+      this.sessions = this.sessionStorage.listSessions();
+      return;
+    }
+    this.applyRestoredSession(loaded, true);
+  }
+
+  renameSession(sessionId: string, newTitle: string): void {
+    const clean: string = newTitle.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    if (sessionId === this.currentSessionId) {
+      this.currentSessionTitle = clean;
+      this.hasCustomSessionTitle = true;
+      if (this.subtitles.length > 0) {
+        this.persistCurrentSessionNow();
+        return;
+      }
+    }
+    this.sessions = this.sessionStorage.renameSession(sessionId, clean);
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    this.sessions = this.sessionStorage.deleteSession(sessionId);
+    if (sessionId === this.currentSessionId) {
+      if (this.isRunning) {
+        await this.stopInterpreting();
+      }
+      this.startFreshSessionMeta();
+      this.sessionElapsedSec = 0;
+      this.suppressPersist = true;
+      try {
+        this.pipeline?.loadSessionRecords([], []);
+      } finally {
+        this.suppressPersist = false;
+      }
+      void this.storage.saveString('lastSessionId', '');
+    }
+  }
+
+  searchSessions(query: string): InterpretationSessionMeta[] {
+    return this.sessionStorage.searchSessions(query, this.sessions);
+  }
+
+  getSessionPayloadForExport(sessionId: string): StoredSessionPayload | null {
+    if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
+      const storedSubs: StoredSubtitleItem[] = [];
+      for (let i = 0; i < this.subtitles.length; i++) {
+        const s: SubtitleRecord = this.subtitles[i];
+        storedSubs.push({
+          id: s.id,
+          role: s.role,
+          detectedLang: s.detectedLang,
+          originalText: s.originalText,
+          translatedText: s.translatedText,
+          speakerId: s.speakerId,
+          timestampMs: s.timestampMs,
+        });
+      }
+      return {
+        meta: {
+          id: this.currentSessionId,
+          title: this.deriveSessionTitle(),
+          createdAtMs: this.currentSessionCreatedAtMs,
+          updatedAtMs: Date.now(),
+          targetLangCode: this.targetLang.code,
+          itemCount: storedSubs.length,
+          previewText: '',
+          durationSec: this.sessionElapsedSec,
+        },
+        subtitles: storedSubs,
+        speakers: this.speakerProfiles.slice(),
+      };
+    }
+    return this.sessionStorage.loadSession(sessionId);
+  }
+
+  async copySessionToClipboard(sessionId: string, format: SessionExportFormat): Promise<boolean> {
+    const payload: StoredSessionPayload | null = this.getSessionPayloadForExport(sessionId);
+    if (payload === null || payload.subtitles.length === 0) {
+      this.showTransientNotice('该对话暂无可复制内容', 'warn', 1600);
+      return false;
+    }
+    const text: string = formatSessionExport(payload, format);
+    if (text.trim().length === 0) {
+      this.showTransientNotice('该对话暂无可复制内容', 'warn', 1600);
+      return false;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.triggerHaptic(12);
+      this.showTransientNotice('已复制整场对话到剪贴板', 'ok', 1600);
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'copySessionToClipboard failed: %{public}s', JSON.stringify(err));
+      this.showTransientNotice('复制失败，请稍后重试', 'warn', 1800);
+      return false;
+    }
+  }
+
+  async exportSessionToFile(
+    sessionId: string,
+    format: SessionExportFormat,
+    ext: 'txt' | 'md'
+  ): Promise<boolean> {
+    if (this.context === null) {
+      return false;
+    }
+    const payload: StoredSessionPayload | null = this.getSessionPayloadForExport(sessionId);
+    if (payload === null || payload.subtitles.length === 0) {
+      this.showTransientNotice('该对话暂无可导出内容', 'warn', 1600);
+      return false;
+    }
+    const content: string = formatSessionExport(payload, format);
+    const filename: string = buildExportFilename(payload.meta.title, ext);
+    try {
+      const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(this.context);
+      const saveOpts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [filename];
+      saveOpts.fileSuffixChoices = ext === 'md' ? ['Markdown|.md', '纯文本|.txt'] : ['纯文本|.txt', 'Markdown|.md'];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (uris.length === 0) {
+        return false;
+      }
+      const file: fileIo.File = fileIo.openSync(
+        uris[0],
+        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
+      );
+      try {
+        fileIo.writeSync(file.fd, content);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      this.triggerHaptic(14);
+      this.showTransientNotice(`已导出 ${filename}`, 'ok', 2000);
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'exportSessionToFile failed: %{public}s', JSON.stringify(err));
+      this.showTransientNotice('导出取消或写入失败', 'warn', 1800);
+      return false;
+    }
+  }
+
   dispose(): void {
+    this.persistCurrentSessionNow();
     this.stopElapsedTimer();
     this.thermalMon.stop();
     this.segmenterEngine.release();
