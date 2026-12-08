@@ -34,10 +34,19 @@ export class AudioRouteController {
   private renderer: audio.AudioRenderer | null = null;
   private playbackAborted: boolean = false;
   private monitoring: boolean = false;
+  private abortOnHeadphoneDisconnect: boolean = true;
 
   constructor() {
     this.audioManager = audio.getAudioManager();
     this.routingManager = this.audioManager.getRoutingManager();
+    try {
+      this.routingManager.declareDeviceTypesCompatibility([
+        audio.DeviceType.NEARLINK,
+        audio.DeviceType.HEARING_AID,
+      ]);
+    } catch (_e) {
+      // ignore on devices below API 26
+    }
     try {
       if (canIUse('SystemCapability.Multimedia.Audio.DeviceEnhance')) {
         this.deviceEnhanceManager = this.audioManager.getDeviceEnhanceManager();
@@ -47,6 +56,10 @@ export class AudioRouteController {
       this.deviceEnhanceManager = null;
     }
     this.refreshDevices();
+  }
+
+  setAbortOnHeadphoneDisconnect(enabled: boolean): void {
+    this.abortOnHeadphoneDisconnect = enabled;
   }
 
   getRouteInfo(): AudioRouteInfo {
@@ -74,7 +87,7 @@ export class AudioRouteController {
       this.routingManager.on('deviceChange', audio.DeviceFlag.ALL_DEVICES_FLAG, () => {
         const wasConnected: boolean = this.currentRoute.isHeadphoneConnected;
         this.refreshDevices();
-        if (wasConnected && !this.currentRoute.isHeadphoneConnected) {
+        if (wasConnected && !this.currentRoute.isHeadphoneConnected && this.abortOnHeadphoneDisconnect) {
           hilog.warn(DOMAIN, TAG, 'Headphone disconnected -> aborting playback immediately to prevent speaker leak');
           this.abortPlayback();
         }
@@ -118,14 +131,19 @@ export class AudioRouteController {
       const outputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
       for (let i = 0; i < outputs.length; i++) {
         const d: audio.AudioDeviceDescriptor = outputs[i];
-        if (d.deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
+        if (d.deviceType === audio.DeviceType.NEARLINK) {
           headphone = d;
-          headphoneTypeLabel = '蓝牙 A2DP';
+          headphoneTypeLabel = '星闪耳机';
+          break;
+        } else if (d.deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
+          headphone = d;
+          headphoneTypeLabel = '蓝牙耳机';
           break;
         } else if (
           d.deviceType === audio.DeviceType.WIRED_HEADSET ||
           d.deviceType === audio.DeviceType.WIRED_HEADPHONES ||
-          d.deviceType === audio.DeviceType.USB_HEADSET
+          d.deviceType === audio.DeviceType.USB_HEADSET ||
+          d.deviceType === audio.DeviceType.HEARING_AID
         ) {
           headphone = d;
           headphoneTypeLabel = '有线/USB 耳机';
@@ -168,7 +186,8 @@ export class AudioRouteController {
     try {
       const outputs: audio.AudioDeviceDescriptors = this.routingManager.getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
       for (let i = 0; i < outputs.length; i++) {
-        if (outputs[i].deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
+        if (outputs[i].deviceType === audio.DeviceType.NEARLINK ||
+          outputs[i].deviceType === audio.DeviceType.BLUETOOTH_A2DP) {
           return outputs[i];
         }
       }
@@ -176,7 +195,8 @@ export class AudioRouteController {
         const dt: audio.DeviceType = outputs[i].deviceType;
         if (dt === audio.DeviceType.WIRED_HEADSET ||
           dt === audio.DeviceType.WIRED_HEADPHONES ||
-          dt === audio.DeviceType.USB_HEADSET) {
+          dt === audio.DeviceType.USB_HEADSET ||
+          dt === audio.DeviceType.HEARING_AID) {
           return outputs[i];
         }
       }

@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
-import { request } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ModelDownloadStatus,
@@ -320,42 +320,92 @@ export class OfflineModelManager {
       // ignore
     }
 
-    await new Promise<void>(async (resolve: () => void, reject: (err: Error) => void) => {
-      try {
-        const task: request.DownloadTask = await request.downloadFile(this.context!, {
-          url: url,
-          filePath: partPath,
-          enableMetered: true,
-          enableRoaming: true,
-        });
-        task.on('progress', (receivedSize: number, totalSize: number) => {
-          if (totalSize > 0) {
-            onProgress(receivedSize / totalSize);
-          }
-        });
-        task.on('complete', () => {
-          try {
-            if (fileIo.accessSync(targetPath)) {
-              fileIo.unlinkSync(targetPath);
-            }
-          } catch (_e) {
-            // ignore
-          }
-          try {
-            fileIo.renameSync(partPath, targetPath);
-            onProgress(1.0);
-            resolve();
-          } catch (mvErr) {
-            reject(new Error(`Rename failed: ${JSON.stringify(mvErr)}`));
-          }
-        });
-        task.on('fail', (errCode: number) => {
-          reject(new Error(`下载失败 (code=${errCode})`));
-        });
-      } catch (err) {
-        reject(new Error(`启动下载失败: ${JSON.stringify(err)}`));
+    const req: http.HttpRequest = http.createHttp();
+    let outFile: fileIo.File | null = null;
+    let writeErrorMsg: string = '';
+    let totalWritten: number = 0;
+
+    try {
+      outFile = fileIo.openSync(
+        partPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      req.on('dataReceive', (chunk: ArrayBuffer) => {
+        if (writeErrorMsg.length > 0 || outFile === null || chunk.byteLength === 0) {
+          return;
+        }
+        try {
+          fileIo.writeSync(outFile.fd, chunk);
+          totalWritten += chunk.byteLength;
+        } catch (err) {
+          writeErrorMsg = `写入本地模型失败: ${JSON.stringify(err)}`;
+        }
+      });
+      req.on('dataReceiveProgress', (info: http.DataReceiveProgressInfo) => {
+        if (info.totalSize > 0) {
+          onProgress(Math.min(0.99, info.receiveSize / info.totalSize));
+        }
+      });
+
+      const respCode: number = await req.requestInStream(url, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 30000,
+        readTimeout: 180000,
+        header: {
+          'User-Agent': 'OfflineInterpreter-HarmonyOS/1.0',
+        },
+      });
+
+      if (writeErrorMsg.length > 0) {
+        throw new Error(writeErrorMsg);
       }
-    });
+      if (respCode < 200 || respCode >= 300) {
+        throw new Error(`下载失败 (HTTP ${respCode})`);
+      }
+      if (totalWritten <= 0) {
+        throw new Error('下载内容为空');
+      }
+
+      fileIo.closeSync(outFile);
+      outFile = null;
+
+      try {
+        if (fileIo.accessSync(targetPath)) {
+          fileIo.unlinkSync(targetPath);
+        }
+      } catch (_e) {
+        // ignore
+      }
+      fileIo.renameSync(partPath, targetPath);
+      onProgress(1.0);
+    } catch (err) {
+      if (outFile !== null) {
+        try {
+          fileIo.closeSync(outFile);
+        } catch (_e) {
+          // ignore
+        }
+      }
+      try {
+        if (fileIo.accessSync(partPath)) {
+          fileIo.unlinkSync(partPath);
+        }
+      } catch (_e) {
+        // ignore
+      }
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error(`下载异常: ${JSON.stringify(err)}`);
+    } finally {
+      try {
+        req.off('dataReceive');
+        req.off('dataReceiveProgress');
+        req.destroy();
+      } catch (_e) {
+        // ignore
+      }
+    }
   }
 
   private ensureDir(dirPath: string): void {

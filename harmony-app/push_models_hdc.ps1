@@ -16,8 +16,8 @@ if (-not $pcModels) {
     throw "pc-poc/models directory not found. Download models first via pc-poc/download_models.py."
 }
 
-$remoteRoot = "/data/app/el2/100/base/$BundleName/haps/entry/files/models"
-& $hdc @hdcPrefix shell "mkdir -p $remoteRoot/silero-vad-v5 $remoteRoot/sensevoice-small $remoteRoot/campp $remoteRoot/hy-mt3-1.8b"
+$remoteRoot = "data/storage/el2/base/haps/entry/files/models"
+& $hdc @hdcPrefix shell -b $BundleName "mkdir -p $remoteRoot/silero-vad-v5 $remoteRoot/sensevoice-small $remoteRoot/campp $remoteRoot/hy-mt3-1.8b"
 
 $mappings = @(
     @{ Local = "silero-vad\silero_vad.onnx"; Remote = "silero-vad-v5/silero_vad.onnx" },
@@ -34,7 +34,7 @@ foreach ($m in $mappings) {
         $dst = "$remoteRoot/$($m.Remote)"
         $mb = [math]::Round((Get-Item $src).Length / 1MB, 1)
         Write-Output "Pushing $($m.Local) ($mb MB) -> $dst"
-        & $hdc @hdcPrefix file send $src $dst
+        & $hdc @hdcPrefix file send -b $BundleName $src $dst
     }
 }
 Write-Output "Done! Re-open or tap '重新扫描' in Model Manager to load pushed offline models."

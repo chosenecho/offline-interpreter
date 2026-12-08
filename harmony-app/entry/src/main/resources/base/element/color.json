@@ -1,8 +1,21 @@
 {
   "color": [
-    {
-      "name": "start_window_background",
-      "value": "#FFFFFF"
-    }
+    { "name": "start_window_background", "value": "#F6F7FB" },
+    { "name": "canvas_bg", "value": "#F6F7FB" },
+    { "name": "surface_card", "value": "#FFFFFF" },
+    { "name": "surface_elevated", "value": "#ECEFF7" },
+    { "name": "glass_dock_bg", "value": "#E8FFFFFF" },
+    { "name": "glass_dock_border", "value": "#1C0A59F7" },
+    { "name": "hairline_divider", "value": "#12000000" },
+    { "name": "fluid_blue", "value": "#0A59F7" },
+    { "name": "fluid_cyan", "value": "#00B5AD" },
+    { "name": "fluid_violet", "value": "#6D5DFB" },
+    { "name": "fluid_aura_soft", "value": "#260A59F7" },
+    { "name": "fluid_cyan_soft", "value": "#2200B5AD" },
+    { "name": "playing_highlight_bg", "value": "#120A59F7" },
+    { "name": "self_bar_color", "value": "#2E000000" },
+    { "name": "shimmer_base", "value": "#140A59F7" },
+    { "name": "danger_soft", "value": "#18E84026" },
+    { "name": "danger_solid", "value": "#E84026" }
   ]
 }

@@ -40,12 +40,18 @@ const TAG: string = 'InterpreterStore';
 @ObservedV2
 export class InterpreterAppStore {
   @Trace public initialized: boolean = false;
-  @Trace public onboardingDone: boolean = false;
+  @Trace public onboardingDone: boolean = true;
   @Trace public hasMicPermission: boolean = false;
 
   @Trace public isRunning: boolean = false;
   @Trace public isPaused: boolean = false;
   @Trace public isMuted: boolean = false;
+  @Trace public allowSpeakerPlayback: boolean = false;
+  @Trace public liveAudioLevel: number = 0;
+  @Trace public sessionElapsedSec: number = 0;
+  @Trace public playingSubtitleId: number | null = null;
+  @Trace public transientNotice: string = '';
+  @Trace public transientNoticeKind: 'info' | 'warn' | 'ok' = 'info';
   @Trace public enginesReady: boolean = false;
   @Trace public loadingEngines: boolean = false;
   @Trace public backpressureWarning: boolean = false;
@@ -133,6 +139,8 @@ export class InterpreterAppStore {
 
   private lastClearSnapshot: SessionClearSnapshot | null = null;
   private undoTimerId: number = -1;
+  private elapsedTimerId: number = -1;
+  private noticeTimerId: number = -1;
   private wasHeadphoneConnected: boolean = false;
 
   async init(context: common.UIAbilityContext, mainWin: window.Window | null): Promise<void> {
@@ -148,7 +156,7 @@ export class InterpreterAppStore {
     this.modelManager.init(context);
 
     const saved: PersistedUiSettings = this.storage.loadSettings();
-    this.onboardingDone = saved.onboardingDone;
+    this.onboardingDone = true;
     this.largeSubtitleFont = saved.largeSubtitleFont;
     this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId);
@@ -156,6 +164,7 @@ export class InterpreterAppStore {
     this.targetLang = findLanguageOption(saved.targetLangCode);
     this.sensitivity = findSensitivityConfig(saved.sensitivityId);
     this.voiceprintEnabled = saved.voiceprintEnabled;
+    this.allowSpeakerPlayback = saved.allowSpeakerPlayback;
     this.hasVoiceprint = this.storage.hasVoiceprint();
 
     this.pipeline = new InterpretationPipeline(
@@ -180,18 +189,35 @@ export class InterpreterAppStore {
         },
         onBackpressureChanged: (warning: boolean): void => {
           this.backpressureWarning = warning;
+          if (warning) {
+            this.showTransientNotice('发言密集，已自动跳过积压以保持实时', 'warn');
+          }
+        },
+        onAudioLevelChanged: (level: number): void => {
+          this.liveAudioLevel = level;
+        },
+        onPlayingSubtitleChanged: (itemId: number | null): void => {
+          this.playingSubtitleId = itemId;
         },
       }
     );
     this.pipeline.setSelfVoiceprint(this.storage.loadVoiceprint());
     this.pipeline.setVoiceprintEnabled(this.voiceprintEnabled);
     this.pipeline.setMultiSpeakerEnabled(this.multiSpeakerEnabled);
+    this.pipeline.setAllowSpeakerPlayback(this.allowSpeakerPlayback);
 
     this.routeCtrl.addListener((info: AudioRouteInfo) => {
-      if (this.isRunning && this.wasHeadphoneConnected && !info.isHeadphoneConnected) {
-        this.headphoneDisconnectedNotice = true;
-      } else if (info.isHeadphoneConnected) {
-        this.headphoneDisconnectedNotice = false;
+      if (this.initialized) {
+        if (this.wasHeadphoneConnected && !info.isHeadphoneConnected) {
+          this.headphoneDisconnectedNotice = !this.allowSpeakerPlayback;
+          this.showTransientNotice(
+            this.allowSpeakerPlayback ? '耳机已断开，继续扬声器播报' : '耳机已断开，已切为静默字幕',
+            'warn'
+          );
+        } else if (!this.wasHeadphoneConnected && info.isHeadphoneConnected) {
+          this.headphoneDisconnectedNotice = false;
+          this.showTransientNotice(`已连接 ${info.headphoneName ?? info.headphoneTypeLabel ?? '耳机'}`, 'ok');
+        }
       }
       this.wasHeadphoneConnected = info.isHeadphoneConnected;
       this.routeInfo = info;
@@ -204,8 +230,16 @@ export class InterpreterAppStore {
     this.syncModelProgress();
 
     this.thermalMon.start((tier: ThermalTier) => {
+      const prev: ThermalTier = this.thermalTier;
       this.thermalTier = tier;
       this.pipeline?.setThermalTier(tier);
+      if (this.initialized && prev !== tier) {
+        if (tier === 'HOT') {
+          this.showTransientNotice('机身偏热，已自动切为仅字幕保护', 'warn');
+        } else if (tier === 'WARM') {
+          this.showTransientNotice('机身温热，已切换节能推理档位', 'info');
+        }
+      }
     });
 
     await this.checkMicPermission();
@@ -318,9 +352,13 @@ export class InterpreterAppStore {
     if (ok) {
       this.isRunning = true;
       this.isPaused = false;
+      this.sessionElapsedSec = 0;
+      this.startElapsedTimer();
       const modeText: string = this.routeInfo.isHeadphoneConnected
         ? `目标语：${this.targetLang.displayName} · 耳机播报`
-        : `目标语：${this.targetLang.displayName} · 仅字幕模式`;
+        : (this.allowSpeakerPlayback
+          ? `目标语：${this.targetLang.displayName} · 扬声器播报`
+          : `目标语：${this.targetLang.displayName} · 字幕模式`);
       await this.bgCtrl.startSession(
         {
           onPlayRequested: (): void => {
@@ -340,12 +378,55 @@ export class InterpreterAppStore {
     if (!this.isRunning || this.pipeline === null) {
       return;
     }
-    this.bgCtrl.triggerHaptic(50);
+    this.bgCtrl.triggerHaptic(45);
+    this.stopElapsedTimer();
     await this.pipeline.stop();
     await this.bgCtrl.stopSession();
     this.isRunning = false;
     this.isPaused = false;
+    this.liveAudioLevel = 0;
     this.headphoneDisconnectedNotice = false;
+  }
+
+  showTransientNotice(text: string, kind: 'info' | 'warn' | 'ok' = 'info', durationMs: number = 2400): void {
+    this.transientNotice = text;
+    this.transientNoticeKind = kind;
+    if (this.noticeTimerId >= 0) {
+      clearTimeout(this.noticeTimerId);
+    }
+    this.noticeTimerId = setTimeout(() => {
+      this.transientNotice = '';
+      this.noticeTimerId = -1;
+    }, durationMs);
+  }
+
+  async setAllowSpeakerPlayback(enabled: boolean): Promise<void> {
+    this.allowSpeakerPlayback = enabled;
+    this.pipeline?.setAllowSpeakerPlayback(enabled);
+    await this.storage.saveBool('allowSpeakerPlayback', enabled);
+    this.bgCtrl.triggerHaptic(18);
+  }
+
+  async toggleSpeakerPlayback(): Promise<void> {
+    const next: boolean = !this.allowSpeakerPlayback;
+    await this.setAllowSpeakerPlayback(next);
+    this.showTransientNotice(next ? '已开启扬声器外放播报' : '已切换为静默字幕模式', 'info');
+  }
+
+  private startElapsedTimer(): void {
+    this.stopElapsedTimer();
+    this.elapsedTimerId = setInterval(() => {
+      if (this.isRunning && !this.isPaused) {
+        this.sessionElapsedSec += 1;
+      }
+    }, 1000);
+  }
+
+  private stopElapsedTimer(): void {
+    if (this.elapsedTimerId >= 0) {
+      clearInterval(this.elapsedTimerId);
+      this.elapsedTimerId = -1;
+    }
   }
 
   togglePause(forceState?: boolean): void {
@@ -508,7 +589,7 @@ export class InterpreterAppStore {
     if (this.pipeline === null || record.translatedText === null) {
       return false;
     }
-    return this.pipeline.replayText(record.translatedText, this.targetLang);
+    return this.pipeline.replayText(record.translatedText, this.targetLang, record.id);
   }
 
   injectPreviewDialogue(): void {

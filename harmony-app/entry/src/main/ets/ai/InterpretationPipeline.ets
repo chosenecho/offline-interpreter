@@ -58,6 +58,8 @@ export interface PipelineCallbacks {
   onSpeakersChanged: (profiles: SessionSpeakerItem[]) => void;
   onPerfChanged: (summary: PipelinePerfStats) => void;
   onBackpressureChanged: (warning: boolean) => void;
+  onAudioLevelChanged: (level: number) => void;
+  onPlayingSubtitleChanged: (itemId: number | null) => void;
 }
 
 /**
@@ -84,6 +86,7 @@ export class InterpretationPipeline {
   private running: boolean = false;
   private paused: boolean = false;
   private muted: boolean = false;
+  private allowSpeakerPlayback: boolean = false;
   private thermalTier: ThermalTier = 'NORMAL';
   private multiSpeakerEnabled: boolean = true;
   private voiceprintEnabled: boolean = true;
@@ -91,6 +94,8 @@ export class InterpretationPipeline {
   private targetLang: LanguageOption;
   private sensitivity: SensitivityConfig;
   private speechSpeed: SpeechSpeedConfig;
+  private smoothedLevel: number = 0;
+  private lastLevelEmitMs: number = 0;
 
   private segmentQueue: QueuedSegmentItem[] = [];
   private processingSegments: boolean = false;
@@ -137,11 +142,21 @@ export class InterpretationPipeline {
     this.muted = muted;
     if (muted) {
       this.routeCtrl.abortPlayback();
+      this.callbacks.onPlayingSubtitleChanged(null);
     }
+  }
+
+  setAllowSpeakerPlayback(enabled: boolean): void {
+    this.allowSpeakerPlayback = enabled;
+    this.routeCtrl.setAbortOnHeadphoneDisconnect(!enabled);
   }
 
   setPaused(paused: boolean): void {
     this.paused = paused;
+    if (paused) {
+      this.smoothedLevel = 0;
+      this.callbacks.onAudioLevelChanged(0);
+    }
   }
 
   setSelfVoiceprint(emb: Float32Array | null): void {
@@ -186,6 +201,22 @@ export class InterpretationPipeline {
       if (!this.running || this.paused) {
         return;
       }
+      // Compute smoothed RMS for 60/120Hz fluid aura and live waveform bars (~22 Hz updates)
+      let sumSq: number = 0;
+      for (let i = 0; i < frame.length; i += 2) {
+        const s: number = frame[i];
+        sumSq += s * s;
+      }
+      const rms: number = frame.length > 0 ? Math.sqrt((sumSq * 2) / frame.length) : 0;
+      const normalized: number = Math.min(1.0, Math.max(0.0, (rms - 0.004) * 9.5));
+      const alpha: number = normalized > this.smoothedLevel ? 0.55 : 0.22;
+      this.smoothedLevel = this.smoothedLevel * (1 - alpha) + normalized * alpha;
+      const now: number = Date.now();
+      if (now - this.lastLevelEmitMs >= 45) {
+        this.lastLevelEmitMs = now;
+        this.callbacks.onAudioLevelChanged(this.smoothedLevel);
+      }
+
       const segments: Float32Array[] = this.vadEngine.acceptAndPopSegments(frame);
       for (let i = 0; i < segments.length; i++) {
         this.enqueueSegment(segments[i]);
@@ -199,9 +230,12 @@ export class InterpretationPipeline {
   async stop(): Promise<void> {
     this.running = false;
     this.paused = false;
+    this.smoothedLevel = 0;
     this.segmentQueue = [];
     this.playbackQueue = [];
     this.callbacks.onBackpressureChanged(false);
+    this.callbacks.onAudioLevelChanged(0);
+    this.callbacks.onPlayingSubtitleChanged(null);
     this.routeCtrl.abortPlayback();
     await this.routeCtrl.stopCapture();
   }
@@ -376,14 +410,18 @@ export class InterpretationPipeline {
           hilog.warn(DOMAIN, TAG, 'Playback lagged > 10s, dropping stale utterance');
           continue;
         }
-        if (this.muted || this.isThermalHot() || !this.routeCtrl.getRouteInfo().isHeadphoneConnected) {
+        const canPlayOut: boolean =
+          this.routeCtrl.getRouteInfo().isHeadphoneConnected || this.allowSpeakerPlayback;
+        if (this.muted || this.isThermalHot() || !canPlayOut) {
           continue;
         }
 
+        this.callbacks.onPlayingSubtitleChanged(task.itemId);
         const clauses: string[] = ClauseSplitter.splitForStreaming(task.text);
         for (let idx = 0; idx < clauses.length; idx++) {
-          if (!this.running || this.muted || this.isThermalHot() ||
-            !this.routeCtrl.getRouteInfo().isHeadphoneConnected) {
+          const stillAllowed: boolean =
+            this.routeCtrl.getRouteInfo().isHeadphoneConnected || this.allowSpeakerPlayback;
+          if (!this.running || this.muted || this.isThermalHot() || !stillAllowed) {
             break;
           }
           const tTtsStart: number = Date.now();
@@ -405,40 +443,49 @@ export class InterpretationPipeline {
             audioOut.pcm16,
             audioOut.sampleRate,
             this.speechSpeed.rate,
-            false
+            this.allowSpeakerPlayback
           );
         }
+        this.callbacks.onPlayingSubtitleChanged(null);
       }
     } finally {
       this.playingAudio = false;
+      this.callbacks.onPlayingSubtitleChanged(null);
     }
   }
 
-  async replayText(text: string, targetLang: LanguageOption): Promise<boolean> {
-    if (text.trim().length === 0 || !this.routeCtrl.getRouteInfo().isHeadphoneConnected) {
+  async replayText(text: string, targetLang: LanguageOption, itemId: number | null = null): Promise<boolean> {
+    if (text.trim().length === 0) {
       return false;
     }
-    const clauses: string[] = ClauseSplitter.splitForStreaming(text);
-    for (let i = 0; i < clauses.length; i++) {
-      const audioOut: SynthesizedPcmAudio | null = await this.ttsEngine.synthesize(
-        clauses[i],
-        targetLang,
-        this.speechSpeed.rate
-      );
-      if (audioOut === null) {
-        return false;
-      }
-      const played: boolean = await this.routeCtrl.playPcm16ToHeadphone(
-        audioOut.pcm16,
-        audioOut.sampleRate,
-        this.speechSpeed.rate,
-        false
-      );
-      if (!played) {
-        return false;
-      }
+    if (itemId !== null) {
+      this.callbacks.onPlayingSubtitleChanged(itemId);
     }
-    return true;
+    try {
+      const clauses: string[] = ClauseSplitter.splitForStreaming(text);
+      for (let i = 0; i < clauses.length; i++) {
+        const audioOut: SynthesizedPcmAudio | null = await this.ttsEngine.synthesize(
+          clauses[i],
+          targetLang,
+          this.speechSpeed.rate
+        );
+        if (audioOut === null) {
+          return false;
+        }
+        const played: boolean = await this.routeCtrl.playPcm16ToHeadphone(
+          audioOut.pcm16,
+          audioOut.sampleRate,
+          this.speechSpeed.rate,
+          true
+        );
+        if (!played) {
+          return false;
+        }
+      }
+      return true;
+    } finally {
+      this.callbacks.onPlayingSubtitleChanged(null);
+    }
   }
 
   renameSpeaker(speakerId: string, newName: string): void {

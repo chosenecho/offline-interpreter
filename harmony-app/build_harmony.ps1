@@ -8,6 +8,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $devecoRoot = "C:\Program Files\Huawei\DevEco Studio"
+if (Test-Path "$devecoRoot\jbr\bin\java.exe") {
+    $env:JAVA_HOME = "$devecoRoot\jbr"
+    $env:PATH = "$devecoRoot\jbr\bin;$env:PATH"
+}
 if (Test-Path "$devecoRoot\tools\hvigor\bin") {
     $env:PATH = "$devecoRoot\tools\node;$devecoRoot\tools\ohpm\bin;$devecoRoot\tools\hvigor\bin;$env:PATH"
     $env:DEVECO_SDK_HOME = "$devecoRoot\sdk"
@@ -16,8 +20,19 @@ $srcRoot = $PSScriptRoot
 $shadow = "$env:USERPROFILE\.cache\offline-interpreter-harmony-build"
 New-Item -ItemType Directory -Force -Path $shadow | Out-Null
 
-# Fast mirror preserving cached oh_modules / .hvigor / build in shadow directory
+# Fast mirror preserving cached oh_modules / .hvigor / build and local signing build-profile.json5
+$shadowProfile = Join-Path $shadow "build-profile.json5"
+$savedProfile = $null
+if (Test-Path $shadowProfile) {
+    $rawProfile = Get-Content $shadowProfile -Raw
+    if ($rawProfile -match "signingConfigs") {
+        $savedProfile = $rawProfile
+    }
+}
 robocopy $srcRoot $shadow /MIR /XD .hvigor build oh_modules /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+if ($null -ne $savedProfile) {
+    Set-Content -Path $shadowProfile -Value $savedProfile -Encoding UTF8 -NoNewline
+}
 # Copy prebuilt native libs if present
 $srcLibs = Join-Path $srcRoot "entry\libs"
 if (Test-Path $srcLibs) {

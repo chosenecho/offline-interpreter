@@ -16,6 +16,7 @@ export interface PersistedUiSettings {
   targetLangCode: string;
   sensitivityId: string;
   voiceprintEnabled: boolean;
+  allowSpeakerPlayback: boolean;
 }
 
 export class VoiceprintStorage {
@@ -96,7 +97,7 @@ export class VoiceprintStorage {
 
   loadSettings(): PersistedUiSettings {
     const defaults: PersistedUiSettings = {
-      onboardingDone: false,
+      onboardingDone: true,
       largeSubtitleFont: false,
       showLatencyDebug: false,
       speechSpeedId: 'NORMAL',
@@ -104,13 +105,14 @@ export class VoiceprintStorage {
       targetLangCode: 'zh',
       sensitivityId: 'STANDARD',
       voiceprintEnabled: true,
+      allowSpeakerPlayback: false,
     };
     if (this.pref === null) {
       return defaults;
     }
     try {
       return {
-        onboardingDone: this.pref.getSync('onboardingDone', false) as boolean,
+        onboardingDone: this.pref.getSync('onboardingDone', true) as boolean,
         largeSubtitleFont: this.pref.getSync('largeSubtitleFont', false) as boolean,
         showLatencyDebug: this.pref.getSync('showLatencyDebug', false) as boolean,
         speechSpeedId: this.pref.getSync('speechSpeedId', 'NORMAL') as string,
@@ -118,6 +120,7 @@ export class VoiceprintStorage {
         targetLangCode: this.pref.getSync('targetLangCode', 'zh') as string,
         sensitivityId: this.pref.getSync('sensitivityId', 'STANDARD') as string,
         voiceprintEnabled: this.pref.getSync('voiceprintEnabled', true) as boolean,
+        allowSpeakerPlayback: this.pref.getSync('allowSpeakerPlayback', false) as boolean,
       };
     } catch (_e) {
       return defaults;
