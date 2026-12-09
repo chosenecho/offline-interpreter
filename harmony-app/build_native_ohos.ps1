@@ -1,118 +1,93 @@
-# Cross-compile liboffline_ai_napi.so (Fun-ASR-MLT-Nano hybrid + CAM++ NPU/ORT + Hy-MT3 llama.cpp)
-# for HarmonyOS arm64-v8a (Kirin 9030 Pro / Mate 80 Pro) and x86_64 (emulator).
+# Build from pinned sources in an isolated ASCII staging tree. Publish only after all selected ABIs succeed.
+[CmdletBinding()]
 param(
-    [string[]]$Targets = @("arm64-v8a", "x86_64"),
-    [switch]$EnableVulkan = $false
+    [ValidateSet('arm64-v8a','x86_64')][string[]]$Targets = @('arm64-v8a','x86_64'),
+    [switch]$WithBenchmark,
+    [switch]$EnableVulkan,
+    [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio',
+    [string]$CacheRoot = (Join-Path $env:USERPROFILE '.cache/offline-interpreter-native')
 )
-
-$ErrorActionPreference = "Stop"
-
-$devecoRoot = "C:\Program Files\Huawei\DevEco Studio"
-$ohosNative = "$devecoRoot\sdk\default\openharmony\native"
-$toolchain = "$ohosNative\build\cmake\ohos.toolchain.cmake"
-$cmakeExe = "$ohosNative\build-tools\cmake\bin\cmake.exe"
-$ninjaExe = "$ohosNative\build-tools\cmake\bin\ninja.exe"
-$stripExe = "$ohosNative\llvm\bin\llvm-strip.exe"
-
-if (-not (Test-Path $toolchain)) { throw "OHOS toolchain not found at $toolchain" }
-if (-not (Test-Path $cmakeExe)) { throw "OHOS cmake.exe not found at $cmakeExe" }
-
-$cacheRoot = "$env:USERPROFILE\.cache\offline-interpreter-native"
-$llamaDir = "$cacheRoot\llama.cpp"
-if (-not (Test-Path "$llamaDir\CMakeLists.txt")) {
-    Write-Output "Cloning llama.cpp into $llamaDir ..."
-    New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git $llamaDir
+$ErrorActionPreference = 'Stop'
+if ($EnableVulkan) { throw 'This build uses the CPU llama backend. Vulkan is not implemented.' }
+if (-not $Targets -or ($Targets | Select-Object -Unique).Count -ne $Targets.Count) {
+    throw 'Specify at least one ABI, with no duplicates.'
 }
-
-# Copy C++ sources (including third_party/) to ASCII cache directory so CMake/Ninja never choke on Chinese paths
-$srcDir = "$cacheRoot\ohos_napi_src"
-New-Item -ItemType Directory -Force -Path "$srcDir\third_party" | Out-Null
-$cppSrcRoot = Join-Path $PSScriptRoot "entry\src\main\cpp"
-$cppFiles = @(
-    "napi_bridge.cpp",
-    "segmenter_engine.h",
-    "segmenter_engine.cpp",
-    "funasr_engine.h",
-    "funasr_engine.cpp",
-    "campp_engine.h",
-    "campp_engine.cpp",
-    "translator_engine.h",
-    "translator_engine.cpp",
-    "audio_dsp.h",
-    "llama_shared.h",
-    "ort_dyn_runner.h",
-    "nnrt_omc_runner.h",
-    "ohos_compat.h",
-    "CMakeLists.txt"
-)
-foreach ($f in $cppFiles) {
-    Copy-Item -Force "$cppSrcRoot\$f" "$srcDir\$f"
+$native = Join-Path $DevEcoRoot 'sdk/default/openharmony/native'
+$cmake = Join-Path $native 'build-tools/cmake/bin/cmake.exe'
+$ninja = Join-Path $native 'build-tools/cmake/bin/ninja.exe'
+$strip = Join-Path $native 'llvm/bin/llvm-strip.exe'
+$toolchain = Join-Path $native 'build/cmake/ohos.toolchain.cmake'
+foreach ($p in @($cmake,$ninja,$strip,$toolchain)) {
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing OHOS build tool: $p" }
 }
-Copy-Item -Force "$cppSrcRoot\third_party\onnxruntime_c_api.h" "$srcDir\third_party\onnxruntime_c_api.h"
+$pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'tools/llama-revision.txt') -Raw).Trim()
+if ($pin -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tools/llama-revision.txt' }
+$llama = Join-Path $CacheRoot "llama-$pin"
+New-Item -ItemType Directory -Force $CacheRoot | Out-Null
+$work = Join-Path $CacheRoot ("build-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work | Out-Null
+function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE): $($Arguments -join ' ')" }
+}
+try {
+    if (-not (Test-Path -LiteralPath $llama)) {
+        $fetch = Join-Path $work 'llama-fetch'
+        Invoke-Checked git @('init','-q',$fetch)
+        Invoke-Checked git @('-C',$fetch,'fetch','--depth=1','--no-tags','https://github.com/ggml-org/llama.cpp.git',$pin)
+        Invoke-Checked git @('-C',$fetch,'checkout','--detach','FETCH_HEAD')
+        [IO.Directory]::Move($fetch, $llama)
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $llama 'include/llama.h') -PathType Leaf)) {
+        throw "Incomplete pinned llama.cpp cache: $llama. Correct or move it aside, then retry."
+    }
+    $headSha = & git -C $llama rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $headSha -ne $pin) { throw "Wrong pinned llama.cpp checkout: $llama" }
+    $dirty = & git -C $llama status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw "Modified/unreadable pinned llama.cpp checkout: $llama" }
 
-$libsOutRoot = Join-Path $PSScriptRoot "entry\libs"
-$jobs = [Environment]::ProcessorCount
-
-foreach ($abi in $Targets) {
-    $extraFlags = @()
-    switch ($abi) {
-        "arm64-v8a" {
-            # Flagship Kirin 9030 Pro / ARM64 HarmonyOS 7.0: confirmed neon+fp16+dotprod+i8mm+bf16 via getauxval
-            $extraFlags += "-DGGML_CPU_KLEIDIAI=ON"
-            $extraFlags += "-DCMAKE_C_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE"
-            $extraFlags += "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE"
-            if ($EnableVulkan) {
-                $extraFlags += "-DENABLE_VULKAN=ON"
-            } else {
-                $extraFlags += "-DENABLE_VULKAN=OFF"
+    # Mirror the layout, including the reviewed sources and all headers, never a stale list of files.
+    $src = Join-Path $work 'entry/src/main/cpp'
+    $tools = Join-Path $work 'tools'
+    New-Item -ItemType Directory -Force $src,$tools | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot 'entry/src/main/cpp/*') $src -Recurse
+    Copy-Item (Join-Path $PSScriptRoot 'tools/llama-revision.txt') $tools
+    Copy-Item (Join-Path $PSScriptRoot 'tools/bench_mate80.cpp') $tools
+    $outputs = @()
+    foreach ($abi in $Targets) {
+        $argsAbi = if ($abi -eq 'arm64-v8a') {
+            @('-DGGML_CPU_KLEIDIAI=ON', '-DCMAKE_C_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE',
+              '-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a+dotprod+fp16+i8mm+bf16 -D_GNU_SOURCE')
+        } else {
+            @('-DGGML_CPU_KLEIDIAI=OFF','-DGGML_AVX=ON','-DGGML_AVX2=ON','-DGGML_FMA=ON','-DGGML_F16C=ON',
+              '-DCMAKE_C_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE','-DCMAKE_CXX_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE')
+        }
+        $dir = Join-Path $work "out-$abi"
+        $benchFlag = if ($WithBenchmark) { 'ON' } else { 'OFF' }
+        Invoke-Checked $cmake (@('-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja",'-S',$src,'-B',$dir,
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain","-DOHOS_ARCH=$abi",'-DOHOS_STL=c++_static',
+            '-DCMAKE_BUILD_TYPE=Release','-DENABLE_LLAMA_CPP=ON',"-DLLAMA_CPP_DIR=$llama",
+            "-DBUILD_MATE80_BENCH=$benchFlag") + $argsAbi)
+        $buildTargets = @('offline_ai_napi')
+        if ($WithBenchmark) { $buildTargets += 'bench_mate80' }
+        Invoke-Checked $cmake (@('--build',$dir,'--parallel',[string][Environment]::ProcessorCount,'--target') + $buildTargets)
+        foreach ($target in $buildTargets) {
+            $name = if ($target -eq 'offline_ai_napi') { 'liboffline_ai_napi.so' } else { 'bench_mate80' }
+            $p = Join-Path $dir $name
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item $p).Length -le 0) {
+                throw "Missing or empty $abi output: $p"
             }
-        }
-        "x86_64" {
-            $extraFlags += "-DGGML_CPU_KLEIDIAI=OFF"
-            $extraFlags += "-DENABLE_VULKAN=OFF"
-            $extraFlags += "-DGGML_AVX=ON"
-            $extraFlags += "-DGGML_AVX2=ON"
-            $extraFlags += "-DGGML_FMA=ON"
-            $extraFlags += "-DGGML_F16C=ON"
-            $extraFlags += "-DCMAKE_C_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE"
-            $extraFlags += "-DCMAKE_CXX_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE"
-        }
-        default {
-            throw "Unsupported OHOS ABI: $abi"
+            Invoke-Checked $strip @('--strip-unneeded',$p)
+            $dest = if ($target -eq 'offline_ai_napi') { "entry/libs/$abi/$name" } else { "build/native-bench/$abi/$name" }
+            $outputs += @{ Path=$p; Dest=(Join-Path $PSScriptRoot $dest) }
         }
     }
-
-    Write-Output "================ Building liboffline_ai_napi.so for OHOS $abi (Vulkan=$EnableVulkan) ================"
-    $buildDir = if ($EnableVulkan -and $abi -eq "arm64-v8a") { "$cacheRoot\ohos-build-$abi-vk" } else { "$cacheRoot\ohos-build-$abi" }
-    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
-
-    & $cmakeExe -G Ninja `
-        "-DCMAKE_MAKE_PROGRAM=$ninjaExe" `
-        -S $srcDir `
-        -B $buildDir `
-        "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
-        "-DOHOS_ARCH=$abi" `
-        "-DOHOS_STL=c++_static" `
-        "-DCMAKE_BUILD_TYPE=Release" `
-        "-DENABLE_LLAMA_CPP=ON" `
-        "-DLLAMA_CPP_DIR=$($llamaDir.Replace('\','/'))" `
-        @extraFlags
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $abi" }
-
-    & $cmakeExe --build $buildDir --target offline_ai_napi -j $jobs
-    if ($LASTEXITCODE -ne 0) { throw "CMake build failed for $abi" }
-
-    $outSo = "$buildDir\liboffline_ai_napi.so"
-    if (-not (Test-Path $outSo)) { throw "Missing output library: $outSo" }
-
-    $dstDir = Join-Path $libsOutRoot $abi
-    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-    $dstSo = Join-Path $dstDir "liboffline_ai_napi.so"
-    Copy-Item -Force $outSo $dstSo
-    if (Test-Path $stripExe) {
-        & $stripExe --strip-unneeded $dstSo
+    foreach ($f in $outputs) {
+        New-Item -ItemType Directory -Force (Split-Path $f.Dest) | Out-Null
+        Copy-Item -LiteralPath $f.Path -Destination $f.Dest -Force
     }
-    $sizeMb = [Math]::Round((Get-Item $dstSo).Length / 1MB, 2)
-    Write-Output "[OK] $dstSo ($sizeMb MB)"
+    Write-Output "Built native targets at llama.cpp $pin : $($outputs.Dest -join ', ')"
+} finally {
+    # Only this invocation's generated scratch directory, not the pinned cache or old artifacts.
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 }

@@ -106,3 +106,63 @@ test('only attempted supported speech or preview, not initialization, signals un
   await tts.streamSynthesizeAndPlay('hello',en,1,route); assert.equal(calls,1);
   await tts.previewVoice({sid:1,sampleText:'hello'},1,route); assert.equal(calls,2);
 });
+test('automatic playback cannot preempt an explicit preview; a new manual replay can', {timeout:2000}, async()=>{
+  let n=0, generated=0; const first=new Port(), replay=new Port();
+  const {route,tts}=rig({rend:async()=>n++ ? replay:first});
+  tts.kokoroTts=model(async()=>{generated++;return {samples:new Float32Array([1])};});
+  const p=tts.previewVoice({sid:0,sampleText:'voice preview'},1,route);
+  await tick(); assert.equal(first.starts,1);
+  assert.equal(await tts.streamSynthesizeAndPlay('auto',en,1,route),false);
+  assert.equal(n,1); assert.equal(generated,1); assert.equal(first.releases,0);
+  const s=tts.streamSynthesizeAndPlay('manual',en,1,route,undefined,true);
+  assert.equal(await p,false); await tick(); assert.equal(replay.starts,1);
+  replay.callbacks.writeData(new ArrayBuffer(2)); assert.equal(await s,true);
+});
+test('cancelled UI operation does not wait for a hung device stop', {timeout:2000}, async()=>{
+  const nativeStop=gate(), cap=new Port();
+  cap.stop=async()=>{cap.stops++;await nativeStop.promise};
+  const {route,tts}=rig({rend:async()=>cap});
+  tts.kokoroTts=model(async()=>({samples:new Float32Array([1])}));
+  const p=tts.streamSynthesizeAndPlay('first',en,1,route);
+  await tick(); assert.equal(cap.starts,1);
+  route.abortPlayback(); assert.equal(await p,false);
+  nativeStop.resolve(); await tick(); assert.equal(cap.releases,1);
+});
+test('a failed mic release blocks the next native open until cleanup is confirmed', async()=>{
+  const first=new Port(), next=new Port(); let releaseOK=false, count=0;
+  first.release=async()=>{first.releases++;if(!releaseOK)throw Error('native mic still allocated')};
+  const {route}=rig({cap:async()=>count++ ? next:first});
+  assert.equal(await route.startCapture(()=>{}),true); await route.stopCapture();
+  assert.equal(await route.startCapture(()=>{}),false); assert.equal(count,1);
+  releaseOK=true;
+  assert.equal(await route.startCapture(()=>{}),true); assert.equal(count,2); await route.stopCapture();
+});
+test('native completion fills only the missing tail; late JS chunks do not reopen input', {timeout:2000},async()=>{
+  const out=new Port(), samples=new Float32Array([.25,.5,.75,1]);
+  const {route,tts}=rig({rend:async()=>out});
+  let onChunk;
+  tts.kokoroTts=model(async input=>{
+    onChunk=input.callback;
+    input.callback({samples:samples.subarray(0,2)});
+    return {samples};
+  });
+  const playback=tts.streamSynthesizeAndPlay('hello',en,1,route); await tick();
+  assert.equal(onChunk({samples:samples.subarray(2)}),0);
+  const pcm=new ArrayBuffer(8); out.callbacks.writeData(pcm);
+  assert.deepEqual(Array.from(new Int16Array(pcm)),Array.from(samples,x=>Math.round(x*32767)));
+  assert.equal(await playback,true); assert.equal(out.releases,1);
+});
+test('stop rejects if the OS confirms neither stop nor release; retry stop works without a restart', async()=>{
+  let canRelease=false, frames=0, opens=0;
+  const mic=new Port(); mic.throwStop=true;
+  mic.release=async()=>{mic.releases++;if(!canRelease) throw Error('unreleased')};
+  const {route}=rig({cap:async()=>{opens++;return mic}});
+  assert.equal(await route.startCapture(()=>frames++),true);
+  const late=mic.callbacks.readData;
+  await assert.rejects(route.stopCapture(),/麦克风/);
+  late(new ArrayBuffer(2)); assert.equal(frames,0); assert.equal(opens,1);
+  canRelease=true;
+  await route.stopCapture();
+  assert.equal(mic.releases,2); assert.equal(mic.stops,2); assert.equal(opens,1);
+  await route.stopCapture(); assert.equal(mic.releases,2);
+});

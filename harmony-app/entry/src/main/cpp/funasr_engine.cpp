@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
+#include <memory>
 
 namespace offline_ai {
 
@@ -22,6 +24,57 @@ std::string lang_code_to_funasr_name(const std::string& code) {
     if (code == "th") return "泰文";
     if (code == "vi") return "越南文";
     return "";
+}
+
+// Shared by the decoder and a model-free boundary/fault-injection test. The
+// cursor advances only after a complete chunk succeeds. Never publish a cached
+// prefix on partial success, even when a native failure changed its KV state.
+constexpr int kMaxNewTokens = 192;
+enum class PromptStage { Prefix, Audio, Suffix };
+
+template <typename Token, typename Keep, typename Clear, typename Submit>
+bool prefill_prompt(const std::vector<Token>& prefix, size_t audio, size_t suffix,
+                    size_t context, size_t capacity, bool has_hotwords,
+                    std::vector<Token>& cached, int32_t& position, std::string& error,
+                    Keep keep_prefix, Clear clear_kv, Submit submit) {
+    auto rollback = [&](const char* why) {
+        cached.clear();
+        clear_kv();
+        position = 0;
+        error = why;
+        return false;
+    };
+    if (capacity == 0 || context == 0 || context > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        return rollback("Invalid Fun-ASR context or batch capacity");
+    }
+    size_t remaining = context;
+    for (const size_t need : {prefix.size(), audio, suffix, static_cast<size_t>(kMaxNewTokens)}) {
+        if (need > remaining) {
+            return rollback(has_hotwords ? "热词过长，请缩短热词后重试" : "Fun-ASR input exceeds context budget");
+        }
+        remaining -= need;
+    }
+    const bool reused = !cached.empty() && cached == prefix && keep_prefix(static_cast<int32_t>(prefix.size()));
+    if (!reused) {
+        cached.clear();
+        clear_kv();
+    }
+    position = reused ? static_cast<int32_t>(prefix.size()) : 0;
+    auto stage = [&](PromptStage kind, size_t count, size_t limit) {
+        for (size_t offset = 0; offset < count;) {
+            const size_t chunk = std::min(count - offset, limit);
+            const bool logits = kind == PromptStage::Suffix && offset + chunk == count;
+            if (!submit(kind, offset, chunk, position, logits)) return false;
+            position += static_cast<int32_t>(chunk);
+            offset += chunk;
+        }
+        return true;
+    };
+    if (!reused && !stage(PromptStage::Prefix, prefix.size(), capacity)) return rollback("Fun-ASR prefix prefill failed");
+    if (!stage(PromptStage::Audio, audio, std::min(capacity, size_t{256}))) return rollback("Fun-ASR audio embedding prefill failed");
+    if (!stage(PromptStage::Suffix, suffix, capacity)) return rollback("Fun-ASR suffix prefill failed");
+    if (!reused) cached = prefix;
+    return true;
 }
 
 }  // namespace
@@ -188,7 +241,7 @@ FunAsrResult FunAsrEngine::recognize(
     }
     const int valid_out_t = std::min(t_valid, out_t);
     const size_t total_floats = static_cast<size_t>(valid_out_t) * static_cast<size_t>(embd_dim);
-    if (embd_dim != n_embd_ || full_embd.size() < total_floats) {
+    if (valid_out_t <= 0 || embd_dim <= 0 || embd_dim != n_embd_ || full_embd.size() < total_floats) {
         res.error = "Audio embedding dim mismatch";
         return res;
     }
@@ -201,13 +254,15 @@ FunAsrResult FunAsrEngine::recognize(
         std::lock_guard<std::mutex> llm_lock(llama_exec_mu());
 
         auto tokenize_str = [&](const std::string& s) -> std::vector<llama_token> {
+            if (s.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 16) return {};
             std::vector<llama_token> toks(s.size() + 16);
             int32_t n = llama_tokenize(
                 llm_vocab_, s.c_str(), static_cast<int32_t>(s.size()),
                 toks.data(), static_cast<int32_t>(toks.size()), false, true
             );
             if (n < 0) {
-                toks.resize(static_cast<size_t>(-n) + 8);
+                if (n == std::numeric_limits<int32_t>::min()) return {};
+                toks.resize(static_cast<size_t>(-n));
                 n = llama_tokenize(
                     llm_vocab_, s.c_str(), static_cast<int32_t>(s.size()),
                     toks.data(), static_cast<int32_t>(toks.size()), false, true
@@ -226,92 +281,61 @@ FunAsrResult FunAsrEngine::recognize(
         }
 
         llama_memory_t mem = llama_get_memory(llm_ctx_);
-        bool prefix_cached = false;
-        if (mem != nullptr && !cached_prefix_tokens_.empty() && cached_prefix_tokens_ == prefix_toks) {
-            if (llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(prefix_toks.size()), -1)) {
-                prefix_cached = true;
-            }
-        }
-        if (!prefix_cached) {
-            if (mem != nullptr) llama_memory_clear(mem, true);
+        auto clear_kv = [&]() { if (mem != nullptr) llama_memory_clear(mem, true); };
+        auto keep_prefix = [&](llama_pos length) { return mem && llama_memory_seq_rm(mem, 0, length, -1); };
+        auto fail_decode = [&](const char* error) {
+            clear_kv();
             cached_prefix_tokens_.clear();
-        }
-
-        llama_batch_ext* batch = llama_batch_ext_init(llm_ctx_);
+            res.error = error;
+        };
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> storage(
+            llama_batch_ext_init(llm_ctx_), &llama_batch_ext_free);
+        llama_batch_ext* batch = storage.get();
         if (!batch) {
-            res.error = "llama_batch_ext_init failed";
+            fail_decode("llama_batch_ext_init failed");
             return res;
         }
 
+        auto submit = [&](PromptStage stage, size_t offset, size_t count, llama_pos position, bool logits) {
+            llama_batch_ext_clear(batch);
+            for (size_t i = 0; i < count; ++i) {
+                const size_t n = offset + i;
+                int32_t idx = -1;
+                if (stage == PromptStage::Audio) {
+                    llama_embd e{};
+                    e.data = full_embd.data() + n * static_cast<size_t>(embd_dim);
+                    e.n_rows = 1;
+                    e.n_embd = static_cast<size_t>(embd_dim);
+                    idx = llama_batch_ext_add_embd(batch, 0, e);
+                } else {
+                    idx = llama_batch_ext_add_token(batch, 0, stage == PromptStage::Prefix ? prefix_toks[n] : suffix_toks[n]);
+                }
+                const llama_pos p = position + static_cast<llama_pos>(i);
+                if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &p)) return false;
+                if (logits && i + 1 == count && !llama_batch_ext_set_output_logits(batch, idx, true)) return false;
+            }
+            return llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+        };
         llama_pos cur_pos = 0;
-        if (!prefix_cached) {
-            llama_batch_ext_clear(batch);
-            for (size_t i = 0; i < prefix_toks.size(); ++i) {
-                const int32_t idx = llama_batch_ext_add_token(batch, 0, prefix_toks[i]);
-                llama_pos p = cur_pos++;
-                llama_batch_ext_set_pos(batch, idx, &p);
-            }
-            if (llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-                llama_batch_ext_free(batch);
-                res.error = "Fun-ASR prefix prefill failed";
-                return res;
-            }
-            cached_prefix_tokens_ = prefix_toks;
-        } else {
-            cur_pos = static_cast<llama_pos>(prefix_toks.size());
-        }
+        if (!prefill_prompt(prefix_toks, static_cast<size_t>(valid_out_t), suffix_toks.size(), llama_n_ctx_seq(llm_ctx_),
+                            llama_n_batch(llm_ctx_), !trim_ascii_ws(hotwords_csv).empty(), cached_prefix_tokens_,
+                            cur_pos, res.error, keep_prefix, clear_kv, submit)) return res;
 
-        // Inject audio embeddings
-        const int max_chunk = 256;
-        for (int off = 0; off < valid_out_t; off += max_chunk) {
-            const int cnt = std::min(max_chunk, valid_out_t - off);
-            llama_batch_ext_clear(batch);
-            for (int i = 0; i < cnt; ++i) {
-                llama_embd e{};
-                e.data = full_embd.data() + static_cast<size_t>(off + i) * static_cast<size_t>(embd_dim);
-                e.n_rows = 1;
-                e.n_embd = static_cast<size_t>(embd_dim);
-                const int32_t idx = llama_batch_ext_add_embd(batch, 0, e);
-                llama_pos p = cur_pos++;
-                llama_batch_ext_set_pos(batch, idx, &p);
-            }
-            if (llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-                llama_batch_ext_free(batch);
-                cached_prefix_tokens_.clear();
-                res.error = "Fun-ASR audio embedding prefill failed";
-                return res;
-            }
-        }
-
-        // Suffix tokens + output logits
-        llama_batch_ext_clear(batch);
-        int32_t last_idx = -1;
-        for (size_t i = 0; i < suffix_toks.size(); ++i) {
-            last_idx = llama_batch_ext_add_token(batch, 0, suffix_toks[i]);
-            llama_pos p = cur_pos++;
-            llama_batch_ext_set_pos(batch, last_idx, &p);
-        }
-        if (last_idx >= 0) {
-            llama_batch_ext_set_output_logits(batch, last_idx, true);
-        }
-        if (llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-            llama_batch_ext_free(batch);
-            cached_prefix_tokens_.clear();
-            res.error = "Fun-ASR suffix prefill failed";
+        std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
+            llama_sampler_chain_init(llama_sampler_chain_default_params()), &llama_sampler_free);
+        llama_sampler* greedy = sampler ? llama_sampler_init_greedy() : nullptr;
+        if (!greedy) {
+            fail_decode("Fun-ASR sampler init failed");
             return res;
         }
-
-        // Greedy streaming decode
-        llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+        llama_sampler_chain_add(sampler.get(), greedy);
 
         std::string output;
         std::string pending_utf8;
-        constexpr int kMaxNewTokens = 192;
         int n_gen = 0;
 
         for (int step = 0; step < kMaxNewTokens; ++step) {
-            llama_token tok = llama_sampler_sample(smpl, llm_ctx_, -1);
+            llama_token tok = llama_sampler_sample(sampler.get(), llm_ctx_, -1);
             if (llama_vocab_is_eog(llm_vocab_, tok)) break;
             char piece[256];
             const int32_t n = llama_token_to_piece(llm_vocab_, tok, piece, sizeof(piece), 0, true);
@@ -328,18 +352,15 @@ FunAsrResult FunAsrEngine::recognize(
 
             llama_batch_ext_clear(batch);
             const int32_t idx = llama_batch_ext_add_token(batch, 0, tok);
-            llama_pos p = cur_pos++;
-            llama_batch_ext_set_pos(batch, idx, &p);
-            llama_batch_ext_set_output_logits(batch, idx, true);
-            if (llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-                cached_prefix_tokens_.clear();
-                res.error = "Fun-ASR decode step failed";
-                break;
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &cur_pos) ||
+                !llama_batch_ext_set_output_logits(batch, idx, true) ||
+                llama_process(llm_ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+                fail_decode("Fun-ASR decode step failed");
+                return res;
             }
+            ++cur_pos;
         }
 
-        llama_sampler_free(smpl);
-        llama_batch_ext_free(batch);
         res.text = strip_think_block(output);
         res.gen_tokens = n_gen;
     }

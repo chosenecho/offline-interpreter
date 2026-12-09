@@ -170,14 +170,14 @@ export struct InterpreterWorkspace {
         .height(44)
         .alignItems(VerticalAlign.Center)
 
-        // 正中：运行计时脉冲
-        if (this.storeRef.isRunning) {
+        // A replay in a stopped history also anchors its notice to that session's timer.
+        if (this.storeRef.isRunning || this.storeRef.playbackModelNoticeVisible) {
           Row({ space: 6 }) {
             Column()
               .width(7)
               .height(7)
               .borderRadius(4)
-              .backgroundColor(this.storeRef.isPaused ? $r('sys.color.font_tertiary') : $r('app.color.fluid_cyan'))
+              .backgroundColor(!this.storeRef.isRunning || this.storeRef.isPaused ? $r('sys.color.font_tertiary') : $r('app.color.fluid_cyan'))
             Text(this.formatElapsed(this.storeRef.sessionElapsedSec))
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
@@ -196,43 +196,59 @@ export struct InterpreterWorkspace {
       .height(50)
       .padding({ left: 16, right: 16, top: 6 })
 
-      // 设置按钮正下方：右对齐浮动语言按钮
-      Row() {
-        Blank()
-        Button() {
-          Row({ space: 4 }) {
-            if (this.lockedSourceFlag().length > 0) {
-              Text(`${this.lockedSourceFlag()}→`)
-                .fontSize(13)
-                .fontColor($r('sys.color.font_secondary'))
+      Stack({ alignContent: Alignment.Center }) {
+        // 设置按钮正下方：右对齐浮动语言按钮
+        Row() {
+          Blank()
+          Button() {
+            Row({ space: 4 }) {
+              if (this.lockedSourceFlag().length > 0) {
+                Text(`${this.lockedSourceFlag()}→`)
+                  .fontSize(13)
+                  .fontColor($r('sys.color.font_secondary'))
+              }
+              Text(this.storeRef.targetLang.flag)
+                .fontSize(17)
+              Text(this.storeRef.targetLang.shortLabel)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+              SymbolGlyph(this.showLangPopover ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                .fontSize(12)
+                .fontColor([$r('sys.color.icon_secondary')])
             }
-            Text(this.storeRef.targetLang.flag)
-              .fontSize(17)
-            Text(this.storeRef.targetLang.shortLabel)
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_primary'))
-            SymbolGlyph(this.showLangPopover ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-              .fontSize(12)
-              .fontColor([$r('sys.color.icon_secondary')])
+            .padding({ left: 11, right: 9 })
           }
-          .padding({ left: 11, right: 9 })
+          .height(38)
+          .type(ButtonType.Capsule)
+          .backgroundColor($r('app.color.glass_dock_bg'))
+          .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
+          .border({
+            width: this.showLangPopover ? 1.0 : 0.6,
+            color: this.showLangPopover ? $r('app.color.fluid_blue') : $r('app.color.hairline_divider'),
+          })
+          .onClick(() => {
+            this.showSidebar = false;
+            this.showLangPopover = !this.showLangPopover;
+          })
         }
-        .height(38)
-        .type(ButtonType.Capsule)
-        .backgroundColor($r('app.color.glass_dock_bg'))
-        .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
-        .border({
-          width: this.showLangPopover ? 1.0 : 0.6,
-          color: this.showLangPopover ? $r('app.color.fluid_blue') : $r('app.color.hairline_divider'),
-        })
-        .onClick(() => {
-          this.showSidebar = false;
-          this.showLangPopover = !this.showLangPopover;
-        })
+        .width('100%')
+        .padding({ left: 16, right: 16 })
+
+        if (this.storeRef.playbackModelNoticeVisible) {
+          Text('播报模型正在准备')
+            .id('tts_preparing_notice')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+            .maxLines(1)
+            .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+            .borderRadius(14)
+            .backgroundColor($r('app.color.glass_dock_bg'))
+            .hitTestBehavior(HitTestMode.None)
+        }
       }
       .width('100%')
-      .padding({ left: 16, right: 16 })
 
       if (this.activeBannerText().length > 0) {
         Row({ space: 6 }) {
@@ -256,6 +272,13 @@ export struct InterpreterWorkspace {
                   : $r('sys.color.font_primary'))
             )
             .maxLines(2)
+            .flexShrink(1)
+          if (this.storeRef.modelRepairActionVisible) {
+            Button('检查模型')
+              .fontSize(12)
+              .height(30)
+              .onClick(() => this.onOpenModels())
+          }
         }
         .padding({ left: 14, right: 14, top: 7, bottom: 7 })
         .borderRadius(16)

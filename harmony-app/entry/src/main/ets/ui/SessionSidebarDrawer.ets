@@ -155,8 +155,10 @@ export struct SessionSidebarDrawer {
     this.closeSessionPopup();
     this.confirmIfRecording('保存并新建', (): void => {
       this.storeRef.triggerHaptic(12);
-      this.storeRef.createNewSession().then((): void => {
-        this.requestClose();
+      this.storeRef.createNewSession().then((ok: boolean): void => {
+        if (ok) {
+          this.requestClose();
+        }
       });
     });
   }
@@ -172,8 +174,10 @@ export struct SessionSidebarDrawer {
     }
     this.confirmIfRecording('保存并切换', (): void => {
       this.storeRef.triggerHaptic(10);
-      this.storeRef.switchSession(session.id).then((): void => {
-        this.requestClose();
+      this.storeRef.switchSession(session.id).then((ok: boolean): void => {
+        if (ok) {
+          this.requestClose();
+        }
       });
     });
   }
@@ -209,7 +213,9 @@ export struct SessionSidebarDrawer {
     if (clean.length === 0) {
       return;
     }
-    this.storeRef.renameSession(session.id, clean);
+    if (!this.storeRef.renameSession(session.id, clean)) {
+      return;
+    }
     this.storeRef.triggerHaptic(12);
     this.storeRef.showTransientNotice('已重命名对话', 'ok', 1400);
     this.closeSessionPopup();
@@ -233,7 +239,6 @@ export struct SessionSidebarDrawer {
     this.closeSessionPopup();
     this.storeRef.triggerHaptic(14);
     void this.storeRef.deleteSession(session.id);
-    this.storeRef.showTransientNotice('已删除对话记录', 'info', 1400);
   }
 
   @Builder
@@ -652,6 +657,13 @@ export struct SessionSidebarDrawer {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
+
+        if (this.storeRef.transientNotice.length > 0) {
+          Text(this.storeRef.transientNotice)
+            .fontSize(12)
+            .fontColor(this.storeRef.transientNoticeKind === 'warn' ? $r('sys.color.warning') : $r('sys.color.font_secondary'))
+            .maxLines(2)
+        }
 
         // 新建对话主按钮
         Button() {

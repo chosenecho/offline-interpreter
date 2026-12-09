@@ -120,7 +120,8 @@ export class TtsEngine {
     targetLang: LanguageOption,
     speed: number,
     routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void
+    onFirstAudioByte?: () => void,
+    manual: boolean = false
   ): Promise<boolean> {
     if (!targetLang.supportsTts || text.trim().length === 0) {
       return false;
@@ -130,7 +131,7 @@ export class TtsEngine {
       return false;
     }
     const sid: number = targetLang.code === 'en' ? this.enVoiceSid : this.zhVoiceSid;
-    return this.streamKokoroBySid(text, sid, speed, routeCtrl, onFirstAudioByte);
+    return this.streamKokoroBySid(text, sid, speed, routeCtrl, onFirstAudioByte, manual);
   }
 
   async previewVoice(
@@ -145,7 +146,7 @@ export class TtsEngine {
       this.modelPending();
       return false;
     }
-    return this.streamKokoroBySid(voice.sampleText, voice.sid, speed, routeCtrl);
+    return this.streamKokoroBySid(voice.sampleText, voice.sid, speed, routeCtrl, undefined, true);
   }
 
   private float32ToPcm16Bytes(samples: Float32Array): Uint8Array {
@@ -191,7 +192,8 @@ export class TtsEngine {
     sid: number,
     speed: number,
     routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void
+    onFirstAudioByte?: () => void,
+    manual: boolean = false
   ): Promise<boolean> {
     const engine: OfflineTts | null = this.kokoroTts;
     if (engine === null) {
@@ -206,12 +208,13 @@ export class TtsEngine {
     const safeSpeed: number = Math.max(0.6, Math.min(1.8, speed));
     const sampleRate: number = engine.sampleRate > 0 ? engine.sampleRate : 24000;
     this.outputRoute = routeCtrl;
-    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0);
+    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0, manual);
     if (session === null) {
       return false;
     }
 
-    let gotAnyAudio: boolean = false;
+    let submitted: number = 0;
+    let acceptingChunks: boolean = true;
     let firstFired: boolean = false;
 
     try {
@@ -221,11 +224,11 @@ export class TtsEngine {
       input.speed = safeSpeed;
       input.enableExternalBuffer = true;
       input.callback = (chunk: KokoroChunkData): number => {
-        if (session.isAborted()) {
+        if (!acceptingChunks || session.isAborted()) {
           return 0;
         }
         if (chunk.samples.length > 0) {
-          gotAnyAudio = true;
+          submitted += chunk.samples.length;
           if (!firstFired) {
             firstFired = true;
             if (onFirstAudioByte !== undefined) {
@@ -243,23 +246,28 @@ export class TtsEngine {
       const out: TtsOutput | null = await Promise.race<TtsOutput | null>([
         this.generateExclusive(engine, input, session), cancelled,
       ]);
+      acceptingChunks = false;
       if (out === null || session.isAborted()) {
         await session.release();
         return false;
       }
-      if (!gotAnyAudio && out.samples.length > 0 && !session.isAborted()) {
-        gotAnyAudio = true;
+      // sherpa 1.13.3 uses a non-blocking JS callback for each Kokoro batch.
+      // Its resolved output concatenates those same samples. Append only the
+      // not-yet-delivered suffix and disregard any callbacks arriving later.
+      if (out.samples.length > submitted) {
+        const tail: Float32Array = out.samples.subarray(submitted);
+        submitted = out.samples.length;
         if (!firstFired) {
           firstFired = true;
           if (onFirstAudioByte !== undefined) {
             onFirstAudioByte();
           }
         }
-        session.pushPcmBytes(this.float32ToPcm16Bytes(out.samples));
+        session.pushPcmBytes(this.float32ToPcm16Bytes(tail));
       }
 
       session.endInput();
-      if (!gotAnyAudio) {
+      if (submitted === 0) {
         await session.release();
         return false;
       }

@@ -63,12 +63,17 @@ export class InterpreterAppStore {
 
   @Trace public isRunning: boolean = false;
   @Trace public isPaused: boolean = false;
+  @Trace public captureStopPending: boolean = false;
   @Trace public isMuted: boolean = false;
   @Trace public liveAudioLevel: number = 0;
   @Trace public sessionElapsedSec: number = 0;
   @Trace public playingSubtitleId: number | null = null;
   @Trace public transientNotice: string = '';
   @Trace public transientNoticeKind: 'info' | 'warn' | 'ok' = 'info';
+  // This appears only on an attempted, supported playback, never during model setup.
+  @Trace public playbackModelNoticeVisible: boolean = false;
+  @Trace public modelRepairActionVisible: boolean = false;
+  @Trace public interpretationModelsInstalled: boolean = false;
   @Trace public enginesReady: boolean = false;
   @Trace public loadingEngines: boolean = false;
   @Trace public backpressureWarning: boolean = false;
@@ -147,17 +152,84 @@ export class InterpreterAppStore {
   private currentSessionCreatedAtMs: number = Date.now();
   private hasCustomSessionTitle: boolean = false;
   private suppressPersist: boolean = false;
+  private persistGeneration: number = 0;
+  private playbackNoticeTimer: number = -1;
+  private playbackNoticeGeneration: number = 0;
+  private previewGeneration: number = 0;
+  private lifecycle: Promise<void> = Promise.resolve();
+  private controlEpoch: number = 0;
+  private abilityEpoch: number = 0;
+  private modelListenerInstalled: boolean = false;
+  private startPending: Promise<boolean> | null = null;
+  private startPendingEpoch: number = -1;
+  private captureStarting: boolean = false;
+  private coreFlight: Promise<void> | null = null;
+  private ttsFlight: Promise<void> | null = null;
+  private coreReloadDeferred: boolean = false;
+  // Fence autosave (including manual flush) immediately when deletion is requested.
+  private deleting: Set<string> = new Set<string>();
 
-  async init(context: common.UIAbilityContext, mainWin: window.Window | null): Promise<void> {
+  constructor() {
+    this.ttsEngine.setOnPlaybackModelPending((): void => {
+      this.showPlaybackModelPending();
+    });
+  }
+
+  private sequence<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.lifecycle.then(task);
+    // A failed operation cannot poison subsequent stop/delete/retry commands.
+    this.lifecycle = next.then((): void => {}, (): void => {});
+    return next;
+  }
+
+  private clearPlaybackNotice(): void {
+    this.playbackNoticeGeneration++;
+    if (this.playbackNoticeTimer >= 0) {
+      clearTimeout(this.playbackNoticeTimer);
+      this.playbackNoticeTimer = -1;
+    }
+    this.playbackModelNoticeVisible = false;
+  }
+
+  private showPlaybackModelPending(): void {
+    if (this.playbackModelNoticeVisible) {
+      return;
+    }
+    this.playbackModelNoticeVisible = true;
+    const generation: number = ++this.playbackNoticeGeneration;
+    this.playbackNoticeTimer = setTimeout(() => {
+      if (generation !== this.playbackNoticeGeneration) {
+        return;
+      }
+      this.playbackModelNoticeVisible = false;
+      this.playbackNoticeTimer = -1;
+    }, 2400);
+  }
+
+  init(context: common.UIAbilityContext, mainWin: window.Window | null): Promise<void> {
+    const epoch: number = this.abilityEpoch;
+    return this.sequence(() => this.initOwned(context, mainWin, epoch));
+  }
+
+  private async initOwned(context: common.UIAbilityContext, mainWin: window.Window | null, epoch: number): Promise<void> {
+    if (epoch !== this.abilityEpoch) {
+      return;
+    }
     if (this.initialized) {
       if (mainWin !== null) {
         this.bgCtrl.setMainWindow(mainWin);
       }
       return;
     }
+    if (this.captureStopPending && !(await this.stopOwned(false))) {
+      return;
+    }
     this.context = context;
     this.bgCtrl.attach(context, mainWin);
     await this.storage.init(context);
+    if (epoch !== this.abilityEpoch) {
+      return;
+    }
     this.sessionStorage.init(context);
     this.modelManager.init(context);
     this.sessions = this.sessionStorage.listSessions();
@@ -200,6 +272,11 @@ export class InterpreterAppStore {
           this.speakerProfiles = profiles;
           this.scheduleSessionPersist();
         },
+        onRecognitionError: (message: string): void => {
+          if (this.transientNotice !== message) {
+            this.showTransientNotice(message, 'warn');
+          }
+        },
         onBackpressureChanged: (warning: boolean): void => {
           this.backpressureWarning = warning;
           if (warning) {
@@ -223,9 +300,12 @@ export class InterpreterAppStore {
     // 冷启动自动恢复上次打开的历史会话（本地无记录时保持空白新会话）
     this.restoreLastSessionOnColdStart(saved.lastSessionId);
 
-    this.modelManager.addListener((_states: Map<string, ModelDownloadStatus>) => {
-      this.syncModelProgress();
-    });
+    if (!this.modelListenerInstalled) {
+      this.modelListenerInstalled = true;
+      this.modelManager.addListener((_states: Map<string, ModelDownloadStatus>) => {
+        this.syncModelProgress();
+      });
+    }
     this.syncModelProgress();
 
     this.thermalMon.start((tier: ThermalTier) => {
@@ -238,6 +318,9 @@ export class InterpreterAppStore {
     });
 
     await this.checkMicPermission();
+    if (epoch !== this.abilityEpoch) {
+      return;
+    }
     this.initialized = true;
     await this.reloadEngines();
   }
@@ -251,6 +334,9 @@ export class InterpreterAppStore {
   }
 
   private syncModelProgress(): void {
+    // File presence guides download UI; start still checks actual native handles.
+    this.interpretationModelsInstalled = this.modelManager.isKindReady('FUN_ASR_MLT_NANO') &&
+      this.modelManager.isKindReady('HY_MT3_TRANSLATOR');
     this.requiredModelsReady = this.modelManager.areRequiredModelsReady();
     this.totalRequiredMb = this.modelManager.totalRequiredMb();
     this.completedRequiredMb = this.modelManager.completedRequiredMb();
@@ -301,35 +387,88 @@ export class InterpreterAppStore {
     }
   }
 
-  async reloadEngines(): Promise<void> {
-    if (this.loadingEngines) {
+  private updateEngineStatus(): void {
+    this.engineStatus = {
+      segmenterBackend: this.segmenterEngine.getBackendLabel(),
+      asrBackend: this.asrEngine.getBackendLabel(),
+      speakerBackend: this.speakerEngine.getBackendLabel(),
+      translatorBackend: this.translatorEngine.getBackendLabel(),
+      ttsBackend: this.ttsEngine.getBackendLabel(),
+    };
+  }
+
+  private prepareTts(): void {
+    if (this.ttsFlight !== null) {
       return;
     }
+    if (this.ttsEngine.isReady()) {
+      if (this.modelManager.isKindReady('KOKORO_MULTILINGUAL_TTS')) {
+        return;
+      }
+      // A previously loaded package was explicitly removed in the model manager.
+      this.ttsEngine.release();
+    }
+    // Do not put an optional zip extraction or native TTS init on the microphone startup path.
+    this.ttsFlight = this.ttsEngine.initialize(this.modelManager).then((): void => {
+      this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+      if (this.ttsEngine.isReady()) {
+        this.clearPlaybackNotice();
+      }
+    }).catch((): void => {
+      hilog.warn(DOMAIN, TAG, 'Optional TTS initialization failed');
+    }).finally((): void => {
+      this.updateEngineStatus();
+      this.ttsFlight = null;
+    });
+  }
+
+  async reloadEngines(): Promise<void> {
+    if (!this.initialized) {
+      return;
+    }
+    this.modelManager.refreshStates();
+    this.prepareTts();
+    if (this.coreFlight !== null) {
+      return this.coreFlight;
+    }
+    // A model download can finish during a recording. Never release its live native handles.
+    if (this.isRunning || this.captureStopPending || this.captureStarting || this.enrolling) {
+      this.coreReloadDeferred = true;
+      return;
+    }
+    this.coreReloadDeferred = false;
     this.loadingEngines = true;
+    this.enginesReady = false;
+    this.coreFlight = this.prepareCoreEngines().finally((): void => {
+      this.loadingEngines = false;
+      this.coreFlight = null;
+    });
+    return this.coreFlight;
+  }
+
+  private async prepareCoreEngines(): Promise<void> {
     try {
-      this.modelManager.refreshStates();
+      // Old callbacks may have been invalidated while their native tasks are still executing.
+      if (this.pipeline !== null) {
+        await this.pipeline.waitForInferenceIdle();
+      }
       this.vadWatchdog.init(this.modelManager);
       await this.segmenterEngine.init(this.modelManager);
       await this.asrEngine.init(this.modelManager);
       await this.speakerEngine.init(this.modelManager);
       await this.translatorEngine.init(this.modelManager);
-      await this.ttsEngine.initialize(this.modelManager);
-      this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
-      this.enginesReady = this.translatorEngine.isReady() || this.asrEngine.isReady();
-      this.engineStatus = {
-        segmenterBackend: this.segmenterEngine.getBackendLabel(),
-        asrBackend: this.asrEngine.getBackendLabel(),
-        speakerBackend: this.speakerEngine.getBackendLabel(),
-        translatorBackend: this.translatorEngine.getBackendLabel(),
-        ttsBackend: this.ttsEngine.getBackendLabel(),
-      };
-      this.routeInfo = this.routeCtrl.getRouteInfo();
+      this.enginesReady = this.asrEngine.isReady() && this.translatorEngine.isReady();
+    } catch (err) {
+      this.enginesReady = false;
+      hilog.warn(DOMAIN, TAG, 'Interpretation engine initialization failed: %{public}s', JSON.stringify(err));
     } finally {
-      this.loadingEngines = false;
+      this.updateEngineStatus();
+      this.routeInfo = this.routeCtrl.getRouteInfo();
     }
   }
 
   showTransientNotice(message: string, kind: 'info' | 'warn' | 'ok' = 'info', durationMs: number = 2600): void {
+    this.modelRepairActionVisible = false;
     this.transientNotice = message;
     this.transientNoticeKind = kind;
     if (this.noticeTimerId >= 0) {
@@ -337,79 +476,195 @@ export class InterpreterAppStore {
     }
     this.noticeTimerId = setTimeout(() => {
       this.transientNotice = '';
+      this.modelRepairActionVisible = false;
       this.noticeTimerId = -1;
     }, durationMs);
   }
 
-  async startInterpreting(): Promise<boolean> {
+  startInterpreting(): Promise<boolean> {
+    if (this.enrolling) {
+      this.showTransientNotice('请先完成声纹录入', 'warn');
+      return Promise.resolve(false);
+    }
+    const intent: number = this.controlEpoch;
+    if (this.startPending !== null && this.startPendingEpoch === intent) {
+      return this.startPending;
+    }
+    const pending: Promise<boolean> = this.sequence(() => this.startOwned(intent));
+    this.startPending = pending;
+    this.startPendingEpoch = intent;
+    const clear = (): void => {
+      if (this.startPending === pending) {
+        this.startPending = null;
+      }
+    };
+    pending.then(clear, clear);
+    return pending;
+  }
+
+  private async startOwned(intent: number): Promise<boolean> {
+    if (intent !== this.controlEpoch || !this.initialized || this.pipeline === null ||
+      this.deleting.has(this.currentSessionId)) {
+      return false;
+    }
+    if (this.captureStopPending) {
+      this.showTransientNotice('麦克风未确认停止，请点击底部按钮重试', 'warn');
+      return false;
+    }
     if (this.isRunning) {
       return true;
     }
-    if (!this.hasMicPermission) {
-      const granted: boolean = await this.requestMicPermission();
-      if (!granted) {
-        this.showTransientNotice('请先授予麦克风权限', 'warn');
+    if (this.enrolling) {
+      this.showTransientNotice('请先完成声纹录入', 'warn');
+      return false;
+    }
+    if (this.coreFlight !== null || !this.enginesReady || this.coreReloadDeferred) {
+      await this.reloadEngines();
+    }
+    if (intent !== this.controlEpoch) {
+      return false;
+    }
+    if (!this.enginesReady || !this.asrEngine.isReady() || !this.translatorEngine.isReady()) {
+      const missing: string[] = [];
+      if (!this.asrEngine.isReady()) {
+        missing.push(`听写：${this.asrEngine.getBackendLabel()}`);
+      }
+      if (!this.translatorEngine.isReady()) {
+        missing.push(`翻译：${this.translatorEngine.getBackendLabel()}`);
+      }
+      const reason: string = missing.length > 0 ? missing.join('；') : '听译引擎初始化失败';
+      this.showTransientNotice(reason, 'warn', 5000);
+      this.modelRepairActionVisible = true;
+      return false;
+    }
+    // An explicit reload is not allowed to invalidate the preflight while permission or capture is pending.
+    this.captureStarting = true;
+    try {
+      if (!this.hasMicPermission && !(await this.requestMicPermission())) {
+        if (intent === this.controlEpoch) {
+          this.showTransientNotice('请先授予麦克风权限', 'warn');
+        }
+        return false;
+      }
+      if (intent !== this.controlEpoch) {
+        return false;
+      }
+      const sessionId: string = this.currentSessionId;
+      const ok: boolean = await this.pipeline.start(sessionId);
+      if (intent !== this.controlEpoch) {
+        await this.stopOwned(false);
+        return false;
+      }
+      if (!ok) {
+        this.showTransientNotice('麦克风启动失败，请检查权限', 'warn');
+        return false;
+      }
+      this.isRunning = true;
+      this.isPaused = false;
+      this.startElapsedTimer();
+      await this.bgCtrl.startSession(
+        {
+          onPlayRequested: (): void => {
+            if (this.controlEpoch === intent && this.currentSessionId === sessionId) {
+              void this.setPaused(false);
+            }
+          },
+          onPauseRequested: (): void => {
+            if (this.controlEpoch === intent && this.currentSessionId === sessionId) {
+              void this.setPaused(true);
+            }
+          },
+        },
+        `实时同传 · 目标语 ${this.targetLang.displayName}`
+      );
+      return intent === this.controlEpoch;
+    } finally {
+      this.captureStarting = false;
+    }
+  }
+
+  private revokeControlIntent(): void {
+    this.controlEpoch++;
+    // A native create can settle while a stop/switch is still queued behind Start.
+    // Revoke the unfinished lease now; active capture/tail teardown stays serialized.
+    this.routeCtrl.cancelPendingCapture();
+  }
+
+  stopInterpreting(): Promise<boolean> {
+    this.revokeControlIntent();
+    return this.sequence(() => this.stopOwned(true));
+  }
+
+  private markCaptureStopPending(): void {
+    this.captureStopPending = true;
+    this.stopElapsedTimer();
+    this.liveAudioLevel = 0;
+    this.showTransientNotice('麦克风未确认停止，请点击底部按钮重试', 'warn', 4000);
+  }
+
+  private async stopOwned(save: boolean): Promise<boolean> {
+    const owner: string = this.currentSessionId;
+    this.cancelScheduledPersist();
+    this.stopElapsedTimer();
+    const retrying: boolean = this.captureStopPending;
+    const hadSession: boolean = this.isRunning || retrying;
+    if (this.pipeline !== null) {
+      try {
+        // Invalidate callbacks even on a failed hardware close; a second stop retries the lease.
+        await this.pipeline.stop();
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'Microphone stop not confirmed: %{public}s', JSON.stringify(err));
+        this.markCaptureStopPending();
         return false;
       }
     }
-    if (!this.enginesReady) {
-      await this.reloadEngines();
-    }
-    if (this.pipeline === null) {
-      return false;
-    }
-
-    const ok: boolean = await this.pipeline.start();
-    if (!ok) {
-      this.showTransientNotice('麦克风启动失败，请检查权限', 'warn');
-      return false;
-    }
-    this.isRunning = true;
-    this.isPaused = false;
-    this.startElapsedTimer();
-    await this.bgCtrl.startSession(
-      {
-        onPlayRequested: (): void => {
-          this.setPaused(false);
-        },
-        onPauseRequested: (): void => {
-          this.setPaused(true);
-        },
-      },
-      `实时同传 · 目标语 ${this.targetLang.displayName}`
-    );
-    return true;
-  }
-
-  async stopInterpreting(): Promise<void> {
-    if (!this.isRunning) {
-      return;
-    }
-    this.stopElapsedTimer();
+    this.captureStopPending = false;
     this.isRunning = false;
     this.isPaused = false;
     this.liveAudioLevel = 0;
-    if (this.pipeline !== null) {
-      await this.pipeline.stop();
+    if (hadSession) {
+      await this.bgCtrl.stopSession();
     }
-    await this.bgCtrl.stopSession();
-    this.persistCurrentSessionNow();
+    if (retrying) {
+      this.showTransientNotice('麦克风已停止', 'info', 1400);
+    }
+    return !save || this.persistSessionIfCurrent(owner);
   }
 
   togglePause(): void {
-    if (!this.isRunning) {
-      return;
+    if (this.isRunning) {
+      void this.setPaused(!this.isPaused);
     }
-    this.setPaused(!this.isPaused);
   }
 
-  setPaused(paused: boolean): void {
-    this.isPaused = paused;
-    this.pipeline?.setPaused(paused);
-    if (paused) {
-      this.persistCurrentSessionNow();
-    }
-    this.bgCtrl.updatePlaybackState(!paused, paused ? '同传已暂停' : `实时同传 · ${this.targetLang.displayName}`);
+  setPaused(paused: boolean): Promise<void> {
+    const intent: number = this.controlEpoch;
+    return this.sequence(async (): Promise<void> => {
+      if (intent !== this.controlEpoch || !this.isRunning || this.captureStopPending ||
+        this.pipeline === null || this.isPaused === paused) {
+        return;
+      }
+      let ok: boolean = false;
+      try {
+        ok = await this.pipeline.setPaused(paused);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'Capture state unresolved: %{public}s', JSON.stringify(err));
+        this.markCaptureStopPending();
+        return;
+      }
+      if (intent !== this.controlEpoch) {
+        return;
+      }
+      if (!ok) {
+        this.showTransientNotice(paused ? '麦克风暂停失败' : '无法恢复麦克风，请检查权限后重试', 'warn');
+        return;
+      }
+      this.isPaused = paused;
+      if (paused) {
+        this.persistCurrentSessionNow();
+      }
+      await this.bgCtrl.updatePlaybackState(!paused, paused ? '同传已暂停' : `实时同传 · 目标语 ${this.targetLang.displayName}`);
+    });
   }
 
   toggleMute(): void {
@@ -486,18 +741,17 @@ export class InterpreterAppStore {
   }
 
   async previewVoice(voice: KokoroVoiceOption): Promise<void> {
-    if (!this.ttsEngine.isReady()) {
-      this.showTransientNotice('请先在离线语音包中下载语音播报包', 'warn', 2000);
-      return;
-    }
+    const generation: number = ++this.previewGeneration;
+    const ready: boolean = this.ttsEngine.isReady();
     this.previewingVoiceId = voice.id;
     try {
+      // The shared TTS entry notifies all three UI paths only on actual supported playback.
       const ok: boolean = await this.ttsEngine.previewVoice(voice, this.speechSpeed.rate, this.routeCtrl);
-      if (!ok) {
-        this.showTransientNotice('音色试听失败，请检查语音包完整性', 'warn', 1800);
+      if (!ok && ready && this.previewGeneration === generation && this.ttsEngine.isReady()) {
+        hilog.info(DOMAIN, TAG, 'Voice preview cancelled or failed');
       }
     } finally {
-      if (this.previewingVoiceId === voice.id) {
+      if (this.previewGeneration === generation) {
         this.previewingVoiceId = '';
       }
     }
@@ -528,22 +782,41 @@ export class InterpreterAppStore {
   /**
    * 7 秒双语本人声纹录入：前后两段分别提取 L2 声纹锚点，防止单 3s 窗丢弃另一语种。
    */
-  async enrollSelfVoiceprint(): Promise<boolean> {
-    if (this.enrolling) {
-      return false;
-    }
-    if (!this.hasMicPermission) {
-      const ok: boolean = await this.requestMicPermission();
-      if (!ok) {
-        this.enrollError = true;
-        this.enrollStatus = '请先授予麦克风权限再录入声纹';
-        return false;
-      }
-    }
-    if (this.isRunning) {
-      await this.stopInterpreting();
+  enrollSelfVoiceprint(): Promise<boolean> {
+    if (this.enrolling || !this.initialized) {
+      return Promise.resolve(false);
     }
     this.enrolling = true;
+    const epoch: number = this.abilityEpoch;
+    // An open interpreter start must not race the enrollment microphone, including while permission is pending.
+    this.revokeControlIntent();
+    return this.sequence(async (): Promise<boolean> => {
+      try {
+        if (epoch !== this.abilityEpoch) {
+          return false;
+        }
+        if ((this.isRunning || this.captureStopPending) && !(await this.stopOwned(true))) {
+          return false;
+        }
+        if (!this.hasMicPermission && !(await this.requestMicPermission())) {
+          this.enrollError = true;
+          this.enrollStatus = '请先授予麦克风权限再录入声纹';
+          return false;
+        }
+        if (this.coreFlight !== null) {
+          await this.coreFlight;
+        }
+        if (epoch !== this.abilityEpoch) {
+          return false;
+        }
+        return await this.recordSelfVoiceprint(epoch);
+      } finally {
+        this.enrolling = false;
+      }
+    });
+  }
+
+  private async recordSelfVoiceprint(epoch: number): Promise<boolean> {
     this.enrollError = false;
     this.enrollProgress = 0;
     this.enrollLevel = 0;
@@ -554,6 +827,9 @@ export class InterpreterAppStore {
         this.enrollProgress = prog;
         this.enrollLevel = Math.min(1.0, rms * 10.0);
       });
+      if (epoch !== this.abilityEpoch) {
+        return false;
+      }
       if (clip.length < 16000) {
         this.enrollError = true;
         this.enrollStatus = '录音过短或麦克风不可用，请重试';
@@ -571,6 +847,9 @@ export class InterpreterAppStore {
       }
 
       const anchors: Float32Array[] = await this.speakerEngine.extractBilingualAnchors(clip);
+      if (epoch !== this.abilityEpoch) {
+        return false;
+      }
       if (anchors.length === 0) {
         this.enrollError = true;
         this.enrollStatus = '声纹提取失败，请检查 CAM++ 模型文件';
@@ -583,8 +862,11 @@ export class InterpreterAppStore {
       this.enrollStatus = '已记住你的声音（录音已销毁，不会保存）';
       this.triggerHaptic(35);
       return true;
-    } finally {
-      this.enrolling = false;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Enrollment failed: %{public}s', JSON.stringify(err));
+      this.enrollError = true;
+      this.enrollStatus = '声纹录入失败，请检查麦克风与模型后重试';
+      return false;
     }
   }
 
@@ -668,7 +950,19 @@ export class InterpreterAppStore {
     }
   }
 
+  private clearSessionUndo(): void {
+    if (this.undoTimerId >= 0) {
+      clearTimeout(this.undoTimerId);
+      this.undoTimerId = -1;
+    }
+    this.canUndoClear = false;
+    this.lastClearSnapshot = null;
+  }
+
   private startFreshSessionMeta(): void {
+    this.cancelScheduledPersist();
+    this.clearSessionUndo();
+    this.clearPlaybackNotice();
     this.currentSessionId = `s_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     this.currentSessionCreatedAtMs = Date.now();
     this.currentSessionTitle = '';
@@ -692,6 +986,9 @@ export class InterpreterAppStore {
   }
 
   private applyRestoredSession(loaded: StoredSessionPayload, persistLangPref: boolean): void {
+    this.cancelScheduledPersist();
+    this.clearSessionUndo();
+    this.clearPlaybackNotice();
     this.currentSessionId = loaded.meta.id;
     this.currentSessionCreatedAtMs = loaded.meta.createdAtMs;
     this.currentSessionTitle = loaded.meta.title;
@@ -736,51 +1033,57 @@ export class InterpreterAppStore {
     return deriveSmartSessionTitle(this.subtitles, this.currentSessionCreatedAtMs);
   }
 
-  private scheduleSessionPersist(): void {
-    if (this.suppressPersist || this.subtitles.length === 0) {
-      return;
-    }
+  private cancelScheduledPersist(): void {
+    this.persistGeneration++;
     if (this.persistTimerId >= 0) {
       clearTimeout(this.persistTimerId);
-    }
-    this.persistTimerId = setTimeout(() => {
       this.persistTimerId = -1;
-      this.persistCurrentSessionNow();
+    }
+  }
+
+  private scheduleSessionPersist(): void {
+    const owner: string = this.currentSessionId;
+    if (this.suppressPersist || owner.length === 0 || this.deleting.has(owner) || this.subtitles.length === 0) {
+      return;
+    }
+    this.cancelScheduledPersist();
+    const generation: number = this.persistGeneration;
+    this.persistTimerId = setTimeout(() => {
+      if (this.persistGeneration === generation && this.currentSessionId === owner) {
+        this.persistTimerId = -1;
+        this.persistSessionIfCurrent(owner);
+      }
     }, 800);
   }
 
-  persistCurrentSessionNow(): void {
-    if (this.persistTimerId >= 0) {
-      clearTimeout(this.persistTimerId);
-      this.persistTimerId = -1;
-    }
-    if (this.suppressPersist || this.currentSessionId.length === 0 || this.subtitles.length === 0) {
-      return;
-    }
-    const title: string = this.deriveSessionTitle();
-    this.currentSessionTitle = title;
-    this.sessionStorage.saveSession(
-      this.currentSessionId,
-      title,
-      this.currentSessionCreatedAtMs,
-      this.targetLang.code,
-      this.subtitles,
-      this.speakerProfiles,
-      this.sessionElapsedSec
-    );
-    this.sessions = this.sessionStorage.listSessions();
-    void this.storage.saveString('lastSessionId', this.currentSessionId);
+  persistCurrentSessionNow(): boolean {
+    this.cancelScheduledPersist();
+    return this.persistSessionIfCurrent(this.currentSessionId);
   }
 
-  async createNewSession(): Promise<void> {
-    if (!this.isRunning && this.subtitles.length === 0) {
-      this.showTransientNotice('当前已是空白对话', 'info', 1400);
-      return;
+  private persistSessionIfCurrent(owner: string): boolean {
+    if (this.suppressPersist || owner.length === 0 || owner !== this.currentSessionId ||
+      this.deleting.has(owner) || this.subtitles.length === 0) {
+      return true;
     }
-    this.persistCurrentSessionNow();
-    if (this.isRunning) {
-      await this.stopInterpreting();
+    const title: string = this.deriveSessionTitle();
+    try {
+      this.sessionStorage.saveSession(
+        owner, title, this.currentSessionCreatedAtMs, this.targetLang.code,
+        this.subtitles, this.speakerProfiles, this.sessionElapsedSec
+      );
+      this.currentSessionTitle = title;
+      this.sessions = this.sessionStorage.listSessions();
+      void this.storage.saveString('lastSessionId', owner);
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Save session failed: %{public}s', JSON.stringify(err));
+      this.showTransientNotice('保存对话失败，内容仍在当前页面，请重试', 'warn');
+      return false;
     }
+  }
+
+  private applyEmptySession(): void {
     this.startFreshSessionMeta();
     this.sessionElapsedSec = 0;
     this.suppressPersist = true;
@@ -792,55 +1095,112 @@ export class InterpreterAppStore {
     void this.storage.saveString('lastSessionId', '');
   }
 
-  async switchSession(sessionId: string): Promise<void> {
-    if (sessionId === this.currentSessionId) {
-      return;
-    }
-    this.persistCurrentSessionNow();
-    if (this.isRunning) {
-      await this.stopInterpreting();
-    }
-    const loaded: StoredSessionPayload | null = this.sessionStorage.loadSession(sessionId);
-    if (loaded === null) {
-      this.showTransientNotice('该对话记录已不存在', 'warn', 1600);
-      this.sessions = this.sessionStorage.listSessions();
-      return;
-    }
-    this.applyRestoredSession(loaded, true);
+  createNewSession(): Promise<boolean> {
+    this.revokeControlIntent();
+    return this.sequence(async (): Promise<boolean> => {
+      if (!this.isRunning && !this.captureStopPending && this.subtitles.length === 0) {
+        this.showTransientNotice('当前已是空白对话', 'info', 1400);
+        return true;
+      }
+      if (!(await this.stopOwned(true))) {
+        return false;
+      }
+      this.applyEmptySession();
+      return true;
+    });
   }
 
-  renameSession(sessionId: string, newTitle: string): void {
-    const clean: string = newTitle.trim();
-    if (clean.length === 0) {
-      return;
-    }
+  switchSession(sessionId: string): Promise<boolean> {
     if (sessionId === this.currentSessionId) {
+      return Promise.resolve(true);
+    }
+    this.revokeControlIntent();
+    return this.sequence(async (): Promise<boolean> => {
+      if (sessionId === this.currentSessionId) {
+        return true;
+      }
+      if (!(await this.stopOwned(true))) {
+        return false;
+      }
+      const loaded: StoredSessionPayload | null = this.sessionStorage.loadSession(sessionId);
+      if (loaded === null) {
+        this.showTransientNotice('该对话记录已不存在', 'warn', 1600);
+        this.sessions = this.sessionStorage.listSessions();
+        return false;
+      }
+      this.applyRestoredSession(loaded, true);
+      return true;
+    });
+  }
+
+  renameSession(sessionId: string, newTitle: string): boolean {
+    const clean: string = newTitle.trim();
+    if (clean.length === 0 || this.deleting.has(sessionId)) {
+      return false;
+    }
+    if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
+      const previous: string = this.currentSessionTitle;
+      const wasCustom: boolean = this.hasCustomSessionTitle;
       this.currentSessionTitle = clean;
       this.hasCustomSessionTitle = true;
-      if (this.subtitles.length > 0) {
-        this.persistCurrentSessionNow();
-        return;
+      if (this.persistCurrentSessionNow()) {
+        return true;
       }
+      this.currentSessionTitle = previous;
+      this.hasCustomSessionTitle = wasCustom;
+      return false;
     }
-    this.sessions = this.sessionStorage.renameSession(sessionId, clean);
+    try {
+      this.sessions = this.sessionStorage.renameSession(sessionId, clean);
+      if (sessionId === this.currentSessionId) {
+        this.currentSessionTitle = clean;
+        this.hasCustomSessionTitle = true;
+      }
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Rename session failed: %{public}s', JSON.stringify(err));
+      this.showTransientNotice('重命名失败，请重试', 'warn');
+      return false;
+    }
   }
 
-  async deleteSession(sessionId: string): Promise<void> {
-    this.sessions = this.sessionStorage.deleteSession(sessionId);
-    if (sessionId === this.currentSessionId) {
-      if (this.isRunning) {
-        await this.stopInterpreting();
-      }
-      this.startFreshSessionMeta();
-      this.sessionElapsedSec = 0;
-      this.suppressPersist = true;
-      try {
-        this.pipeline?.loadSessionRecords([], []);
-      } finally {
-        this.suppressPersist = false;
-      }
-      void this.storage.saveString('lastSessionId', '');
+  deleteSession(sessionId: string): Promise<boolean> {
+    if (this.deleting.has(sessionId)) {
+      return Promise.resolve(false);
     }
+    this.deleting.add(sessionId);
+    if (sessionId === this.currentSessionId) {
+      this.revokeControlIntent();
+      this.cancelScheduledPersist();
+    }
+    return this.sequence(async (): Promise<boolean> => {
+      const active: boolean = sessionId === this.currentSessionId;
+      try {
+        if (active) {
+          // Quiesce before unlink. In particular, never run the normal save-on-stop path.
+          if (!(await this.stopOwned(false))) {
+            return false;
+          }
+        }
+        this.sessions = this.sessionStorage.deleteSession(sessionId);
+        if (active) {
+          this.applyEmptySession();
+        }
+        this.showTransientNotice('已删除对话记录', 'info', 1400);
+        return true;
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'Delete session failed: %{public}s', JSON.stringify(err));
+        const removed: boolean = err instanceof Error && SessionStorage.deleteBodyAlreadyRemoved(err);
+        if (active && removed) {
+          this.applyEmptySession();
+        }
+        this.sessions = this.sessionStorage.listSessions();
+        this.showTransientNotice(removed ? '对话文件已移除，更新列表失败，请刷新后重试' : '删除对话失败，请重试', 'warn');
+        return false;
+      } finally {
+        this.deleting.delete(sessionId);
+      }
+    });
   }
 
   searchSessions(query: string): InterpretationSessionMeta[] {
@@ -947,15 +1307,46 @@ export class InterpreterAppStore {
     }
   }
 
-  dispose(): void {
-    this.persistCurrentSessionNow();
+  dispose(): Promise<void> {
+    this.abilityEpoch++;
+    this.revokeControlIntent();
+    this.initialized = false;
     this.stopElapsedTimer();
+    this.cancelScheduledPersist();
+    this.clearSessionUndo();
+    this.clearPlaybackNotice();
+    if (this.noticeTimerId >= 0) {
+      clearTimeout(this.noticeTimerId);
+      this.noticeTimerId = -1;
+    }
+    this.transientNotice = '';
+    this.modelRepairActionVisible = false;
     this.thermalMon.stop();
-    this.segmenterEngine.release();
-    this.asrEngine.release();
-    this.speakerEngine.release();
-    this.translatorEngine.release();
-    this.ttsEngine.release();
+    return this.sequence(async (): Promise<void> => {
+      await this.stopOwned(true);
+      if (this.captureStopPending && !(await this.stopOwned(true))) {
+        // Keep the actual pipeline/lease for a later explicit stop, disposal or re-initialization.
+        return;
+      }
+      if (this.coreFlight !== null) {
+        await this.coreFlight;
+      }
+      if (this.pipeline !== null) {
+        // Invalidating work does not cancel a native call that already borrowed a handle.
+        await this.pipeline.waitForInferenceIdle();
+      }
+      if (this.ttsFlight !== null) {
+        await this.ttsFlight;
+      }
+      this.segmenterEngine.release();
+      this.asrEngine.release();
+      this.speakerEngine.release();
+      this.translatorEngine.release();
+      this.ttsEngine.release();
+      this.enginesReady = false;
+      this.pipeline = null;
+      this.context = null;
+    });
   }
 }
 

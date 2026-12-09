@@ -105,7 +105,20 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
     if (!ort_.run_segmentation(padded.data(), kSegWindowSamples, logits, total_frames, num_classes, res.error)) {
         return res;
     }
-    if (total_frames <= 0 || num_classes < 2) {
+    res = postprocess_logits(logits, total_frames, num_classes, used_samples, sr, streaming_probe);
+    res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+    return res;
+}
+
+SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
+    const std::vector<float>& logits, int total_frames, int num_classes,
+    size_t used_samples, int sr, bool streaming_probe
+) {
+    SegmentTurnsResult res;
+    if (total_frames <= 0 || num_classes < 2 || sr <= 0 || used_samples == 0 || used_samples > kSegWindowSamples ||
+        logits.size() / static_cast<size_t>(num_classes) < static_cast<size_t>(total_frames)) {
         res.error = "Invalid segmentation output shape";
         return res;
     }
@@ -124,7 +137,6 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
     for (int s = 0; s < kMaxLocalSpeakers; ++s) {
         tracks[s].assign(static_cast<size_t>(valid_frames), 0);
     }
-    std::vector<uint8_t> overlap(static_cast<size_t>(valid_frames), 0);
 
     for (int f = 0; f < valid_frames; ++f) {
         const float* row = logits.data() + static_cast<size_t>(f) * static_cast<size_t>(num_classes);
@@ -140,30 +152,24 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
                 case 4:
                     tracks[0][static_cast<size_t>(f)] = 1;
                     tracks[1][static_cast<size_t>(f)] = 1;
-                    overlap[static_cast<size_t>(f)] = 1;
                     break;
                 case 5:
                     tracks[0][static_cast<size_t>(f)] = 1;
                     tracks[2][static_cast<size_t>(f)] = 1;
-                    overlap[static_cast<size_t>(f)] = 1;
                     break;
                 case 6:
                     tracks[1][static_cast<size_t>(f)] = 1;
                     tracks[2][static_cast<size_t>(f)] = 1;
-                    overlap[static_cast<size_t>(f)] = 1;
                     break;
                 default: break;
             }
         } else {
-            int active_cnt = 0;
             const int spks = std::min(kMaxLocalSpeakers, num_classes);
             for (int s = 0; s < spks; ++s) {
                 if (row[s] > 0.5f) {
                     tracks[s][static_cast<size_t>(f)] = 1;
-                    active_cnt++;
                 }
             }
-            if (active_cnt >= 2) overlap[static_cast<size_t>(f)] = 1;
         }
     }
 
@@ -175,14 +181,8 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
         morph_open(tracks[s], open_frames);
     }
 
-    // Recompute frame-level overlap after smoothing
-    for (int f = 0; f < valid_frames; ++f) {
-        const int cnt = static_cast<int>(tracks[0][static_cast<size_t>(f)]) +
-                        static_cast<int>(tracks[1][static_cast<size_t>(f)]) +
-                        static_cast<int>(tracks[2][static_cast<size_t>(f)]);
-        if (cnt >= 2) overlap[static_cast<size_t>(f)] = 1;
-    }
-
+    // Overlap is a property of the smoothed tracks, not of the raw model label.
+    std::vector<uint8_t> overlap(static_cast<size_t>(valid_frames), 0);
     // Assign each active frame to a dominant speaker to form clean chronological turn intervals
     std::vector<int> dominant(static_cast<size_t>(valid_frames), -1);
     int prev_dom = -1;
@@ -195,6 +195,7 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
                 cnt++;
             }
         }
+        overlap[static_cast<size_t>(f)] = (cnt >= 2);
         if (cnt == 1) {
             dominant[static_cast<size_t>(f)] = active_spk;
             prev_dom = active_spk;
@@ -301,9 +302,6 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
         res.cut_sample = static_cast<int>(used_samples);
     }
 
-    res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0
-    ).count();
     return res;
 }
 

@@ -47,12 +47,13 @@ export function detectTextLanguage(text: string, lockedLang: SourceLangLockCode 
   let kana: number = 0;
   let hangul: number = 0;
   let latin: number = 0;
+  let otherScript: boolean = false;
   let yueMarkers: number = 0;
   const yueChars: string = '嘅喺咗佢冇唔啲咩㗎喇嘢嚟瞓';
 
   for (let i = 0; i < text.length; i++) {
     const code: number = text.charCodeAt(i);
-    if ((code >= 0x3040 && code <= 0x309F) || (code >= 0x30A0 && code <= 0x30FF)) {
+    if ((code >= 0x3041 && code <= 0x3096) || (code >= 0x30A1 && code <= 0x30FA)) {
       kana += 1;
     } else if ((code >= 0xAC00 && code <= 0xD7AF) || (code >= 0x1100 && code <= 0x11FF)) {
       hangul += 1;
@@ -63,28 +64,52 @@ export function detectTextLanguage(text: string, lockedLang: SourceLangLockCode 
       }
     } else if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
       latin += 1;
+    } else if (code > 0x7F && code !== 0x00A0 && !(code >= 0x2000 && code <= 0x206F) &&
+      !(code >= 0x3000 && code <= 0x303F) && !(code >= 0x30FB && code <= 0x30FE) &&
+      !(code >= 0xFF01 && code <= 0xFF20) && !(code >= 0xFF3B && code <= 0xFF40) &&
+      !(code >= 0xFF5B && code <= 0xFF65)) {
+      // Unrecognised script/symbol: favour translating over guessing that a sentence is SELF.
+      otherScript = true;
     }
   }
 
-  if (hangul >= 2 || (hangul > 0 && hangul >= cjk)) {
-    return 'ko';
+  const mandarinMarker: boolean = /[这吗们说请谢还]/.test(text);
+  if (otherScript || (latin > 0 && cjk + kana + hangul > 0) || (hangul > 0 && kana > 0)) {
+    return 'und';
   }
-  if (kana >= 2 || (kana > 0 && kana * 3 >= cjk)) {
-    return 'ja';
+  // A foreign place name inside another sentence must not veto translation.
+  if (hangul > 0) {
+    return hangul >= 2 && cjk === 0 ? 'ko' : 'und';
+  }
+  if (kana > 0) {
+    return kana >= 2 && kana * 3 >= cjk && !mandarinMarker && yueMarkers === 0 ? 'ja' : 'und';
   }
   if (cjk > 0) {
     if (yueMarkers >= 1) {
-      return 'yue';
+      return mandarinMarker ? 'und' : 'yue';
     }
-    if (latin > cjk * 5) {
-      return 'en';
+    // Pure Han names/kanji can be shared with Japanese. Don't use them alone as a translation veto.
+    if (mandarinMarker) {
+      return 'zh';
     }
-    return 'zh';
+    return 'und';
   }
   if (latin > 0) {
-    return 'en';
+    // Latin script alone cannot distinguish English, French, Spanish, etc.
+    const tokens: string[] = text.toLowerCase().split(/[^a-z]+/);
+    const anchors: string[] = ['the', 'with', 'everyone', 'hello', 'these', 'those', 'your', 'this', 'would', 'should', 'please'];
+    const hits: string[] = anchors.filter((word: string): boolean => tokens.indexOf(word) >= 0);
+    if (hits.length >= 2) {
+      return 'en';
+    }
   }
-  return 'zh';
+  return 'und';
+}
+
+/** Only actionable recognizer failures have a notice; ordinary silences stay silent. */
+export interface AsrAdapterResult extends AsrRecognizedOutput {
+  languageBasis?: 'manual' | 'script' | 'tentative' | 'unknown';
+  notice?: string;
 }
 
 export interface WatchdogTickResult {
@@ -106,7 +131,12 @@ export class VadWatchdogAdapter {
   // Rolling speech buffer for neural segmenter (up to 10.0 s)
   private ringChunks: Float32Array[] = [];
   private ringSamples: number = 0;
+  // A probe may consume the front only while both the generation and absolute head still match.
+  private windowGeneration: number = 0;
+  private acceptedSamples: number = 0;
   private inSpeech: boolean = false;
+  windowVersion(): number { return this.windowGeneration; }
+  windowHead(): number { return this.acceptedSamples - this.ringSamples; }
   private silenceSamples: number = 0;
   private sinceLastProbeSamples: number = 0;
   private preRollChunks: Float32Array[] = [];
@@ -184,6 +214,7 @@ export class VadWatchdogAdapter {
    * 看门狗模式：喂入 16kHz PCM 帧，按尾静音 / 10s 硬上限 / 3.5s+ 周期抢检返回待分割缓冲。
    */
   acceptWatchdogFrame(frame: Float32Array, allowStreamingProbe: boolean): WatchdogTickResult {
+    this.acceptedSamples += frame.length;
     const isVoice: boolean = this.detectFrameSpeech(frame);
     const minSpeechSamples: number = Math.round(this.preset.minSpeechSec * SAMPLE_RATE);
     const minSilenceSamples: number = Math.round(this.preset.minSilenceSec * SAMPLE_RATE);
@@ -247,10 +278,33 @@ export class VadWatchdogAdapter {
     const full: Float32Array = this.flattenRing();
     const remain: Float32Array = new Float32Array(full.length - cutSample);
     remain.set(full.subarray(cutSample));
+    this.windowGeneration++;
     this.ringChunks = [remain];
     this.ringSamples = remain.length;
     this.sinceLastProbeSamples = 0;
     this.silenceSamples = 0;
+  }
+
+  /** Freeze and consume *only* speech collected before Pause. The returned arrays own their samples. */
+  drainPauseTail(neural: boolean): Float32Array[] {
+    const tails: Float32Array[] = [];
+    try {
+      if (!neural && this.vad !== null) {
+        this.vad.flush();
+        while (!this.vad.isEmpty()) {
+          const seg: SpeechSegment = this.vad.front(false);
+          if (seg.samples.length > 0) {
+            tails.push(new Float32Array(seg.samples));
+          }
+          this.vad.pop();
+        }
+      } else if (this.inSpeech && this.ringSamples >= Math.round(this.preset.minSpeechSec * SAMPLE_RATE)) {
+        tails.push(this.flattenRing());
+      }
+    } finally {
+      this.reset();
+    }
+    return tails;
   }
 
   reset(): void {
@@ -310,7 +364,8 @@ export class VadWatchdogAdapter {
   }
 
   private flattenRing(): Float32Array {
-    const total: number = Math.min(this.ringSamples, MAX_RING_SAMPLES);
+    // The threshold closes the window; cutting its final PCM callback would silently lose the overshoot.
+    const total: number = this.ringSamples;
     const out: Float32Array = new Float32Array(total);
     let offset: number = 0;
     for (let i = 0; i < this.ringChunks.length && offset < total; i++) {
@@ -323,6 +378,7 @@ export class VadWatchdogAdapter {
   }
 
   private clearRing(): void {
+    this.windowGeneration++;
     this.ringChunks = [];
     this.ringSamples = 0;
     this.inSpeech = false;
@@ -470,9 +526,9 @@ export class AsrEngineAdapter {
     lockedLang: SourceLangLockCode = 'auto',
     hotwordsCsv: string = '',
     onPartial?: (partialText: string) => void
-  ): Promise<AsrRecognizedOutput> {
+  ): Promise<AsrAdapterResult> {
     if (this.handle <= 0) {
-      return { text: '', detectedLang: lockedLang === 'auto' ? 'zh' : lockedLang, backend: this.backendLabel };
+      return { text: '', detectedLang: lockedLang === 'auto' ? 'und' : lockedLang, backend: this.backendLabel };
     }
     let accum: string = '';
     const langArg: string = lockedLang === 'auto' ? '' : lockedLang;
@@ -491,12 +547,18 @@ export class AsrEngineAdapter {
     );
     if (res.errorMessage.length > 0) {
       hilog.warn(DOMAIN, TAG, 'Fun-ASR recognize error: %{public}s', res.errorMessage);
-      return { text: '', detectedLang: lockedLang === 'auto' ? 'zh' : lockedLang, backend: res.backend };
+      const result: AsrAdapterResult = { text: '', detectedLang: lockedLang === 'auto' ? 'und' : lockedLang, backend: res.backend };
+      if (res.errorMessage.startsWith('热词过长，请缩短热词后重试')) {
+        result.notice = '热词过长，请缩短热词后重试';
+      }
+      return result;
     }
     const cleanText: string = res.text.trim();
+    const lang: string = detectTextLanguage(cleanText, lockedLang);
     return {
       text: cleanText,
-      detectedLang: detectTextLanguage(cleanText, lockedLang),
+      detectedLang: lang,
+      languageBasis: lockedLang !== 'auto' ? 'manual' : (lang === 'und' ? 'unknown' : (lang === 'en' ? 'tentative' : 'script')),
       backend: res.backend,
       encoderMs: res.encoderMs,
       decodeMs: res.decodeMs,

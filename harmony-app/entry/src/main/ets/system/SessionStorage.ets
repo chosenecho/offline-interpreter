@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   InterpretationSessionMeta,
@@ -20,6 +21,7 @@ export {
 
 const DOMAIN: number = 0x3206;
 const TAG: string = 'SessionStorage';
+const DELETE_INDEX_PENDING: string = 'SessionDeleteIndexPending';
 
 /**
  * 本地多会话 JSON 持久化存储（仅保存在应用沙箱 filesDir/sessions/，零网络上传）：
@@ -28,6 +30,7 @@ const TAG: string = 'SessionStorage';
  */
 export class SessionStorage {
   private sessionsDir: string = '';
+  private tempSequence: number = 0;
 
   init(context: common.UIAbilityContext): void {
     this.sessionsDir = `${context.filesDir}/sessions`;
@@ -45,6 +48,9 @@ export class SessionStorage {
   }
 
   private sessionPath(id: string): string {
+    if (!/^[A-Za-z0-9_-]+$/.test(id) || id === 'index') {
+      throw new Error('Invalid session ID');
+    }
     return `${this.sessionsDir}/${id}.json`;
   }
 
@@ -61,32 +67,103 @@ export class SessionStorage {
     };
   }
 
-  listSessions(): InterpretationSessionMeta[] {
-    if (this.sessionsDir.length === 0) {
-      return [];
-    }
+  // Body files are authoritative. This durable marker covers the gap between two
+  // independent replacements. It also detects an interrupted deletion/rename.
+  private pendingPath(): string {
+    return `${this.sessionsDir}/.index-pending`;
+  }
+
+  private syncDirectory(): void {
+    const dir: fileIo.File = fileIo.openSync(this.sessionsDir, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.DIR);
     try {
-      const path: string = this.indexPath();
-      if (!fileIo.accessSync(path)) {
-        return [];
+      fileIo.fsyncSync(dir.fd);
+    } finally {
+      fileIo.closeSync(dir);
+    }
+  }
+
+  private prepareMutation(): void {
+    if (!fileIo.accessSync(this.pendingPath())) {
+      const marker: fileIo.File = fileIo.openSync(this.pendingPath(), fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+      fileIo.closeSync(marker);
+    }
+    this.syncDirectory();
+  }
+
+  private publishIndex(items: InterpretationSessionMeta[]): InterpretationSessionMeta[] {
+    items.sort((a: InterpretationSessionMeta, b: InterpretationSessionMeta): number => b.updatedAtMs - a.updatedAtMs);
+    this.writeTextAtomic(this.indexPath(), JSON.stringify(items));
+    // It is safe for this marker to survive a crash after the index is committed:
+    // the next read then rebuilds the exact same index instead of trusting it.
+    if (fileIo.accessSync(this.pendingPath())) {
+      fileIo.unlinkSync(this.pendingPath());
+    }
+    return items;
+  }
+
+  private rebuildFromBodies(): InterpretationSessionMeta[] {
+    const items: InterpretationSessionMeta[] = [];
+    const names: string[] = fileIo.listFileSync(this.sessionsDir);
+    for (let i = 0; i < names.length; i++) {
+      const name: string = names[i];
+      if (name === 'index.json' || !/^[A-Za-z0-9_-]+\.json$/.test(name)) {
+        continue; // excludes temp files and unrelated directory entries
       }
+      const id: string = name.slice(0, -5);
+      // I/O errors abort the rebuild. Do not replace the index with a partial directory walk.
+      const raw: string = fileIo.readTextSync(this.sessionPath(id));
+      try {
+        const payload: StoredSessionPayload = JSON.parse(raw) as StoredSessionPayload;
+        if (payload.meta.id !== id || !Array.isArray(payload.subtitles)) {
+          throw new Error('Invalid session payload');
+        }
+        items.push(this.normalizeMeta(payload.meta));
+      } catch (err) {
+        // Preserve an already corrupt legacy body untouched. It cannot describe a
+        // readable session, but must not hide unrelated valid histories.
+        hilog.warn(DOMAIN, TAG, 'unreadable session payload %{public}s: %{public}s', id, String(err));
+      }
+    }
+    items.sort((a: InterpretationSessionMeta, b: InterpretationSessionMeta): number => b.updatedAtMs - a.updatedAtMs);
+    return items;
+  }
+
+  private readCurrentList(): InterpretationSessionMeta[] {
+    if (this.sessionsDir.length === 0) {
+      throw new Error('Session storage is not initialized');
+    }
+    const path: string = this.indexPath();
+    if (!fileIo.accessSync(this.pendingPath()) && fileIo.accessSync(path)) {
       const raw: string = fileIo.readTextSync(path);
-      if (raw.trim().length === 0) {
-        return [];
+      try {
+        const parsed: InterpretationSessionMeta[] = JSON.parse(raw) as InterpretationSessionMeta[];
+        if (Array.isArray(parsed)) {
+          const items: InterpretationSessionMeta[] = parsed.map(
+            (item: InterpretationSessionMeta): InterpretationSessionMeta => this.normalizeMeta(item)
+          );
+          items.sort((a: InterpretationSessionMeta, b: InterpretationSessionMeta): number => b.updatedAtMs - a.updatedAtMs);
+          return items;
+        }
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'rebuilding invalid session index: %{public}s', String(err));
       }
-      const parsed: InterpretationSessionMeta[] = JSON.parse(raw) as InterpretationSessionMeta[];
-      if (!Array.isArray(parsed)) {
-        return [];
-      }
-      const normalized: InterpretationSessionMeta[] = parsed.map(
-        (item: InterpretationSessionMeta): InterpretationSessionMeta => this.normalizeMeta(item)
-      );
-      normalized.sort(
-        (a: InterpretationSessionMeta, b: InterpretationSessionMeta): number => b.updatedAtMs - a.updatedAtMs
-      );
-      return normalized;
+    }
+    const items: InterpretationSessionMeta[] = this.rebuildFromBodies();
+    try {
+      this.publishIndex(items);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'listSessions failed: %{public}s', JSON.stringify(err));
+      // Recovery may be read-only (e.g. disk still full). Valid bodies remain visible.
+      // An actual requested save/delete still reports failure from its own publishIndex.
+      hilog.warn(DOMAIN, TAG, 'session index repair deferred: %{public}s', String(err));
+    }
+    return items;
+  }
+
+  listSessions(): InterpretationSessionMeta[] {
+    try {
+      return this.readCurrentList();
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'listSessions failed: %{public}s', String(err));
       return [];
     }
   }
@@ -199,74 +276,90 @@ export class SessionStorage {
       durationSec: Math.max(0, Math.floor(durationSec)),
     };
 
-    if (this.sessionsDir.length === 0) {
-      return meta;
-    }
-
+    const index: InterpretationSessionMeta[] = this.readCurrentList().filter(
+      (item: InterpretationSessionMeta): boolean => item.id !== id
+    );
     const payload: StoredSessionPayload = {
       meta: meta,
       subtitles: storedSubs,
       speakers: speakers.slice(),
     };
+    this.prepareMutation();
     this.writeTextAtomic(this.sessionPath(id), JSON.stringify(payload));
-
-    const index: InterpretationSessionMeta[] = this.listSessions().filter(
-      (item: InterpretationSessionMeta): boolean => item.id !== id
-    );
     index.unshift(meta);
-    this.writeTextAtomic(this.indexPath(), JSON.stringify(index));
+    this.publishIndex(index);
     return meta;
   }
 
   renameSession(id: string, newTitle: string): InterpretationSessionMeta[] {
     const clean: string = newTitle.trim();
-    if (clean.length === 0 || this.sessionsDir.length === 0) {
-      return this.listSessions();
-    }
+    const list: InterpretationSessionMeta[] = this.readCurrentList().filter(
+      (item: InterpretationSessionMeta): boolean => item.id !== id
+    );
     const payload: StoredSessionPayload | null = this.loadSession(id);
-    if (payload !== null) {
-      payload.meta.title = clean;
-      this.writeTextAtomic(this.sessionPath(id), JSON.stringify(payload));
+    if (clean.length === 0 || payload === null) {
+      throw new Error('Cannot rename unreadable session or use empty title');
     }
-    const list: InterpretationSessionMeta[] = this.listSessions();
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].id === id) {
-        list[i].title = clean;
-      }
-    }
-    this.writeTextAtomic(this.indexPath(), JSON.stringify(list));
-    return list;
+    payload.meta.title = clean;
+    this.prepareMutation();
+    this.writeTextAtomic(this.sessionPath(id), JSON.stringify(payload));
+    list.push(payload.meta);
+    return this.publishIndex(list);
+  }
+
+  static deleteBodyAlreadyRemoved(error: Error): boolean {
+    return error.name === DELETE_INDEX_PENDING;
   }
 
   deleteSession(id: string): InterpretationSessionMeta[] {
-    if (this.sessionsDir.length === 0) {
-      return [];
-    }
-    try {
-      const path: string = this.sessionPath(id);
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
-      }
-    } catch (_e) {
-      // ignore
-    }
-    const list: InterpretationSessionMeta[] = this.listSessions().filter(
+    const list: InterpretationSessionMeta[] = this.readCurrentList().filter(
       (item: InterpretationSessionMeta): boolean => item.id !== id
     );
-    this.writeTextAtomic(this.indexPath(), JSON.stringify(list));
-    return list;
+    const path: string = this.sessionPath(id);
+    this.prepareMutation();
+    if (fileIo.accessSync(path)) {
+      fileIo.unlinkSync(path); // A failed unlink must leave the currently open conversation intact.
+    }
+    try {
+      this.syncDirectory();
+      return this.publishIndex(list);
+    } catch (err) {
+      // From here the payload is gone. Do not infer this from loadSession(null), which can also mean a read error.
+      const failure: Error = new Error(`Could not finish publishing the deleted session: ${String(err)}`);
+      failure.name = DELETE_INDEX_PENDING;
+      throw failure;
+    }
   }
 
   private writeTextAtomic(path: string, content: string): void {
+    const temp: string = `${path}.tmp-${Date.now()}-${++this.tempSequence}-${Math.random()}`;
+    let published: boolean = false;
     try {
-      const file: fileIo.File = fileIo.openSync(
-        path,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
-      fileIo.writeSync(file.fd, content);
-      fileIo.closeSync(file);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'writeTextAtomic %{public}s failed: %{public}s', path, JSON.stringify(err));
+      const bytes: Uint8Array = new util.TextEncoder().encodeInto(content);
+      const file: fileIo.File = fileIo.openSync(temp, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+      try {
+        const data: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        if (fileIo.writeSync(file.fd, data) !== bytes.byteLength) {
+          throw new Error('Incomplete session write');
+        }
+        fileIo.fsyncSync(file.fd);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      // A same-directory rename replaces the old inode; never unlink it first.
+      fileIo.renameSync(temp, path);
+      published = true;
+      this.syncDirectory();
+    } finally {
+      if (!published) {
+        try {
+          if (fileIo.accessSync(temp)) {
+            fileIo.unlinkSync(temp);
+          }
+        } catch (err) {
+          hilog.warn(DOMAIN, TAG, 'temporary file cleanup failed: %{public}s', String(err));
+        }
+      }
     }
   }
 }

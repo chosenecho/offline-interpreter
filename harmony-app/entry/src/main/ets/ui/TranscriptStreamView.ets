@@ -489,7 +489,7 @@ export struct TranscriptStreamView {
 
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (!this.storeRef.requiredModelsReady && this.storeRef.subtitles.length === 0) {
+      if (!this.storeRef.interpretationModelsInstalled && this.storeRef.subtitles.length === 0) {
         this.buildModelSetupEmptyState()
       } else if (this.storeRef.subtitles.length === 0) {
         this.buildReadyEmptyState()

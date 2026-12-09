@@ -38,6 +38,13 @@ class CaptureLease extends Cancellation {
 }
 
 class PlaybackLease extends Cancellation {
+  readonly manual: boolean;
+
+  constructor(manual: boolean) {
+    super();
+    this.manual = manual;
+  }
+
   session: StreamingAudioSession | null = null;
 }
 
@@ -54,6 +61,7 @@ export class AudioRouteController {
   private capture: CaptureLease | null = null;
   private captureClosing: Promise<void> = Promise.resolve();
   private unreleasedCapture: audio.AudioCapturer | null = null;
+  private unreleasedMayBeRunning: boolean = false;
   private playback: PlaybackLease | null = null;
 
   constructor() {
@@ -98,6 +106,15 @@ export class AudioRouteController {
     return lease === null ? Promise.resolve(false) : lease.opening;
   }
 
+  cancelPendingCapture(): void {
+    const lease: CaptureLease | null = this.capture;
+    if (lease !== null && !lease.clip && lease.capturer === null) {
+      // Revoke before the session-command queue can reach Stop. The opening task
+      // remains responsible for releasing a late OS handle, never for starting it.
+      lease.cancel();
+    }
+  }
+
   private requestCapture(onFrame: PcmFrameCallback, clip: boolean): CaptureLease | null {
     if (this.capture !== null) {
       // Two starts of the interpreter join one operation; the voiceprint recorder
@@ -113,6 +130,9 @@ export class AudioRouteController {
   private async openCapture(lease: CaptureLease, onFrame: PcmFrameCallback, preceding: Promise<void>): Promise<boolean> {
     await preceding;
     if (lease.cancelled) {
+      if (this.capture === lease) {
+        this.capture = null;
+      }
       return false;
     }
     const streamInfo: audio.AudioStreamInfo = {
@@ -135,7 +155,7 @@ export class AudioRouteController {
     try {
       if (this.unreleasedCapture !== null) {
         // Never open a second mic if the OS has not acknowledged releasing the first.
-        await this.disposeCapturer(this.unreleasedCapture, true);
+        await this.disposeCapturer(this.unreleasedCapture, this.unreleasedMayBeRunning);
         if (this.unreleasedCapture !== null || lease.cancelled) {
           return false;
         }
@@ -195,7 +215,31 @@ export class AudioRouteController {
   }
 
   stopCapture(): Promise<void> {
-    return this.stopLease(this.capture);
+    if (this.capture !== null) {
+      return this.stopLease(this.capture);
+    }
+    // A failed native stop/release may outlive the logical lease. Stop and
+    // teardown retry it even if no one ever starts the microphone again.
+    return this.queueCleanup(async (): Promise<void> => {
+      if (this.unreleasedCapture !== null) {
+        await this.disposeCapturer(this.unreleasedCapture, this.unreleasedMayBeRunning);
+      }
+      this.assertMicrophoneStopped();
+    });
+  }
+
+  private queueCleanup(job: () => Promise<void>): Promise<void> {
+    const result: Promise<void> = this.captureClosing.then(job);
+    // Surface failure to the caller, but keep the serialization fence reusable
+    // for a later stop/retry. Rejection is never interpreted as "mic stopped".
+    this.captureClosing = result.catch((): void => {});
+    return result;
+  }
+
+  private assertMicrophoneStopped(): void {
+    if (this.unreleasedMayBeRunning) {
+      throw new Error('系统未能停用麦克风，请重试停止收音');
+    }
   }
 
   private stopLease(lease: CaptureLease | null): Promise<void> {
@@ -204,8 +248,7 @@ export class AudioRouteController {
     }
     this.capture = null;
     lease.cancel(); // Old callbacks are blocked before even converting their PCM.
-    this.captureClosing = this.closeCapture(lease);
-    return this.captureClosing;
+    return this.queueCleanup((): Promise<void> => this.closeCapture(lease));
   }
 
   private async closeCapture(lease: CaptureLease): Promise<void> {
@@ -216,12 +259,17 @@ export class AudioRouteController {
       lease.capturer = null;
       await this.disposeCapturer(cap, true);
     }
+    this.assertMicrophoneStopped();
   }
 
   private async disposeCapturer(cap: audio.AudioCapturer, mayHaveStarted: boolean): Promise<void> {
     try { cap.off('readData'); } catch (_err) { /* may not have been registered */ }
+    let mayBeRunning: boolean = mayHaveStarted;
     if (mayHaveStarted) {
-      try { await cap.stop(); } catch (err) {
+      try {
+        await cap.stop();
+        mayBeRunning = false;
+      } catch (err) {
         hilog.warn(DOMAIN, TAG, 'stop capturer: %{public}s', JSON.stringify(err));
       }
     }
@@ -229,9 +277,11 @@ export class AudioRouteController {
       await cap.release();
       if (this.unreleasedCapture === cap) {
         this.unreleasedCapture = null;
+        this.unreleasedMayBeRunning = false;
       }
     } catch (err) {
       this.unreleasedCapture = cap;
+      this.unreleasedMayBeRunning = mayBeRunning;
       hilog.error(DOMAIN, TAG, 'release capturer: %{public}s', JSON.stringify(err));
     }
   }
@@ -294,9 +344,12 @@ export class AudioRouteController {
   }
 
   /** One media output. A superseded allocation is released without starting it. */
-  createStreamingPlayback(sampleRate: number, speed: number = 1.0): Promise<StreamingAudioSession | null> {
+  createStreamingPlayback(sampleRate: number, speed: number = 1.0, manual: boolean = false): Promise<StreamingAudioSession | null> {
+    if (!manual && this.playback !== null && this.playback.manual) {
+      return Promise.resolve(null); // Do not cut off a voice preview or user-triggered replay.
+    }
     this.abortPlayback();
-    const owner: PlaybackLease = new PlaybackLease();
+    const owner: PlaybackLease = new PlaybackLease(manual);
     this.playback = owner;
     const opening: Promise<StreamingAudioSession | null> = this.openRenderer(owner, sampleRate, speed);
     const cancelled: Promise<StreamingAudioSession | null> = owner.ended.then((): null => null);
@@ -430,7 +483,7 @@ export class StreamingAudioSession {
   }
 
   pushPcmBytes(chunk: Uint8Array): void {
-    if (this.isAborted() || chunk.byteLength === 0) {
+    if (this.inputEnded || this.isAborted() || chunk.byteLength === 0) {
       return;
     }
     this.queue.push(chunk);
@@ -472,7 +525,9 @@ export class StreamingAudioSession {
       this.markFinished();
       this.cleanup = this.disposeRenderer();
     }
-    return this.cleanup;
+    // Native stop/release can resolve later. An explicitly cancelled request
+    // leaves the queue now; the in-flight cleanup still owns this renderer.
+    return Promise.race<void>([this.cleanup, this.owner.ended]);
   }
 
   private async disposeRenderer(): Promise<void> {
