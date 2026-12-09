@@ -49,7 +49,6 @@ export interface CommitTurnParams {
 export interface CommitTurnResult {
   flushedHeld: Utterance | null;
   emitted: Utterance | null;
-  contextOnlyText: string | null;
   subtitlesChanged: boolean;
 }
 
@@ -228,7 +227,6 @@ export class TranscriptAssembler {
         return {
           flushedHeld: null,
           emitted: flushedNow,
-          contextOnlyText: null,
           subtitlesChanged: true,
         };
       }
@@ -236,7 +234,6 @@ export class TranscriptAssembler {
       return {
         flushedHeld: null,
         emitted: null,
-        contextOnlyText: null,
         subtitlesChanged: true,
       };
     }
@@ -281,7 +278,6 @@ export class TranscriptAssembler {
       return {
         flushedHeld: flushedHeld,
         emitted: null,
-        contextOnlyText: params.transcript.text,
         subtitlesChanged: true,
       };
     }
@@ -311,7 +307,6 @@ export class TranscriptAssembler {
       return {
         flushedHeld: flushedHeld,
         emitted: null,
-        contextOnlyText: null,
         subtitlesChanged: true,
       };
     }
@@ -330,7 +325,6 @@ export class TranscriptAssembler {
     return {
       flushedHeld: flushedHeld,
       emitted: utterance,
-      contextOnlyText: null,
       subtitlesChanged: true,
     };
   }
