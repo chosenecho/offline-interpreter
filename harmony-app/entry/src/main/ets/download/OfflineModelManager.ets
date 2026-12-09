@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { BusinessError, request, zlib } from '@kit.BasicServicesKit';
+import { BusinessError, request } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -11,19 +11,6 @@ import {
 const DOMAIN: number = 0x3205;
 const TAG: string = 'OfflineModelMgr';
 const MS_BASE: string = 'https://www.modelscope.cn/models';
-
-// Relative to the eSpeak dataDir. The HAP verifier checks this same list.
-const KOKORO_ESPEAK_REQUIRED_FILES: string[] = [
-  'phontab',
-  'phonindex',
-  'phondata',
-  'intonations',
-  'en_dict',
-  'cmn_dict',
-  'lang/gmw/en',
-  'lang/gmw/en-US',
-  'lang/sit/cmn',
-];
 
 export type ModelStatusChangeListener = (states: Map<string, ModelDownloadStatus>) => void;
 
@@ -76,11 +63,11 @@ export class OfflineModelManager {
       required: true,
       files: [
         {
-          url: '',
+          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/encoder_adaptor.int8.onnx`,
           relativePath: 'funasr-mlt-nano/encoder_adaptor.int8.onnx',
         },
         {
-          url: '',
+          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/funasr-qwen3-0.6b-q8_0.gguf`,
           relativePath: 'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
         },
       ],
@@ -114,44 +101,40 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'KOKORO_MULTILINGUAL_TTS',
-      id: 'kokoro_multilingual_tts',
-      name: '离线语音播报包（Kokoro）',
-      description: '中英文多音色离线语音播报，无需系统语音引擎',
-      sizeMb: 176,
+      kind: 'SUPERTONIC_MULTILINGUAL_TTS',
+      id: 'supertonic_3_multilingual_tts',
+      name: '多语种离线语音包（Supertonic 3）',
+      description: '英/日/韩/法/德/西/俄/葡/意/越 10 语种 44kHz 离线播报（中文直走系统 NPU）',
+      sizeMb: 145,
       required: true,
       files: [
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/model.int8.onnx`,
-          relativePath: 'kokoro-tts/model.int8.onnx',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/duration_predictor.int8.onnx`,
+          relativePath: 'supertonic-tts/duration_predictor.int8.onnx',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/voices.bin`,
-          relativePath: 'kokoro-tts/voices.bin',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/text_encoder.int8.onnx`,
+          relativePath: 'supertonic-tts/text_encoder.int8.onnx',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/tokens.txt`,
-          relativePath: 'kokoro-tts/tokens.txt',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/vector_estimator.int8.onnx`,
+          relativePath: 'supertonic-tts/vector_estimator.int8.onnx',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/lexicon-us-en.txt`,
-          relativePath: 'kokoro-tts/lexicon-us-en.txt',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/vocoder.int8.onnx`,
+          relativePath: 'supertonic-tts/vocoder.int8.onnx',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/lexicon-zh.txt`,
-          relativePath: 'kokoro-tts/lexicon-zh.txt',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/tts.json`,
+          relativePath: 'supertonic-tts/tts.json',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/date-zh.fst`,
-          relativePath: 'kokoro-tts/date-zh.fst',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/unicode_indexer.bin`,
+          relativePath: 'supertonic-tts/unicode_indexer.bin',
         },
         {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/number-zh.fst`,
-          relativePath: 'kokoro-tts/number-zh.fst',
-        },
-        {
-          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/phone-zh.fst`,
-          relativePath: 'kokoro-tts/phone-zh.fst',
+          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/voice.bin`,
+          relativePath: 'supertonic-tts/voice.bin',
         },
       ],
     },
@@ -240,69 +223,6 @@ export class OfflineModelManager {
   getTranslatorGgufPath(): string | null {
     const rel: string = 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf';
     return this.hasFile(rel) ? this.filePath(rel) : null;
-  }
-
-  getKokoroEspeakDataDir(): string {
-    return this.filePath('kokoro-tts/espeak-ng-data');
-  }
-
-  hasKokoroEspeakData(): boolean {
-    if (this.modelsRoot.length === 0) {
-      return false;
-    }
-    const dir: string = this.getKokoroEspeakDataDir();
-    try {
-      for (let i = 0; i < KOKORO_ESPEAK_REQUIRED_FILES.length; i++) {
-        const stat: fileIo.Stat = fileIo.statSync(`${dir}/${KOKORO_ESPEAK_REQUIRED_FILES[i]}`);
-        if (!stat.isFile() || stat.size <= 0) {
-          return false;
-        }
-      }
-      return true;
-    } catch (_e) {
-      return false;
-    }
-  }
-
-  /**
-   * 首次使用或已有音素数据不完整时，从随包 rawfile/espeak-ng-data.zip 解压，
-   * 复查沙箱中英文音素数据后才供 Kokoro 使用（完全离线、不走网络）。
-   */
-  async ensureKokoroEspeakData(): Promise<string | null> {
-    const targetDir: string = this.getKokoroEspeakDataDir();
-    if (this.hasKokoroEspeakData()) {
-      return targetDir;
-    }
-    if (this.context === null || this.modelsRoot.length === 0) {
-      return null;
-    }
-    const tempZipPath: string = `${this.context.cacheDir}/espeak-ng-data.zip`;
-    try {
-      const rawBytes: Uint8Array = await this.context.resourceManager.getRawFileContent('espeak-ng-data.zip');
-      const zipFile: fileIo.File = fileIo.openSync(
-        tempZipPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
-      try {
-        const buf: ArrayBuffer = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
-        fileIo.writeSync(zipFile.fd, buf);
-      } finally {
-        fileIo.closeSync(zipFile);
-      }
-      this.ensureDir(targetDir);
-      await zlib.decompressFile(tempZipPath, targetDir);
-      try {
-        if (fileIo.accessSync(tempZipPath)) {
-          fileIo.unlinkSync(tempZipPath);
-        }
-      } catch (_e) {
-        // ignore cleanup error
-      }
-      return this.hasKokoroEspeakData() ? targetDir : null;
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Extract espeak-ng-data.zip failed: %{public}s', JSON.stringify(err));
-      return null;
-    }
   }
 
   addListener(cb: ModelStatusChangeListener): void {

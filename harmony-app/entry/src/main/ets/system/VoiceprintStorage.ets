@@ -102,8 +102,8 @@ export class VoiceprintStorage {
       asrHotwords: '',
       vadSegmentationId: 'BALANCED',
       lastSessionId: '',
-      zhVoiceId: 'zf_001',
-      enVoiceId: 'af_maple',
+      zhVoiceId: 'zh_xiaoshan',
+      enVoiceId: 'st_f1',
     };
     if (this.pref === null) {
       return defaults;
@@ -121,8 +121,8 @@ export class VoiceprintStorage {
         asrHotwords: this.pref.getSync('asrHotwords', '') as string,
         vadSegmentationId: this.pref.getSync('vadSegmentationId', 'BALANCED') as string,
         lastSessionId: this.pref.getSync('lastSessionId', '') as string,
-        zhVoiceId: this.pref.getSync('zhVoiceId', 'zf_001') as string,
-        enVoiceId: this.pref.getSync('enVoiceId', 'af_maple') as string,
+        zhVoiceId: this.pref.getSync('zhVoiceId', 'zh_xiaoshan') as string,
+        enVoiceId: this.pref.getSync('enVoiceId', 'st_f1') as string,
       };
     } catch (_e) {
       return defaults;

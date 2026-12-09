@@ -1,30 +1,19 @@
+import { getSpeakerDisplayName, SessionSpeakerItem } from '../../../model/InterpreterModels';
 import {
-  getSpeakerDisplayName,
-  SensitivityConfig,
-  SessionSpeakerItem,
-  SpeakerDecisionResult,
-  SpeakerRoleType,
-  SubtitleRecord,
-} from '../model/InterpreterModels';
+  ClusterSnapshotState,
+  SpeakerClusterNode,
+  SpeakerClusterOutcome,
+  SpeakerRevision,
+} from '../../contracts/PipelineTypes';
+import { SelfVoiceMatcher } from './SelfVoiceMatcher';
 
-const MIN_DURATION_FOR_SV_S: number = 0.80;
 const MAX_HISTORY_SAMPLES: number = 80;
-const AHC_MERGE_THRESHOLD: number = 0.58;
+const AHC_MERGE_THRESHOLD: number = 0.66;
 const AHC_TRIGGER_INTERVAL: number = 5;
 const CENTROID_GATE_CLEAN_SEC: number = 1.50;
 const CENTROID_GATE_MAX_OVERLAP: number = 0.20;
-const CENTROID_GATE_MIN_SIM: number = 0.56;
-const CENTROID_GATE_MIN_MARGIN: number = 0.06;
-
-interface SpeakerClusterNode {
-  id: string;
-  defaultLabel: string;
-  customName: string | null;
-  colorIndex: number;
-  centroid: Float32Array;
-  sampleCount: number;
-  userLocked: boolean;
-}
+const CENTROID_GATE_MIN_SIM: number = 0.66;
+const CENTROID_GATE_MIN_MARGIN: number = 0.08;
 
 interface PureEmbeddingEntry {
   subtitleId: number;
@@ -32,30 +21,11 @@ interface PureEmbeddingEntry {
   embedding: Float32Array;
 }
 
-export interface ClusterMergeEvent {
-  fromId: string;
-  intoId: string;
-}
-
-export interface SpeakerAssignOutcome {
-  speakerId: string | null;
-  merges: ClusterMergeEvent[];
-}
-
-export interface ClusterSnapshotState {
-  clusters: SpeakerClusterNode[];
-  lastSpeakerId: string | null;
-  nextSlotIndex: number;
-}
-
 /**
- * v2.0 说话人全生命周期状态机（合并原 SpeakerDecisionEngine + OnlineSpeakerClusterer）：
- * - 支持双语多锚点本人声纹过滤（与多人聚类解耦，未录本人声纹同样可区分 2~6 位对方）；
- * - 快轨：余弦相似度 + Margin 判别 + 高纯度门控 EMA 质心更新；
- * - 慢轨：维护近 80 条高纯度向量，每新建角色或每 5 条样本运行 <2ms Average-Linkage AHC，自动合并裂变角色；
- * - 同说话人语义碎片续接判别。
+ * 纯声学在线说话人聚类器（快轨在线匹配 + 门控质心更新 + 慢轨后台 AHC 重聚）：
+ * 只消费 192 维声纹向量和纯声学质量门控，不感知 ASR 文本或语种。
  */
-export class SpeakerTracker {
+export class SpeakerClusterer {
   private readonly maxSpeakers: number;
   private readonly minCreateCleanSec: number;
   private readonly matchThreshold: number;
@@ -70,8 +40,8 @@ export class SpeakerTracker {
   constructor(
     maxSpeakers: number = 6,
     minCreateCleanSec: number = 1.2,
-    matchThreshold: number = 0.50,
-    shortMatchThreshold: number = 0.38
+    matchThreshold: number = 0.58,
+    shortMatchThreshold: number = 0.44
   ) {
     this.maxSpeakers = maxSpeakers;
     this.minCreateCleanSec = minCreateCleanSec;
@@ -79,119 +49,19 @@ export class SpeakerTracker {
     this.shortMatchThreshold = shortMatchThreshold;
   }
 
-  static cosineSimilarity(a: Float32Array, b: Float32Array): number {
-    if (a.length !== b.length || a.length === 0) {
-      return 0;
-    }
-    let dot: number = 0;
-    let normA: number = 0;
-    let normB: number = 0;
-    for (let i = 0; i < a.length; i++) {
-      const va: number = a[i];
-      const vb: number = b[i];
-      dot += va * vb;
-      normA += va * va;
-      normB += vb * vb;
-    }
-    const denom: number = Math.sqrt(normA) * Math.sqrt(normB);
-    return denom <= 1e-8 ? 0 : dot / denom;
-  }
-
-  static maxAnchorSimilarity(emb: Float32Array | null, anchors: Float32Array[]): number | null {
-    if (emb === null || emb.length === 0 || anchors.length === 0) {
-      return null;
-    }
-    let best: number = -1;
-    for (let i = 0; i < anchors.length; i++) {
-      const sim: number = SpeakerTracker.cosineSimilarity(emb, anchors[i]);
-      if (sim > best) {
-        best = sim;
-      }
-    }
-    return best > -1 ? best : null;
-  }
-
-  static decideSelfOrOther(
-    detectedLang: string,
-    targetLangCode: string,
-    cleanDurationSec: number,
-    similarity: number | null,
-    voiceprintEnabled: boolean,
-    sensitivity: SensitivityConfig,
-    languageTrusted: boolean = true
-  ): SpeakerDecisionResult {
-    // A display hint (e.g. Latin-script English) is not grounds for skipping interpretation.
-    const sameLang: boolean = languageTrusted && detectedLang !== 'und' &&
-      detectedLang.trim().toLowerCase() === targetLangCode.trim().toLowerCase();
-
-    if (!voiceprintEnabled || similarity === null) {
-      if (sameLang) {
-        return { role: 'SELF', similarity: similarity, reason: 'LID降级: 目标语一致', shouldTranslate: false };
-      }
-      return { role: 'OTHER', similarity: similarity, reason: `LID降级: 外语(${detectedLang})`, shouldTranslate: true };
-    }
-
-    if (cleanDurationSec < MIN_DURATION_FOR_SV_S && sameLang) {
-      return { role: 'SELF', similarity: similarity, reason: '短句+目标语一致防误播', shouldTranslate: false };
-    }
-
-    if (similarity >= sensitivity.highThreshold) {
-      return { role: 'SELF', similarity: similarity, reason: `CAM++高置信本人(${similarity.toFixed(2)})`, shouldTranslate: false };
-    }
-
-    if (similarity >= sensitivity.lowThreshold) {
-      if (sameLang) {
-        return { role: 'SELF', similarity: similarity, reason: '灰区+LID一致判本人', shouldTranslate: false };
-      }
-      return { role: 'OTHER', similarity: similarity, reason: `灰区+外语(${detectedLang})判对方`, shouldTranslate: true };
-    }
-
-    if (sameLang) {
-      return { role: 'OTHER', similarity: similarity, reason: '对方已为目标语，仅记字幕', shouldTranslate: false };
-    }
-    return { role: 'OTHER', similarity: similarity, reason: `CAM++判定对方(${similarity.toFixed(2)})`, shouldTranslate: true };
-  }
-
-  /**
-   * 同说话人语义碎片续接判别（防神经分割偶发过切）。
-   */
-  static shouldMergeWithPrevious(
-    prev: SubtitleRecord | null,
-    role: SpeakerRoleType,
-    speakerId: string | null,
-    gapMs: number
-  ): boolean {
-    if (prev === null || prev.role !== role || prev.speakerId !== speakerId) {
-      return false;
-    }
-    if (gapMs < 0 || gapMs >= 1200) {
-      return false;
-    }
-    const text: string = prev.originalText.trim();
-    if (text.length === 0) {
-      return false;
-    }
-    const lastCh: string = text.charAt(text.length - 1);
-    const terminalPunct: string = '。！？.!?';
-    return terminalPunct.indexOf(lastCh) < 0;
-  }
-
-  /**
-   * 快轨在线归属 + 门控质心更新 + 慢轨后台 AHC 重聚。
-   */
   assignOtherSpeaker(
     subtitleId: number,
     embedding: Float32Array | null,
     cleanDurationSec: number,
     overlapRatio: number = 0.0,
     lowQuality: boolean = false
-  ): SpeakerAssignOutcome {
+  ): SpeakerClusterOutcome {
     if (embedding === null || embedding.length === 0) {
-      return { speakerId: this.lastSpeakerId, merges: [] };
+      return { speakerId: this.lastSpeakerId, revisions: [] };
     }
     const normEmb: Float32Array = this.l2Normalize(embedding);
-    if (!Number.isFinite(normEmb[0]) || SpeakerTracker.cosineSimilarity(normEmb, normEmb) < 0.99) {
-      return { speakerId: null, merges: [] };
+    if (!Number.isFinite(normEmb[0]) || SelfVoiceMatcher.cosineSimilarity(normEmb, normEmb) < 0.99) {
+      return { speakerId: null, revisions: [] };
     }
 
     let bestCluster: SpeakerClusterNode | null = null;
@@ -204,7 +74,7 @@ export class SpeakerTracker {
         return;
       }
       matchableCount++;
-      const sim: number = SpeakerTracker.cosineSimilarity(normEmb, c.centroid);
+      const sim: number = SelfVoiceMatcher.cosineSimilarity(normEmb, c.centroid);
       if (sim > bestSim) {
         secondBestSim = bestSim;
         bestSim = sim;
@@ -220,9 +90,9 @@ export class SpeakerTracker {
       if (bestCluster !== null && bestSim >= this.shortMatchThreshold) {
         const matched: SpeakerClusterNode = bestCluster;
         this.lastSpeakerId = matched.id;
-        return { speakerId: matched.id, merges: [] };
+        return { speakerId: matched.id, revisions: [] };
       }
-      return { speakerId: this.lastSpeakerId, merges: [] };
+      return { speakerId: this.lastSpeakerId, revisions: [] };
     }
 
     let assignedId: string;
@@ -249,13 +119,13 @@ export class SpeakerTracker {
     } else {
       // Reaching capacity is not evidence that an unmatched voice belongs to anyone on file.
       this.lastSpeakerId = null;
-      return { speakerId: null, merges: [] };
+      return { speakerId: null, revisions: [] };
     }
 
     this.lastSpeakerId = assignedId;
 
-    // 5. 高纯度样本入历史池，并按需触发慢轨 AHC 重聚 (<2ms)
-    let merges: ClusterMergeEvent[] = [];
+    // 4. 高纯度样本入历史池，并按需触发慢轨 AHC 重聚
+    let revisions: SpeakerRevision[] = [];
     if (isHighPurity) {
       this.historyPool.push({
         subtitleId: subtitleId,
@@ -270,25 +140,22 @@ export class SpeakerTracker {
 
     if (createdNew || this.highQualitySinceAhc >= AHC_TRIGGER_INTERVAL) {
       this.highQualitySinceAhc = 0;
-      merges = this.runBackgroundAhcMerge();
-      for (let i = 0; i < merges.length; i++) {
-        if (assignedId === merges[i].fromId) {
-          assignedId = merges[i].intoId;
+      revisions = this.runBackgroundAhcMerge();
+      for (let i = 0; i < revisions.length; i++) {
+        if (assignedId === revisions[i].fromId) {
+          assignedId = revisions[i].intoId;
         }
-        if (this.lastSpeakerId === merges[i].fromId) {
-          this.lastSpeakerId = merges[i].intoId;
+        if (this.lastSpeakerId === revisions[i].fromId) {
+          this.lastSpeakerId = revisions[i].intoId;
         }
       }
     }
 
-    return { speakerId: assignedId, merges: merges };
+    return { speakerId: assignedId, revisions: revisions };
   }
 
-  /**
-   * 慢轨后台 Average-Linkage AHC 重聚：自动合并因跨语种/远场波动裂变的同一说话人。
-   */
-  runBackgroundAhcMerge(): ClusterMergeEvent[] {
-    const merges: ClusterMergeEvent[] = [];
+  runBackgroundAhcMerge(): SpeakerRevision[] {
+    const merges: SpeakerRevision[] = [];
     if (this.clusters.size < 2) {
       return merges;
     }
@@ -323,7 +190,6 @@ export class SpeakerTracker {
         if (nodeA === undefined || nodeB === undefined) {
           break;
         }
-        // 用户手动改名或样本数更多的角色作为保留目标
         let intoId: string = bestPairA;
         let fromId: string = bestPairB;
         if (nodeB.userLocked && !nodeA.userLocked) {
@@ -368,7 +234,7 @@ export class SpeakerTracker {
     let count: number = 0;
     for (let i = 0; i < vecsA.length; i++) {
       for (let j = 0; j < vecsB.length; j++) {
-        sum += SpeakerTracker.cosineSimilarity(vecsA[i], vecsB[j]);
+        sum += SelfVoiceMatcher.cosineSimilarity(vecsA[i], vecsB[j]);
         count += 1;
       }
     }
@@ -396,7 +262,6 @@ export class SpeakerTracker {
       return false;
     }
     if (dst.centroid.length === 0 && src.centroid.length > 0) {
-      // Explicitly merging a new live voice into a historical label is a user-initiated rebind.
       dst.centroid = new Float32Array(src.centroid);
       dst.sampleCount = src.sampleCount;
     } else if (src.centroid.length === dst.centroid.length && src.centroid.length > 0) {
@@ -519,7 +384,6 @@ export class SpeakerTracker {
   }
 
   private createNewCluster(normEmb: Float32Array): SpeakerClusterNode {
-    // Keep old labels addressable without reusing an ID (A…Z, AA…).
     let letter: string = '';
     let index: number = 0;
     do {
@@ -549,7 +413,7 @@ export class SpeakerTracker {
     if (cluster.centroid.length !== normEmb.length) {
       return;
     }
-    const wOld: number = Math.max(1, Math.min(8, cluster.sampleCount));
+    const wOld: number = Math.max(2, Math.min(10, cluster.sampleCount + 1));
     const updated: Float32Array = new Float32Array(normEmb.length);
     for (let i = 0; i < normEmb.length; i++) {
       updated[i] = (cluster.centroid[i] * wOld + normEmb[i]) / (wOld + 1);

@@ -48,21 +48,21 @@ export interface LanguageOption {
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', supportsTts: true },
   { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', supportsTts: true },
-  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', supportsTts: false },
-  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', supportsTts: false },
-  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', supportsTts: false },
-  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', supportsTts: false },
-  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', supportsTts: false },
-  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', supportsTts: false },
-  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: false },
-  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: false },
+  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', supportsTts: true },
+  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', supportsTts: true },
+  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', supportsTts: true },
+  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', supportsTts: true },
+  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', supportsTts: true },
+  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', supportsTts: true },
+  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: true },
+  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: true },
   { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', supportsTts: false },
-  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: false },
+  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: true },
 ];
 
-export type TtsVoiceLangGroup = 'zh' | 'en';
+export type TtsVoiceLangGroup = 'zh' | 'foreign';
 
-export interface KokoroVoiceOption {
+export interface TtsVoiceOption {
   id: string;
   sid: number;
   langGroup: TtsVoiceLangGroup;
@@ -73,46 +73,73 @@ export interface KokoroVoiceOption {
 }
 
 /**
- * Kokoro-82M v1.1-zh 精选中文音色（sid 严格对应 sherpa-onnx voices.bin 103 音色表）。
+ * 华为 CoreSpeechKit 离线中文 NPU 音色（person: 13 内置聆小珊，21 凌飞哲）。
  */
-export const KOKORO_ZH_VOICES: KokoroVoiceOption[] = [
-  { id: 'zf_001', sid: 3, langGroup: 'zh', gender: 'F', name: '清雅女声', tag: '推荐', sampleText: '你好，这是清雅女声，离线同声传译已就绪。' },
-  { id: 'zf_002', sid: 4, langGroup: 'zh', gender: 'F', name: '温柔女声', tag: '柔和', sampleText: '你好，这是温柔女声，听起来更轻松自然。' },
-  { id: 'zf_003', sid: 5, langGroup: 'zh', gender: 'F', name: '明快女声', tag: '干练', sampleText: '你好，这是明快女声，适合快节奏会议播报。' },
-  { id: 'zf_006', sid: 8, langGroup: 'zh', gender: 'F', name: '知性女声', tag: '大方', sampleText: '你好，这是知性女声，适合商务沟通与演讲。' },
-  { id: 'zm_010', sid: 59, langGroup: 'zh', gender: 'M', name: '沉稳男声', tag: '推荐', sampleText: '你好，这是沉稳男声，离线同声传译已就绪。' },
-  { id: 'zm_009', sid: 58, langGroup: 'zh', gender: 'M', name: '醇厚男声', tag: '磁性', sampleText: '你好，这是醇厚男声，声音浑厚清晰。' },
-  { id: 'zm_011', sid: 60, langGroup: 'zh', gender: 'M', name: '清晰男声', tag: '播音', sampleText: '你好，这是清晰男声，适合会议实时同传。' },
-  { id: 'zm_013', sid: 62, langGroup: 'zh', gender: 'M', name: '温和男声', tag: '亲切', sampleText: '你好，这是温和男声，适合面对面交流。' },
+export const ZH_CORE_VOICES: TtsVoiceOption[] = [
+  {
+    id: 'zh_xiaoshan',
+    sid: 13,
+    langGroup: 'zh',
+    gender: 'F',
+    name: '聆小珊',
+    tag: '系统NPU·推荐',
+    sampleText: '你好，这是华为系统离线女声，正在麒麟芯片上流畅播报。',
+  },
+  {
+    id: 'zh_feizhe',
+    sid: 21,
+    langGroup: 'zh',
+    gender: 'M',
+    name: '凌飞哲',
+    tag: '系统NPU·男声',
+    sampleText: '你好，这是华为系统离线男声，适合会议实时同声传译。',
+  },
 ];
 
 /**
- * Kokoro-82M v1.1-zh 官方英语音色（sid 0~2）。
+ * Supertonic 3 多语种离线音色（sid 0~9 对应 voice.bin 中的 F1~F5, M1~M5）。
  */
-export const KOKORO_EN_VOICES: KokoroVoiceOption[] = [
-  { id: 'af_maple', sid: 0, langGroup: 'en', gender: 'F', name: 'Maple', tag: '美式女声', sampleText: 'Hello, I am Maple. Offline voice interpretation is ready.' },
-  { id: 'af_sol', sid: 1, langGroup: 'en', gender: 'F', name: 'Sol', tag: '美式清亮', sampleText: 'Hello, I am Sol. Clear and crisp for live meetings.' },
-  { id: 'bf_vale', sid: 2, langGroup: 'en', gender: 'F', name: 'Vale', tag: '英式沉稳', sampleText: 'Hello, I am Vale. Speaking in a calm British accent.' },
+export const SUPERTONIC_VOICES: TtsVoiceOption[] = [
+  { id: 'st_f1', sid: 0, langGroup: 'foreign', gender: 'F', name: 'Aria (F1)', tag: '自然女声·推荐', sampleText: 'Hello, I am Aria. Supertonic offline voice synthesis is ready.' },
+  { id: 'st_f2', sid: 1, langGroup: 'foreign', gender: 'F', name: 'Luna (F2)', tag: '柔和女声', sampleText: 'Hello, I am Luna. Clear and gentle for live meetings.' },
+  { id: 'st_f3', sid: 2, langGroup: 'foreign', gender: 'F', name: 'Nora (F3)', tag: '清晰女声', sampleText: 'Hello, I am Nora. Natural multilingual interpretation is active.' },
+  { id: 'st_f4', sid: 3, langGroup: 'foreign', gender: 'F', name: 'Moka (F4)', tag: '明快女声', sampleText: 'Hello, I am Moka. Crisp pacing for real-time speech.' },
+  { id: 'st_f5', sid: 4, langGroup: 'foreign', gender: 'F', name: 'Clara (F5)', tag: '知性女声', sampleText: 'Hello, I am Clara. Ready for conferences and talks.' },
+  { id: 'st_m1', sid: 5, langGroup: 'foreign', gender: 'M', name: 'Leo (M1)', tag: '沉稳男声·推荐', sampleText: 'Hello, I am Leo. Supertonic offline voice synthesis is ready.' },
+  { id: 'st_m2', sid: 6, langGroup: 'foreign', gender: 'M', name: 'Keld (M2)', tag: '醇厚男声', sampleText: 'Hello, I am Keld. Warm and steady for simultaneous translation.' },
+  { id: 'st_m3', sid: 7, langGroup: 'foreign', gender: 'M', name: 'Watson (M3)', tag: '播音男声', sampleText: 'Hello, I am Watson. Speaking clearly with low latency.' },
+  { id: 'st_m4', sid: 8, langGroup: 'foreign', gender: 'M', name: 'Alphonse (M4)', tag: '温和男声', sampleText: 'Hello, I am Alphonse. Ready for face-to-face conversations.' },
+  { id: 'st_m5', sid: 9, langGroup: 'foreign', gender: 'M', name: 'Max (M5)', tag: '活力男声', sampleText: 'Hello, I am Max. Fast and natural offline speech output.' },
 ];
 
-export function findKokoroZhVoice(id: string): KokoroVoiceOption {
-  const normalized: string = id.trim().toLowerCase();
-  for (let i = 0; i < KOKORO_ZH_VOICES.length; i++) {
-    if (KOKORO_ZH_VOICES[i].id === normalized) {
-      return KOKORO_ZH_VOICES[i];
-    }
-  }
-  return KOKORO_ZH_VOICES[0];
+export function isSupertonicSupportedLang(code: string): boolean {
+  const c: string = code.trim().toLowerCase();
+  return (
+    c === 'en' || c === 'ja' || c === 'ko' ||
+    c === 'fr' || c === 'de' || c === 'es' ||
+    c === 'ru' || c === 'pt' || c === 'it' ||
+    c === 'vi'
+  );
 }
 
-export function findKokoroEnVoice(id: string): KokoroVoiceOption {
+export function findZhVoice(id: string): TtsVoiceOption {
   const normalized: string = id.trim().toLowerCase();
-  for (let i = 0; i < KOKORO_EN_VOICES.length; i++) {
-    if (KOKORO_EN_VOICES[i].id === normalized) {
-      return KOKORO_EN_VOICES[i];
+  for (let i = 0; i < ZH_CORE_VOICES.length; i++) {
+    if (ZH_CORE_VOICES[i].id === normalized) {
+      return ZH_CORE_VOICES[i];
     }
   }
-  return KOKORO_EN_VOICES[0];
+  return ZH_CORE_VOICES[0];
+}
+
+export function findForeignVoice(id: string): TtsVoiceOption {
+  const normalized: string = id.trim().toLowerCase();
+  for (let i = 0; i < SUPERTONIC_VOICES.length; i++) {
+    if (SUPERTONIC_VOICES[i].id === normalized) {
+      return SUPERTONIC_VOICES[i];
+    }
+  }
+  return SUPERTONIC_VOICES[0];
 }
 
 export function findLanguageOption(code: string): LanguageOption {
@@ -324,7 +351,7 @@ export type OfflineModelKind =
   | 'FUN_ASR_MLT_NANO'
   | 'CAMPP_SPEAKER'
   | 'HY_MT3_TRANSLATOR'
-  | 'KOKORO_MULTILINGUAL_TTS';
+  | 'SUPERTONIC_MULTILINGUAL_TTS';
 
 export interface ModelRemoteFile {
   url: string;

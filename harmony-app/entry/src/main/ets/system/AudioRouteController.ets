@@ -374,7 +374,8 @@ export class AudioRouteController {
         return null;
       }
       try { rend.setSpeed(Math.max(0.5, Math.min(2.0, speed))); } catch (_err) { /* optional */ }
-      const session = new StreamingAudioSession(rend, owner, (): void => {
+      const actualSampleRateHz: number = this.resolveSampleRateHz(sampleRate);
+      const session = new StreamingAudioSession(rend, owner, actualSampleRateHz, (): void => {
         owner.session = null;
         if (this.playback === owner) {
           this.playback = null;
@@ -398,6 +399,19 @@ export class AudioRouteController {
     }
   }
 
+  private resolveSampleRateHz(sr: number): number {
+    if (sr >= 44100) {
+      return 44100;
+    }
+    if (sr >= 24000) {
+      return 24000;
+    }
+    if (sr >= 22050) {
+      return 22050;
+    }
+    return 16000;
+  }
+
   private mapSampleRate(sr: number): audio.AudioSamplingRate {
     if (sr >= 44100) {
       return audio.AudioSamplingRate.SAMPLE_RATE_44100;
@@ -415,6 +429,7 @@ export class AudioRouteController {
 export class StreamingAudioSession {
   private rend: audio.AudioRenderer;
   private owner: PlaybackLease;
+  private readonly sampleRateHz: number;
   private cleanup: Promise<void> | null = null;
   private failed: boolean = false;
   private onReleased: () => void;
@@ -423,12 +438,21 @@ export class StreamingAudioSession {
   private inputEnded: boolean = false;
   private started: boolean = false;
   private released: boolean = false;
+  private totalSubmittedFrames: number = 0;
+  private totalAudioFrames: number = 0;
+  private firstAudioWriteMs: number = 0;
+  private drainStarted: boolean = false;
+  private drainPollTimer: number = -1;
+  private lastFramePos: number = -1;
+  private lastTimestamp: number = -1;
+  private stallPolls: number = 0;
   private finishResolve: (() => void) | null = null;
   private finishedPromise: Promise<void>;
 
-  constructor(rend: audio.AudioRenderer, owner: PlaybackLease, onReleased: () => void) {
+  constructor(rend: audio.AudioRenderer, owner: PlaybackLease, sampleRateHz: number, onReleased: () => void) {
     this.rend = rend;
     this.owner = owner;
+    this.sampleRateHz = sampleRateHz;
     this.onReleased = onReleased;
     this.finishedPromise = new Promise<void>((resolve: () => void) => {
       this.finishResolve = resolve;
@@ -456,19 +480,23 @@ export class StreamingAudioSession {
       }
       if (written === 0) {
         if (this.inputEnded) {
-          this.markFinished();
+          this.beginDrainWait();
           return audio.AudioDataCallbackResult.INVALID;
         }
         dst.fill(0);
+        this.totalSubmittedFrames += Math.floor(dst.byteLength / 2);
         return audio.AudioDataCallbackResult.VALID;
       }
+      if (this.firstAudioWriteMs === 0) {
+        this.firstAudioWriteMs = Date.now();
+      }
+      this.totalAudioFrames += Math.floor(written / 2);
+      this.totalSubmittedFrames += Math.floor(dst.byteLength / 2);
       if (written < dst.byteLength) {
         dst.fill(0, written);
       }
       if (this.inputEnded && this.queue.length === 0) {
-        setTimeout(() => {
-          this.markFinished();
-        }, 50);
+        this.beginDrainWait();
       }
       return audio.AudioDataCallbackResult.VALID;
     });
@@ -501,11 +529,82 @@ export class StreamingAudioSession {
     this.inputEnded = true;
     if (!this.started) {
       this.markFinished();
+    } else if (this.queue.length === 0) {
+      this.beginDrainWait();
     }
   }
 
+  private clearDrainTimer(): void {
+    if (this.drainPollTimer !== -1) {
+      clearInterval(this.drainPollTimer);
+      this.drainPollTimer = -1;
+    }
+  }
+
+  private beginDrainWait(): void {
+    if (this.drainStarted || this.isAborted()) {
+      return;
+    }
+    this.drainStarted = true;
+    if (this.totalAudioFrames <= 0) {
+      this.markFinished();
+      return;
+    }
+    const audioDurationMs: number = Math.ceil((this.totalAudioFrames * 1000) / Math.max(8000, this.sampleRateHz));
+    const drainStartMs: number = Date.now();
+    const elapsedMs: number = this.firstAudioWriteMs > 0 ? Math.max(0, drainStartMs - this.firstAudioWriteMs) : 0;
+    const remainingMs: number = Math.max(0, audioDurationMs - elapsedMs);
+    const minFinishMs: number = drainStartMs + remainingMs + 40;
+    const maxFinishMs: number = drainStartMs + remainingMs + 1200;
+    this.drainPollTimer = setInterval((): void => {
+      if (this.isAborted() || this.finishResolve === null) {
+        this.markFinished();
+        return;
+      }
+      const now: number = Date.now();
+      if (now >= maxFinishMs) {
+        this.markFinished();
+        return;
+      }
+      this.rend.getAudioTimestampInfo().then((info: audio.AudioTimestampInfo): void => {
+        if (this.isAborted() || this.finishResolve === null) {
+          return;
+        }
+        if (info.framePos >= this.totalAudioFrames && Date.now() >= minFinishMs) {
+          this.markFinished();
+          return;
+        }
+        if (info.framePos === this.lastFramePos && info.timestamp === this.lastTimestamp) {
+          this.stallPolls++;
+          if (this.stallPolls >= 2 && Date.now() >= minFinishMs) {
+            this.markFinished();
+            return;
+          }
+        } else {
+          this.lastFramePos = info.framePos;
+          this.lastTimestamp = info.timestamp;
+          this.stallPolls = 0;
+        }
+      }).catch((_err: Object): void => {
+        if (Date.now() >= minFinishMs) {
+          this.markFinished();
+        }
+      });
+    }, 40);
+  }
+
   private markFinished(): void {
+    this.clearDrainTimer();
     if (this.finishResolve !== null) {
+      if (this.drainStarted && !this.isAborted() && this.firstAudioWriteMs > 0) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'Playback drained: audioFrames=%{public}d, elapsedMs=%{public}d',
+          this.totalAudioFrames,
+          Date.now() - this.firstAudioWriteMs
+        );
+      }
       const r: () => void = this.finishResolve;
       this.finishResolve = null;
       r();
@@ -531,6 +630,7 @@ export class StreamingAudioSession {
   }
 
   private async disposeRenderer(): Promise<void> {
+    this.clearDrainTimer();
     try { this.rend.off('writeData'); } catch (_err) { /* already unsubscribed */ }
     if (this.started) {
       try { await this.rend.stop(); } catch (err) {

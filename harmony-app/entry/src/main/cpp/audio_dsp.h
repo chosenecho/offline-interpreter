@@ -289,7 +289,7 @@ public:
 
     static Config campp_config() {
         Config c;
-        c.high_freq = 7600.0f;
+        c.high_freq = 8000.0f;
         c.sample_scale = 1.0f;
         c.use_hamming = false;
         c.apply_utterance_cmn = true;

@@ -111,25 +111,58 @@ SpeakerExtractResult CamppEngine::extract_masked(
     // 2. Utterance AGC + soft limiter
     std::vector<float> agc = preprocess_utterance_audio(clean_raw.data(), clean_raw.size());
 
-    // 3. Single or dual (>5s) fixed 3.0s window(s) with symmetric reflect padding for <3s
-    const std::vector<std::vector<float>> windows = fit_speaker_windows_3s(agc.data(), agc.size());
-    if (windows.empty()) {
-        res.error = "Empty CAM++ window";
-        return res;
-    }
-
     std::vector<float> accum;
-    for (const auto& win : windows) {
-        std::vector<float> emb;
-        if (!run_fixed_3s(win, emb, res.error)) {
+    if (is_npu_) {
+        // 3. Single or dual (>5s) fixed 3.0s window(s) with symmetric reflect padding for NPU .omc
+        const std::vector<std::vector<float>> windows = fit_speaker_windows_3s(agc.data(), agc.size());
+        if (windows.empty()) {
+            res.error = "Empty CAM++ window";
             return res;
         }
-        if (accum.empty()) {
-            accum = std::move(emb);
-        } else if (accum.size() == emb.size()) {
-            for (size_t i = 0; i < accum.size(); ++i) {
-                accum[i] += emb[i];
+        for (const auto& win : windows) {
+            std::vector<float> emb;
+            if (!run_fixed_3s(win, emb, res.error)) {
+                return res;
             }
+            if (accum.empty()) {
+                accum = std::move(emb);
+            } else if (accum.size() == emb.size()) {
+                for (size_t i = 0; i < accum.size(); ++i) {
+                    accum[i] += emb[i];
+                }
+            }
+        }
+    } else {
+        // 3. Dynamic-length CPU ORT inference without reverse reflect padding (cap at highest-energy 8.0s)
+        constexpr size_t kMaxCamppSamples = 128000;  // 8.0 s @ 16 kHz
+        const float* slice_ptr = agc.data();
+        size_t slice_len = agc.size();
+        if (slice_len > kMaxCamppSamples) {
+            constexpr size_t kStep = 4000;  // 0.25 s
+            size_t best_start = 0;
+            double best_energy = -1.0;
+            for (size_t start = 0; start + kMaxCamppSamples <= slice_len; start += kStep) {
+                double e = 0.0;
+                for (size_t i = 0; i < kMaxCamppSamples; i += 4) {
+                    const double v = static_cast<double>(agc[start + i]);
+                    e += v * v;
+                }
+                if (e > best_energy) {
+                    best_energy = e;
+                    best_start = start;
+                }
+            }
+            slice_ptr = agc.data() + best_start;
+            slice_len = kMaxCamppSamples;
+        }
+        int num_frames = 0;
+        std::vector<float> feats = fbank_.compute(slice_ptr, slice_len, num_frames);
+        if (num_frames <= 0) {
+            res.error = "Audio too short for CAM++ Fbank";
+            return res;
+        }
+        if (!ort_.run_campp(feats.data(), num_frames, accum, res.error)) {
+            return res;
         }
     }
     l2_normalize_inplace(accum);

@@ -4,27 +4,24 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
-import {
-  AsrEngineAdapter,
-  SegmenterEngineAdapter,
-  SpeakerEngineAdapter,
-  TranslatorEngineAdapter,
-  VadWatchdogAdapter,
-} from '../ai/AiEngines';
-import { InterpretationPipeline, SessionClearSnapshot } from '../ai/InterpretationPipeline';
-import { TtsEngine } from '../ai/TtsEngine';
+import { SessionClearSnapshot } from '../ai/contracts/PipelineTypes';
+import { AsrLayer } from '../ai/layers/asr/AsrLayer';
+import { SegmentationLayer } from '../ai/layers/segmentation/SegmentationLayer';
+import { SpeakerLayer } from '../ai/layers/speaker/SpeakerLayer';
+import { TranslationLayer } from '../ai/layers/translation/TranslationLayer';
+import { TtsLayer } from '../ai/layers/tts/TtsLayer';
+import { PipelineCoordinator } from '../ai/orchestration/PipelineCoordinator';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo,
   EngineStatusSummary,
-  findKokoroEnVoice,
-  findKokoroZhVoice,
+  findForeignVoice,
   findLanguageOption,
   findSensitivityConfig,
   findSpeechSpeedConfig,
   findVadSegmentationConfig,
+  findZhVoice,
   InterpretationSessionMeta,
-  KokoroVoiceOption,
   LanguageOption,
   ModelDownloadStatus,
   normalizeSourceLangLock,
@@ -39,6 +36,7 @@ import {
   SubtitleRecord,
   TargetLangCode,
   ThermalTier,
+  TtsVoiceOption,
   VadSegmentationConfig,
   VadSegmentationPresetId,
 } from '../model/InterpreterModels';
@@ -85,8 +83,8 @@ export class InterpreterAppStore {
   @Trace public vadSegmentation: VadSegmentationConfig = findVadSegmentationConfig('BALANCED');
   @Trace public sensitivity: SensitivityConfig = findSensitivityConfig('STANDARD');
   @Trace public speechSpeed: SpeechSpeedConfig = findSpeechSpeedConfig('NORMAL');
-  @Trace public zhVoice: KokoroVoiceOption = findKokoroZhVoice('zf_001');
-  @Trace public enVoice: KokoroVoiceOption = findKokoroEnVoice('af_maple');
+  @Trace public zhVoice: TtsVoiceOption = findZhVoice('zh_xiaoshan');
+  @Trace public enVoice: TtsVoiceOption = findForeignVoice('st_f1');
   @Trace public previewingVoiceId: string = '';
   @Trace public largeSubtitleFont: boolean = false;
   @Trace public showLatencyDebug: boolean = false;
@@ -135,15 +133,14 @@ export class InterpreterAppStore {
   private readonly bgCtrl: BackgroundSessionController = new BackgroundSessionController();
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
 
-  private readonly vadWatchdog: VadWatchdogAdapter = new VadWatchdogAdapter();
-  private readonly segmenterEngine: SegmenterEngineAdapter = new SegmenterEngineAdapter();
-  private readonly asrEngine: AsrEngineAdapter = new AsrEngineAdapter();
-  private readonly speakerEngine: SpeakerEngineAdapter = new SpeakerEngineAdapter();
-  private readonly translatorEngine: TranslatorEngineAdapter = new TranslatorEngineAdapter();
-  private readonly ttsEngine: TtsEngine = new TtsEngine();
+  private readonly segmentationLayer: SegmentationLayer = new SegmentationLayer();
+  private readonly asrLayer: AsrLayer = new AsrLayer();
+  private readonly speakerLayer: SpeakerLayer = new SpeakerLayer();
+  private readonly translationLayer: TranslationLayer = new TranslationLayer();
+  private readonly ttsLayer: TtsLayer = new TtsLayer(this.routeCtrl);
 
   private context: common.UIAbilityContext | null = null;
-  private pipeline: InterpretationPipeline | null = null;
+  private pipeline: PipelineCoordinator | null = null;
   private lastClearSnapshot: SessionClearSnapshot | null = null;
   private undoTimerId: number = -1;
   private elapsedTimerId: number = -1;
@@ -170,7 +167,7 @@ export class InterpreterAppStore {
   private deleting: Set<string> = new Set<string>();
 
   constructor() {
-    this.ttsEngine.setOnPlaybackModelPending((): void => {
+    this.ttsLayer.setOnPlaybackModelPending((): void => {
       this.showPlaybackModelPending();
     });
   }
@@ -238,28 +235,27 @@ export class InterpreterAppStore {
     this.largeSubtitleFont = saved.largeSubtitleFont;
     this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId);
-    this.zhVoice = findKokoroZhVoice(saved.zhVoiceId);
-    this.enVoice = findKokoroEnVoice(saved.enVoiceId);
-    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.zhVoice = findZhVoice(saved.zhVoiceId);
+    this.enVoice = findForeignVoice(saved.enVoiceId);
+    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled;
     this.targetLang = findLanguageOption(saved.targetLangCode);
     this.lockedSourceLang = normalizeSourceLangLock(saved.lockedSourceLang);
     this.asrHotwords = saved.asrHotwords;
     this.vadSegmentation = findVadSegmentationConfig(saved.vadSegmentationId);
-    this.vadWatchdog.setPreset(this.vadSegmentation);
+    this.segmentationLayer.setPreset(this.vadSegmentation);
     this.sensitivity = findSensitivityConfig(saved.sensitivityId);
     this.voiceprintEnabled = saved.voiceprintEnabled;
     this.hasVoiceprint = this.storage.hasVoiceprint();
     this.routeInfo = this.routeCtrl.getRouteInfo();
 
-    this.pipeline = new InterpretationPipeline(
+    this.pipeline = new PipelineCoordinator(
       this.routeCtrl,
-      this.vadWatchdog,
-      this.segmenterEngine,
-      this.asrEngine,
-      this.speakerEngine,
-      this.translatorEngine,
-      this.ttsEngine,
+      this.segmentationLayer,
+      this.asrLayer,
+      this.speakerLayer,
+      this.translationLayer,
+      this.ttsLayer,
       this.targetLang,
       this.sensitivity,
       this.speechSpeed,
@@ -389,29 +385,37 @@ export class InterpreterAppStore {
 
   private updateEngineStatus(): void {
     this.engineStatus = {
-      segmenterBackend: this.segmenterEngine.getBackendLabel(),
-      asrBackend: this.asrEngine.getBackendLabel(),
-      speakerBackend: this.speakerEngine.getBackendLabel(),
-      translatorBackend: this.translatorEngine.getBackendLabel(),
-      ttsBackend: this.ttsEngine.getBackendLabel(),
+      segmenterBackend: this.segmentationLayer.getBackendLabel(),
+      asrBackend: this.asrLayer.getBackendLabel(),
+      speakerBackend: this.speakerLayer.getBackendLabel(),
+      translatorBackend: this.translationLayer.getBackendLabel(),
+      ttsBackend: this.ttsLayer.getBackendLabel(),
     };
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Engines: seg=%{public}s | asr=%{public}s | spk=%{public}s | mt=%{public}s | tts=%{public}s',
+      this.engineStatus.segmenterBackend,
+      this.engineStatus.asrBackend,
+      this.engineStatus.speakerBackend,
+      this.engineStatus.translatorBackend,
+      this.engineStatus.ttsBackend
+    );
   }
 
   private prepareTts(): void {
     if (this.ttsFlight !== null) {
       return;
     }
-    if (this.ttsEngine.isReady()) {
-      if (this.modelManager.isKindReady('KOKORO_MULTILINGUAL_TTS')) {
-        return;
-      }
-      // A previously loaded package was explicitly removed in the model manager.
-      this.ttsEngine.release();
+    const supertonicReady: boolean = this.modelManager.isKindReady('SUPERTONIC_MULTILINGUAL_TTS');
+    if (this.ttsLayer.isReady() && this.ttsLayer.isSupertonicLoaded() === supertonicReady) {
+      return;
     }
-    // Do not put an optional zip extraction or native TTS init on the microphone startup path.
-    this.ttsFlight = this.ttsEngine.initialize(this.modelManager).then((): void => {
-      this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
-      if (this.ttsEngine.isReady()) {
+    // Do not put heavy native TTS init on the microphone startup path.
+    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.ttsFlight = this.ttsLayer.initialize(this.modelManager).then((): void => {
+      this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
+      if (this.ttsLayer.isReady()) {
         this.clearPlaybackNotice();
       }
     }).catch((): void => {
@@ -452,12 +456,11 @@ export class InterpreterAppStore {
       if (this.pipeline !== null) {
         await this.pipeline.waitForInferenceIdle();
       }
-      this.vadWatchdog.init(this.modelManager);
-      await this.segmenterEngine.init(this.modelManager);
-      await this.asrEngine.init(this.modelManager);
-      await this.speakerEngine.init(this.modelManager);
-      await this.translatorEngine.init(this.modelManager);
-      this.enginesReady = this.asrEngine.isReady() && this.translatorEngine.isReady();
+      await this.segmentationLayer.init(this.modelManager);
+      await this.asrLayer.init(this.modelManager);
+      await this.speakerLayer.init(this.modelManager);
+      await this.translationLayer.init(this.modelManager);
+      this.enginesReady = this.asrLayer.isReady() && this.translationLayer.isReady();
     } catch (err) {
       this.enginesReady = false;
       hilog.warn(DOMAIN, TAG, 'Interpretation engine initialization failed: %{public}s', JSON.stringify(err));
@@ -524,13 +527,13 @@ export class InterpreterAppStore {
     if (intent !== this.controlEpoch) {
       return false;
     }
-    if (!this.enginesReady || !this.asrEngine.isReady() || !this.translatorEngine.isReady()) {
+    if (!this.enginesReady || !this.asrLayer.isReady() || !this.translationLayer.isReady()) {
       const missing: string[] = [];
-      if (!this.asrEngine.isReady()) {
-        missing.push(`听写：${this.asrEngine.getBackendLabel()}`);
+      if (!this.asrLayer.isReady()) {
+        missing.push(`听写：${this.asrLayer.getBackendLabel()}`);
       }
-      if (!this.translatorEngine.isReady()) {
-        missing.push(`翻译：${this.translatorEngine.getBackendLabel()}`);
+      if (!this.translationLayer.isReady()) {
+        missing.push(`翻译：${this.translationLayer.getBackendLabel()}`);
       }
       const reason: string = missing.length > 0 ? missing.join('；') : '听译引擎初始化失败';
       this.showTransientNotice(reason, 'warn', 5000);
@@ -712,7 +715,7 @@ export class InterpreterAppStore {
 
   async selectVadSegmentation(presetId: VadSegmentationPresetId): Promise<void> {
     this.vadSegmentation = findVadSegmentationConfig(presetId);
-    this.vadWatchdog.setPreset(this.vadSegmentation);
+    this.segmentationLayer.setPreset(this.vadSegmentation);
     await this.storage.saveString('vadSegmentationId', presetId);
   }
 
@@ -729,25 +732,25 @@ export class InterpreterAppStore {
   }
 
   async selectZhVoice(id: string): Promise<void> {
-    this.zhVoice = findKokoroZhVoice(id);
-    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.zhVoice = findZhVoice(id);
+    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
     await this.storage.saveString('zhVoiceId', this.zhVoice.id);
   }
 
   async selectEnVoice(id: string): Promise<void> {
-    this.enVoice = findKokoroEnVoice(id);
-    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.enVoice = findForeignVoice(id);
+    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
     await this.storage.saveString('enVoiceId', this.enVoice.id);
   }
 
-  async previewVoice(voice: KokoroVoiceOption): Promise<void> {
+  async previewVoice(voice: TtsVoiceOption): Promise<void> {
     const generation: number = ++this.previewGeneration;
-    const ready: boolean = this.ttsEngine.isReady();
+    const ready: boolean = this.ttsLayer.isReady();
     this.previewingVoiceId = voice.id;
     try {
       // The shared TTS entry notifies all three UI paths only on actual supported playback.
-      const ok: boolean = await this.ttsEngine.previewVoice(voice, this.speechSpeed.rate, this.routeCtrl);
-      if (!ok && ready && this.previewGeneration === generation && this.ttsEngine.isReady()) {
+      const ok: boolean = await this.ttsLayer.previewVoice(voice, this.speechSpeed.rate);
+      if (!ok && ready && this.previewGeneration === generation && this.ttsLayer.isReady()) {
         hilog.info(DOMAIN, TAG, 'Voice preview cancelled or failed');
       }
     } finally {
@@ -846,7 +849,7 @@ export class InterpreterAppStore {
         return false;
       }
 
-      const anchors: Float32Array[] = await this.speakerEngine.extractBilingualAnchors(clip);
+      const anchors: Float32Array[] = await this.speakerLayer.extractBilingualAnchors(clip);
       if (epoch !== this.abilityEpoch) {
         return false;
       }
@@ -1338,11 +1341,11 @@ export class InterpreterAppStore {
       if (this.ttsFlight !== null) {
         await this.ttsFlight;
       }
-      this.segmenterEngine.release();
-      this.asrEngine.release();
-      this.speakerEngine.release();
-      this.translatorEngine.release();
-      this.ttsEngine.release();
+      this.segmentationLayer.release();
+      this.asrLayer.release();
+      this.speakerLayer.release();
+      this.translationLayer.release();
+      this.ttsLayer.release();
       this.enginesReady = false;
       this.pipeline = null;
       this.context = null;

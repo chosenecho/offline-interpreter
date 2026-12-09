@@ -1,14 +1,14 @@
 import {
-  KOKORO_EN_VOICES,
-  KOKORO_ZH_VOICES,
-  KokoroVoiceOption,
   SENSITIVITY_PRESETS,
   SensitivityConfig,
   SPEECH_SPEED_OPTIONS,
   SpeechSpeedConfig,
+  SUPERTONIC_VOICES,
   TtsVoiceLangGroup,
+  TtsVoiceOption,
   VAD_SEGMENTATION_PRESETS,
   VadSegmentationConfig,
+  ZH_CORE_VOICES,
 } from '../model/InterpreterModels';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
@@ -46,16 +46,16 @@ export struct SettingsPageView {
     }
   }
 
-  private isVoiceSelected(voice: KokoroVoiceOption): boolean {
-    if (voice.langGroup === 'en') {
+  private isVoiceSelected(voice: TtsVoiceOption): boolean {
+    if (voice.langGroup === 'foreign') {
       return this.storeRef.enVoice.id === voice.id;
     }
     return this.storeRef.zhVoice.id === voice.id;
   }
 
-  private handleSelectVoice(voice: KokoroVoiceOption): void {
+  private handleSelectVoice(voice: TtsVoiceOption): void {
     this.storeRef.triggerHaptic(10);
-    if (voice.langGroup === 'en') {
+    if (voice.langGroup === 'foreign') {
       void this.storeRef.selectEnVoice(voice.id);
     } else {
       void this.storeRef.selectZhVoice(voice.id);
@@ -63,7 +63,7 @@ export struct SettingsPageView {
   }
 
   @Builder
-  private buildVoiceChip(voice: KokoroVoiceOption): void {
+  private buildVoiceChip(voice: TtsVoiceOption): void {
     Row({ space: 6 }) {
       Column({ space: 2 }) {
         Text(voice.name)
@@ -219,7 +219,7 @@ export struct SettingsPageView {
 
             Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
 
-            // 播报音色（Kokoro-82M 离线多音色）
+            // 播报音色（中文系统 NPU + Supertonic 3 离线外语音色）
             Column({ space: 10 }) {
               Row() {
                 Text('播报音色')
@@ -236,7 +236,7 @@ export struct SettingsPageView {
 
               Row({ space: 8 }) {
                 Row({ space: 4 }) {
-                  Button('中文音色')
+                  Button('中文 (NPU)')
                     .height(30)
                     .padding({ left: 12, right: 12 })
                     .type(ButtonType.Capsule)
@@ -248,16 +248,16 @@ export struct SettingsPageView {
                       this.activeVoiceTab = 'zh';
                     })
 
-                  Button('英语音色')
+                  Button('外语 (Supertonic)')
                     .height(30)
                     .padding({ left: 12, right: 12 })
                     .type(ButtonType.Capsule)
                     .fontSize(12)
-                    .fontWeight(this.activeVoiceTab === 'en' ? FontWeight.Medium : FontWeight.Regular)
-                    .fontColor(this.activeVoiceTab === 'en' ? Color.White : $r('sys.color.font_primary'))
-                    .backgroundColor(this.activeVoiceTab === 'en' ? $r('app.color.fluid_blue') : Color.Transparent)
+                    .fontWeight(this.activeVoiceTab === 'foreign' ? FontWeight.Medium : FontWeight.Regular)
+                    .fontColor(this.activeVoiceTab === 'foreign' ? Color.White : $r('sys.color.font_primary'))
+                    .backgroundColor(this.activeVoiceTab === 'foreign' ? $r('app.color.fluid_blue') : Color.Transparent)
                     .onClick(() => {
-                      this.activeVoiceTab = 'en';
+                      this.activeVoiceTab = 'foreign';
                     })
                 }
                 .padding(3)
@@ -275,11 +275,11 @@ export struct SettingsPageView {
 
               Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
                 ForEach(
-                  this.activeVoiceTab === 'zh' ? KOKORO_ZH_VOICES : KOKORO_EN_VOICES,
-                  (voice: KokoroVoiceOption) => {
+                  this.activeVoiceTab === 'zh' ? ZH_CORE_VOICES : SUPERTONIC_VOICES,
+                  (voice: TtsVoiceOption) => {
                     this.buildVoiceChip(voice)
                   },
-                  (voice: KokoroVoiceOption): string => voice.id
+                  (voice: TtsVoiceOption): string => voice.id
                 )
               }
               .width('100%')

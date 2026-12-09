@@ -173,9 +173,9 @@ SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
         }
     }
 
-    // Morphological smoothing: bridge gaps < 250 ms, drop spikes < 300 ms
-    const int close_frames = std::max(1, static_cast<int>(std::llround(0.25 / frame_sec)));
-    const int open_frames = std::max(1, static_cast<int>(std::llround(0.30 / frame_sec)));
+    // Morphological smoothing: bridge gaps < 400 ms, drop spikes < 450 ms
+    const int close_frames = std::max(1, static_cast<int>(std::llround(0.40 / frame_sec)));
+    const int open_frames = std::max(1, static_cast<int>(std::llround(0.45 / frame_sec)));
     for (int s = 0; s < kMaxLocalSpeakers; ++s) {
         morph_close(tracks[s], close_frames);
         morph_open(tracks[s], open_frames);
@@ -210,9 +210,9 @@ SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
         }
     }
 
-    // Build chronological RawTurns (merging same-speaker runs separated by < 0.60 s silence)
-    const int same_spk_merge_gap = std::max(1, static_cast<int>(std::llround(0.60 / frame_sec)));
-    const int min_turn_frames = std::max(1, static_cast<int>(std::llround(0.30 / frame_sec)));
+    // Build chronological RawTurns (merging same-speaker runs separated by < 0.90 s silence)
+    const int same_spk_merge_gap = std::max(1, static_cast<int>(std::llround(0.90 / frame_sec)));
+    const int min_turn_frames = std::max(1, static_cast<int>(std::llround(0.55 / frame_sec)));
     std::vector<RawTurn> raw_turns;
     int f = 0;
     while (f < valid_frames) {
@@ -278,13 +278,15 @@ SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
 
     if (streaming_probe) {
         // Preemptive switch check: emit completed pre-switch turn(s) only when
-        // the trailing speaker has been active >= 0.65s AND the prior speaker stopped >= 0.35s ago.
+        // prior turn >= 1.20s, trailing speaker active >= 1.00s, AND prior stopped >= 0.50s ago.
         if (turns.size() >= 2) {
             const RawTurn& last = turns.back();
             const RawTurn& prev = turns[turns.size() - 2];
+            const double prev_dur_sec = static_cast<double>(prev.end_frame - prev.start_frame) * frame_sec;
             const double new_active_sec = static_cast<double>(last.end_frame - last.start_frame) * frame_sec;
             const double prev_stopped_sec = static_cast<double>(valid_frames - prev.end_frame) * frame_sec;
-            if (last.local_spk != prev.local_spk && new_active_sec >= 0.65 && prev_stopped_sec >= 0.35) {
+            if (last.local_spk != prev.local_spk && prev_dur_sec >= 1.20 && new_active_sec >= 1.00 &&
+                prev_stopped_sec >= 0.50) {
                 for (size_t i = 0; i + 1 < turns.size(); ++i) {
                     res.turns.push_back(materialize(turns[i]));
                 }
