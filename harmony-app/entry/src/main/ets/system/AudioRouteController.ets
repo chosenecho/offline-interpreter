@@ -7,6 +7,40 @@ const TAG: string = 'AudioRouteCtrl';
 
 export type PcmFrameCallback = (samples: Float32Array) => void;
 
+/** A signal belongs to exactly one operation. Starting another never clears it. */
+class Cancellation {
+  cancelled: boolean = false;
+  readonly ended: Promise<void>;
+  private resolveEnd: (() => void) | null = null;
+
+  constructor() {
+    this.ended = new Promise<void>((resolve: () => void) => { this.resolveEnd = resolve; });
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    if (this.resolveEnd !== null) {
+      this.resolveEnd();
+      this.resolveEnd = null;
+    }
+  }
+}
+
+class CaptureLease extends Cancellation {
+  readonly clip: boolean;
+  opening: Promise<boolean> = Promise.resolve(false);
+  capturer: audio.AudioCapturer | null = null;
+
+  constructor(clip: boolean) {
+    super();
+    this.clip = clip;
+  }
+}
+
+class PlaybackLease extends Cancellation {
+  session: StreamingAudioSession | null = null;
+}
+
 /**
  * 极简鸿蒙音频采集与流式播报控制器（v2.0）：
  * - 录音：使用官方语音识别源 SOURCE_TYPE_VOICE_RECOGNITION + 仅强制锁定手机内置麦克风（防蓝牙 HFP 窄带劣化）；
@@ -17,10 +51,10 @@ export class AudioRouteController {
   private routingManager: audio.AudioRoutingManager;
   private deviceEnhanceManager: audio.AudioDeviceEnhanceManager | null = null;
 
-  private capturer: audio.AudioCapturer | null = null;
-  private isCapturing: boolean = false;
-  private activeRenderer: audio.AudioRenderer | null = null;
-  private playbackAborted: boolean = false;
+  private capture: CaptureLease | null = null;
+  private captureClosing: Promise<void> = Promise.resolve();
+  private unreleasedCapture: audio.AudioCapturer | null = null;
+  private playback: PlaybackLease | null = null;
 
   constructor() {
     this.audioManager = audio.getAudioManager();
@@ -59,9 +93,27 @@ export class AudioRouteController {
     return null;
   }
 
-  async startCapture(onFrame: PcmFrameCallback): Promise<boolean> {
-    if (this.isCapturing) {
-      return true;
+  startCapture(onFrame: PcmFrameCallback): Promise<boolean> {
+    const lease: CaptureLease | null = this.requestCapture(onFrame, false);
+    return lease === null ? Promise.resolve(false) : lease.opening;
+  }
+
+  private requestCapture(onFrame: PcmFrameCallback, clip: boolean): CaptureLease | null {
+    if (this.capture !== null) {
+      // Two starts of the interpreter join one operation; the voiceprint recorder
+      // cannot borrow/release its stream (and vice versa).
+      return !clip && !this.capture.clip ? this.capture : null;
+    }
+    const lease: CaptureLease = new CaptureLease(clip);
+    this.capture = lease; // Reserve before the first await, even while the preceding mic is closing.
+    lease.opening = this.openCapture(lease, onFrame, this.captureClosing);
+    return lease;
+  }
+
+  private async openCapture(lease: CaptureLease, onFrame: PcmFrameCallback, preceding: Promise<void>): Promise<boolean> {
+    await preceding;
+    if (lease.cancelled) {
+      return false;
     }
     const streamInfo: audio.AudioStreamInfo = {
       samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
@@ -78,9 +130,21 @@ export class AudioRouteController {
       capturerInfo: capturerInfo,
     };
 
+    let acquired: audio.AudioCapturer | null = null;
+    let mayHaveStarted: boolean = false;
     try {
+      if (this.unreleasedCapture !== null) {
+        // Never open a second mic if the OS has not acknowledged releasing the first.
+        await this.disposeCapturer(this.unreleasedCapture, true);
+        if (this.unreleasedCapture !== null || lease.cancelled) {
+          return false;
+        }
+      }
       const cap: audio.AudioCapturer = await audio.createAudioCapturer(options);
-      this.capturer = cap;
+      acquired = cap;
+      if (lease.cancelled) {
+        return false;
+      }
 
       // 仅锁定输入为手机内置麦克风，防止系统拉起蓝牙 HFP 窄带通话链路
       const micDesc: audio.AudioDeviceDescriptor | null = this.findBuiltInMicDescriptor();
@@ -93,8 +157,11 @@ export class AudioRouteController {
         }
       }
 
+      if (lease.cancelled) {
+        return false;
+      }
       cap.on('readData', (buffer: ArrayBuffer) => {
-        if (!this.isCapturing || buffer.byteLength < 2) {
+        if (lease.cancelled || this.capture !== lease || lease.capturer !== cap || buffer.byteLength < 2) {
           return;
         }
         const int16: Int16Array = new Int16Array(buffer);
@@ -105,30 +172,67 @@ export class AudioRouteController {
         onFrame(f32);
       });
 
-      this.isCapturing = true;
+      mayHaveStarted = true;
       await cap.start();
+      if (lease.cancelled) {
+        return false;
+      }
+      lease.capturer = cap;
+      acquired = null;
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'startCapture failed: %{public}s', JSON.stringify(err));
-      this.isCapturing = false;
-      this.capturer = null;
       return false;
+    } finally {
+      if (acquired !== null) {
+        await this.disposeCapturer(acquired, mayHaveStarted);
+      }
+      if (lease.capturer === null && this.capture === lease) {
+        this.capture = null;
+        lease.cancel();
+      }
     }
   }
 
-  async stopCapture(): Promise<void> {
-    this.isCapturing = false;
-    const cap: audio.AudioCapturer | null = this.capturer;
-    this.capturer = null;
-    if (cap === null) {
-      return;
+  stopCapture(): Promise<void> {
+    return this.stopLease(this.capture);
+  }
+
+  private stopLease(lease: CaptureLease | null): Promise<void> {
+    if (lease === null || this.capture !== lease) {
+      return this.captureClosing;
+    }
+    this.capture = null;
+    lease.cancel(); // Old callbacks are blocked before even converting their PCM.
+    this.captureClosing = this.closeCapture(lease);
+    return this.captureClosing;
+  }
+
+  private async closeCapture(lease: CaptureLease): Promise<void> {
+    // An opening that was cancelled owns disposal of its local handle.
+    await lease.opening;
+    const cap: audio.AudioCapturer | null = lease.capturer;
+    if (cap !== null) {
+      lease.capturer = null;
+      await this.disposeCapturer(cap, true);
+    }
+  }
+
+  private async disposeCapturer(cap: audio.AudioCapturer, mayHaveStarted: boolean): Promise<void> {
+    try { cap.off('readData'); } catch (_err) { /* may not have been registered */ }
+    if (mayHaveStarted) {
+      try { await cap.stop(); } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'stop capturer: %{public}s', JSON.stringify(err));
+      }
     }
     try {
-      cap.off('readData');
-      await cap.stop();
       await cap.release();
+      if (this.unreleasedCapture === cap) {
+        this.unreleasedCapture = null;
+      }
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'stopCapture cleanup error: %{public}s', JSON.stringify(err));
+      this.unreleasedCapture = cap;
+      hilog.error(DOMAIN, TAG, 'release capturer: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -142,73 +246,64 @@ export class AudioRouteController {
     const targetSamples: number = Math.floor((16000 * durationMs) / 1000);
     const collected: Float32Array = new Float32Array(targetSamples);
     let offset: number = 0;
-
-    return new Promise<Float32Array>(async (resolve: (val: Float32Array) => void) => {
-      let finished: boolean = false;
-      const finish = async (): Promise<void> => {
-        if (finished) {
-          return;
-        }
-        finished = true;
-        await this.stopCapture();
-        resolve(collected.subarray(0, offset));
-      };
-
-      const started: boolean = await this.startCapture((frame: Float32Array) => {
-        if (finished) {
-          return;
-        }
-        let sumSq: number = 0;
-        for (let i = 0; i < frame.length; i++) {
-          sumSq += frame[i] * frame[i];
-        }
-        const rms: number = frame.length > 0 ? Math.sqrt(sumSq / frame.length) : 0;
-        const remain: number = targetSamples - offset;
-        const copyLen: number = Math.min(remain, frame.length);
-        if (copyLen > 0) {
-          collected.set(frame.subarray(0, copyLen), offset);
-          offset += copyLen;
-        }
-        onProgress(Math.min(1.0, offset / Math.max(1, targetSamples)), rms);
-        if (offset >= targetSamples) {
-          finish();
-        }
+    let complete: (() => void) | null = null;
+    const samplesReady: Promise<void> = new Promise<void>((resolve: () => void) => { complete = resolve; });
+    const lease: CaptureLease | null = this.requestCapture((frame: Float32Array): void => {
+      let sumSq: number = 0;
+      for (let i = 0; i < frame.length; i++) {
+        sumSq += frame[i] * frame[i];
+      }
+      const remain: number = targetSamples - offset;
+      const copyLen: number = Math.min(remain, frame.length);
+      if (copyLen > 0) {
+        collected.set(frame.subarray(0, copyLen), offset);
+        offset += copyLen;
+      }
+      onProgress(Math.min(1.0, offset / Math.max(1, targetSamples)),
+        frame.length > 0 ? Math.sqrt(sumSq / frame.length) : 0);
+      if (offset >= targetSamples && complete !== null) {
+        complete();
+      }
+    }, true);
+    if (lease === null || !(await lease.opening)) {
+      return new Float32Array(0);
+    }
+    let timerId: number = -1;
+    try {
+      const timeout: Promise<void> = new Promise<void>((resolve: () => void) => {
+        timerId = setTimeout(resolve, durationMs + 600);
       });
-
-      if (!started) {
-        finished = true;
-        resolve(new Float32Array(0));
-        return;
-      }
-
-      setTimeout(() => {
-        if (!finished) {
-          finish();
-        }
-      }, durationMs + 600);
-    });
-  }
-
-  abortPlayback(): void {
-    this.playbackAborted = true;
-    const rend: audio.AudioRenderer | null = this.activeRenderer;
-    if (rend !== null) {
-      try {
-        rend.stop().catch(() => {});
-      } catch (_e) {
-        // ignore
-      }
+      await Promise.race<void>([samplesReady, lease.ended, timeout]);
+      return lease.cancelled ? new Float32Array(0) : collected.subarray(0, offset);
+    } finally {
+      clearTimeout(timerId);
+      await this.stopLease(lease);
     }
   }
 
-  /**
-   * 创建单一流式播报会话：遵循系统默认音频路由（星闪/蓝牙 A2DP/有线/扬声器均由鸿蒙系统调度）。
-   */
-  async createStreamingPlayback(
-    sampleRate: number,
-    speed: number = 1.0
-  ): Promise<StreamingAudioSession | null> {
-    this.playbackAborted = false;
+  abortPlayback(): void {
+    const owner: PlaybackLease | null = this.playback;
+    if (owner === null) {
+      return;
+    }
+    this.playback = null;
+    owner.cancel(); // Also settles renderer creation / a pending native generation.
+    if (owner.session !== null) {
+      void owner.session.release();
+    }
+  }
+
+  /** One media output. A superseded allocation is released without starting it. */
+  createStreamingPlayback(sampleRate: number, speed: number = 1.0): Promise<StreamingAudioSession | null> {
+    this.abortPlayback();
+    const owner: PlaybackLease = new PlaybackLease();
+    this.playback = owner;
+    const opening: Promise<StreamingAudioSession | null> = this.openRenderer(owner, sampleRate, speed);
+    const cancelled: Promise<StreamingAudioSession | null> = owner.ended.then((): null => null);
+    return Promise.race<StreamingAudioSession | null>([opening, cancelled]);
+  }
+
+  private async openRenderer(owner: PlaybackLease, sampleRate: number, speed: number): Promise<StreamingAudioSession | null> {
     const options: audio.AudioRendererOptions = {
       streamInfo: {
         samplingRate: this.mapSampleRate(sampleRate),
@@ -216,32 +311,37 @@ export class AudioRouteController {
         sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
         encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
       },
-      rendererInfo: {
-        usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
-        rendererFlags: 0,
-      },
+      rendererInfo: { usage: audio.StreamUsage.STREAM_USAGE_MUSIC, rendererFlags: 0 },
     };
-
+    let acquired: audio.AudioRenderer | null = null;
     try {
       const rend: audio.AudioRenderer = await audio.createAudioRenderer(options);
-      this.activeRenderer = rend;
-      try {
-        rend.setSpeed(Math.max(0.5, Math.min(2.0, speed)));
-      } catch (_e) {
-        // ignore on devices without renderer speed support
+      acquired = rend;
+      if (owner.cancelled) {
+        return null;
       }
-      return new StreamingAudioSession(
-        rend,
-        (): boolean => this.playbackAborted,
-        (): void => {
-          if (this.activeRenderer === rend) {
-            this.activeRenderer = null;
-          }
+      try { rend.setSpeed(Math.max(0.5, Math.min(2.0, speed))); } catch (_err) { /* optional */ }
+      const session = new StreamingAudioSession(rend, owner, (): void => {
+        owner.session = null;
+        if (this.playback === owner) {
+          this.playback = null;
         }
-      );
+      });
+      owner.session = session;
+      acquired = null;
+      return session;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'createStreamingPlayback failed: %{public}s', JSON.stringify(err));
       return null;
+    } finally {
+      if (owner.session === null && this.playback === owner) {
+        this.playback = null;
+      }
+      if (acquired !== null) {
+        try { await acquired.release(); } catch (err) {
+          hilog.warn(DOMAIN, TAG, 'release unused renderer: %{public}s', JSON.stringify(err));
+        }
+      }
     }
   }
 
@@ -261,7 +361,9 @@ export class AudioRouteController {
 
 export class StreamingAudioSession {
   private rend: audio.AudioRenderer;
-  private isAbortedFn: () => boolean;
+  private owner: PlaybackLease;
+  private cleanup: Promise<void> | null = null;
+  private failed: boolean = false;
   private onReleased: () => void;
   private queue: Uint8Array[] = [];
   private headOffset: number = 0;
@@ -271,16 +373,16 @@ export class StreamingAudioSession {
   private finishResolve: (() => void) | null = null;
   private finishedPromise: Promise<void>;
 
-  constructor(rend: audio.AudioRenderer, isAbortedFn: () => boolean, onReleased: () => void) {
+  constructor(rend: audio.AudioRenderer, owner: PlaybackLease, onReleased: () => void) {
     this.rend = rend;
-    this.isAbortedFn = isAbortedFn;
+    this.owner = owner;
     this.onReleased = onReleased;
     this.finishedPromise = new Promise<void>((resolve: () => void) => {
       this.finishResolve = resolve;
     });
 
     this.rend.on('writeData', (buf: ArrayBuffer): audio.AudioDataCallbackResult => {
-      if (this.isAbortedFn()) {
+      if (this.isAborted()) {
         this.markFinished();
         return audio.AudioDataCallbackResult.INVALID;
       }
@@ -320,18 +422,24 @@ export class StreamingAudioSession {
   }
 
   isAborted(): boolean {
-    return this.released || this.isAbortedFn();
+    return this.released || this.failed || this.owner.cancelled;
+  }
+
+  whenCancelled(): Promise<void> {
+    return this.owner.ended;
   }
 
   pushPcmBytes(chunk: Uint8Array): void {
-    if (this.released || chunk.byteLength === 0) {
+    if (this.isAborted() || chunk.byteLength === 0) {
       return;
     }
     this.queue.push(chunk);
     if (!this.started) {
       this.started = true;
       this.rend.start().catch(() => {
-        this.markFinished();
+        this.failed = true;
+        this.owner.cancel();
+        void this.release();
       });
     }
   }
@@ -354,24 +462,33 @@ export class StreamingAudioSession {
   async waitAndRelease(): Promise<boolean> {
     await this.finishedPromise;
     await this.release();
-    return !this.isAbortedFn();
+    return !this.owner.cancelled && !this.failed;
   }
 
-  async release(): Promise<void> {
-    if (this.released) {
-      return;
+  release(): Promise<void> {
+    if (this.cleanup === null) {
+      this.released = true;
+      this.queue = [];
+      this.markFinished();
+      this.cleanup = this.disposeRenderer();
     }
-    this.released = true;
-    this.markFinished();
-    try {
-      this.rend.off('writeData');
-      if (this.started) {
-        await this.rend.stop();
+    return this.cleanup;
+  }
+
+  private async disposeRenderer(): Promise<void> {
+    try { this.rend.off('writeData'); } catch (_err) { /* already unsubscribed */ }
+    if (this.started) {
+      try { await this.rend.stop(); } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'stop renderer: %{public}s', JSON.stringify(err));
       }
-      await this.rend.release();
-    } catch (_e) {
-      // ignore
     }
-    this.onReleased();
+    try {
+      await this.rend.release();
+    } catch (err) {
+      this.failed = true;
+      hilog.warn(DOMAIN, TAG, 'release renderer: %{public}s', JSON.stringify(err));
+    } finally {
+      this.onReleased();
+    }
   }
 }
