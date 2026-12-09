@@ -119,13 +119,7 @@ class FakeTranslationBackend implements TranslationBackendLike {
   async translatePrompt(prompt: string, onPiece: (piece: string) => void): Promise<NativeTranslateResult> {
     this.seenPrompts.push(prompt);
     this.callCount++;
-    let reply: string = '英伟达五月销售额。';
-    if (this.callCount === 2) {
-      // Simulate context echo explosion to exercise direct fallback retry
-      reply = '前文参考：Nvidia sales in May.';
-    } else if (this.callCount === 3) {
-      reply = '还有超高速公司。';
-    }
+    const reply: string = this.callCount === 1 ? '英伟达五月销售额。' : '还有超高速公司。';
     onPiece(reply);
     return {
       text: reply,
@@ -249,23 +243,14 @@ export default function coreLogicTest(): void {
       const builder: HyMtPromptBuilder = new HyMtPromptBuilder();
       const zh = findLanguageOption('zh');
       const fr = findLanguageOption('fr');
-      const p1: string = builder.buildPrompt('Hello world.', zh, 1000);
-      builder.recordSourceOnly('Hello world.', 1000);
-      const p2: string = builder.buildPrompt('I agree with him.', zh, 2000);
+      const p1: string = builder.buildDirectPrompt('Hello world.', zh);
+      const p2: string = builder.buildDirectPrompt('I agree with him.', zh);
       const pFr: string = builder.buildDirectPrompt('Hello world.', fr);
 
-      const expectedPrefix: string = '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释';
-      expect(p1.indexOf(`${expectedPrefix}：`)).assertEqual(0);
-      expect(p1.indexOf('前文参考') < 0).assertTrue();
-      expect(p2.indexOf(`${expectedPrefix}。`)).assertEqual(0);
-      expect(p2.indexOf('前文参考（仅作语境，勿译）：\nHello world.') > 0).assertTrue();
-      expect(p2.indexOf('待翻译文本：\nI agree with him.') > 0).assertTrue();
+      const expectedPrefix: string = '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n';
+      expect(p1).assertEqual(`${expectedPrefix}Hello world.`);
+      expect(p2).assertEqual(`${expectedPrefix}I agree with him.`);
       expect(pFr.indexOf('将以下文本翻译为法语') === 0).assertTrue();
-
-      builder.clear();
-      const pAfterClear: string = builder.buildPrompt('Fresh topic.', zh, 3000);
-      expect(pAfterClear.indexOf(`${expectedPrefix}：`)).assertEqual(0);
-      expect(pAfterClear.indexOf('前文参考') < 0).assertTrue();
 
       expect(builder.sanitizeOutput('[说话人 B]：我同意他的看法。')).assertEqual('我同意他的看法。');
       expect(builder.sanitizeOutput('待翻译文本：我也同意。')).assertEqual('我也同意。');
@@ -609,9 +594,8 @@ export default function coreLogicTest(): void {
 
       expect(chunks1[chunks1.length - 1].final).assertTrue();
       expect(chunks1[chunks1.length - 1].text).assertEqual('英伟达五月销售额。');
-      // Utterance 2 should first receive context prompt, detect echo '前文参考', clear context & fallback cleanly
-      expect(fakeMt.seenPrompts.length).assertEqual(3);
-      expect(fakeMt.seenPrompts[1].indexOf('Nvidia sales in May.') > 0).assertTrue();
+      expect(fakeMt.seenPrompts.length).assertEqual(2);
+      expect(fakeMt.seenPrompts[1]).assertEqual(new HyMtPromptBuilder().buildDirectPrompt('And Megaspeed too.', zh));
       expect(chunks2[chunks2.length - 1].final).assertTrue();
       expect(chunks2[chunks2.length - 1].text).assertEqual('还有超高速公司。');
     });

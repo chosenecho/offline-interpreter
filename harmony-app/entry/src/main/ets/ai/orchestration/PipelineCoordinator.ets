@@ -518,9 +518,6 @@ export class PipelineCoordinator {
     if (commit.flushedHeld !== null) {
       this.enqueueTranslation(commit.flushedHeld);
     }
-    if (commit.contextOnlyText !== null) {
-      this.translationLayer.recordContextOnly(commit.contextOnlyText);
-    }
     if (commit.emitted !== null) {
       this.enqueueTranslation(commit.emitted);
     }
@@ -589,7 +586,6 @@ export class PipelineCoordinator {
       clusterSnapshot: this.speakerLayer.snapshot(),
     };
     this.speakerLayer.reset();
-    this.translationLayer.clearContext();
     this.callbacks.onSubtitlesChanged([]);
     this.callbacks.onSpeakersChanged([]);
     return snap;
@@ -620,7 +616,6 @@ export class PipelineCoordinator {
     this.invalidateRun();
     this.assembler.load(records);
     this.speakerLayer.restoreProfiles(speakers);
-    this.translationLayer.clearContext();
     this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles());
     this.callbacks.onSpeakersChanged(this.speakerLayer.profileList());
   }
