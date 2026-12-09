@@ -236,15 +236,6 @@ export interface LocalTurnSegmentItem {
   capturedAtMs: number;
 }
 
-export interface AsrRecognizedOutput {
-  text: string;
-  detectedLang: string;
-  backend: string;
-  encoderMs?: number;
-  decodeMs?: number;
-  genTokens?: number;
-}
-
 export interface SpeakerExtractOutput {
   embedding: Float32Array;
   cleanDurationSec: number;

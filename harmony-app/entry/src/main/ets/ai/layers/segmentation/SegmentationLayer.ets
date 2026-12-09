@@ -21,7 +21,6 @@ export class SegmentationLayer {
   private nextStream: number = 1;
   private nextSegment: number = 1;
   private generation: number = 0;
-  private pendingPauseWindows: number = 0;
 
   constructor(watchdog?: VadWatchdog, neuralSegmenter?: NeuralSegmenterLike) {
     this.watchdog = watchdog !== undefined ? watchdog : new VadWatchdog();
@@ -35,20 +34,16 @@ export class SegmentationLayer {
   }
 
   setPreset(preset: VadSegmentationConfig): void { this.watchdog.setPreset(preset); }
-  isNeuralReady(): boolean { return this.segmenter.isReady(); }
   getBackendLabel(): string { return this.segmenter.getBackendLabel(); }
-  getVadBackendLabel(): string { return this.watchdog.getBackendLabel(); }
-  getPendingPauseWindows(): number { return this.pendingPauseWindows; }
   async waitIdle(): Promise<void> { await this.lane; }
 
-  reset(clearPendingPause: boolean = false): void {
+  reset(invalidateObservations: boolean = false): void {
     if (this.active !== null) {
       this.discardDraft(this.active);
       this.active = null;
     }
-    if (clearPendingPause) {
+    if (invalidateObservations) {
       this.generation++;
-      this.pendingPauseWindows = 0;
     }
     this.watchdog.reset();
   }
@@ -119,7 +114,6 @@ export class SegmentationLayer {
     const version: number = this.generation;
     const pause: boolean = final && cause === 'pause';
     if (probe) { span.probePending = true; }
-    if (pause) { this.pendingPauseWindows++; }
     const valid = (): boolean => this.generation === version && isValid() && (!probe || isCaptureMatched());
     this.lane = this.lane.then(async (): Promise<void> => {
       if (!valid() || end <= span.start) { return; }
@@ -148,7 +142,6 @@ export class SegmentationLayer {
       hilog.error(DOMAIN, TAG, 'Speech observation failed: %{public}s', String(err));
     }).finally((): void => {
       if (probe) { span.probePending = false; }
-      if (pause && version === this.generation) { this.pendingPauseWindows--; }
     });
   }
 

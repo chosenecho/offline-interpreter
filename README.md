@@ -4,7 +4,9 @@
 
 ---
 
-## 核心特性
+## Android 参考实现的核心特性
+
+HarmonyOS 的运行链路、模型包和真机验收以 [鸿蒙版说明](harmony-app/README.md) 为准。
 
 - **全离线 5 模型端侧链路（零云端、零录音落盘）**
   - **Silero-VAD**：整句语音端点检测（尾静音 800 ms / 最长 15 s 切句）
@@ -34,13 +36,13 @@
 │   ├── build_native_jni.ps1   # 一键交叉编译 x86_64 / arm64-v8a / arm64-v8a-i8mm 原生库
 │   └── setup_native_deps.ps1  # 拉取 llama.cpp 与 sherpa-onnx AAR 依赖指引
 ├── harmony-app/               # HarmonyOS 7.0 (26.0.0+) 纯血鸿蒙原生应用（ArkTS V2 + HDS + C++ N-API）
-│   ├── entry/src/main/cpp/    # 统一 N-API 引擎（llama.cpp KleidiAI/AVX2 + CANNKit LLM + MindSpore NNRt）
-│   ├── entry/src/main/ets/    # CoreSpeechKit NPU TTS、AudioDeviceEnhanceManager 单流硬锁、HDS ArkUI V2
+│   ├── entry/src/main/cpp/    # N-API：Qwen3-ASR / Hy-MT3（llama.cpp）及说话人引擎
+│   ├── entry/src/main/ets/    # ArkUI、录音/识别流水线、系统中文及本地外语播报
 │   ├── entry/src/test/        # Hypium 本地单元测试
 │   ├── build_native_ohos.ps1  # 交叉编译 arm64-v8a + x86_64 双架构 liboffline_ai_napi.so
 │   ├── build_harmony.ps1      # 镜像构建 HAP / 运行单测 / CodeLinter / 启动运行脚本
-│   ├── push_models_hdc.ps1    # 通过 hdc 将 pc-poc/models 权重直推至模拟器/真机沙箱
-│   └── tools/convert_onnx_to_ms.sh # MindSpore Lite NNRt (.ms) 麒麟 NPU 转换脚本
+│   ├── push_models_hdc.ps1    # 调试侧载 Qwen3-ASR 模型对及可选辅助模型
+│   └── tools/convert_to_kirin9030_omc.sh # 仅用于 CAM++ 声纹模型的可选 OMC 转换
 ├── pc-poc/                    # Windows/Python 端侧链路与量化评测原型
 ├── PRD-离线同声传译App.md      # 产品需求文档（架构、音频路由、声纹算法、性能指标）
 ├── 交互方案设计.md             # UI/UX 交互定稿设计文档

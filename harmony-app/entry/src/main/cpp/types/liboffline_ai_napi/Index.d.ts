@@ -21,23 +21,6 @@ export interface NativeSegmentTurnsResult {
   errorMessage: string;
 }
 
-export interface NativeFunAsrInitResult {
-  handle: number;
-  encoderBackend: string;
-  llmBackend: string;
-  errorMessage: string;
-}
-
-export interface NativeFunAsrResult {
-  text: string;
-  encoderMs: number;
-  decodeMs: number;
-  genTokens: number;
-  latencyMs: number;
-  backend: string;
-  errorMessage: string;
-}
-
 export interface NativeSpeakerInitResult {
   handle: number;
   backend: string;
@@ -105,24 +88,6 @@ export const feedQwen3AsrAsync: (sessionHandle: number, samples: Float32Array) =
 export const finishQwen3AsrAsync: (sessionHandle: number) => Promise<NativeQwenAsrResult>;
 export const releaseQwen3AsrSession: (sessionHandle: number) => void;
 export const releaseQwen3Asr: (engineHandle: number) => void;
-
-export const initFunAsrAsync: (
-  encoderOnnxPath: string,
-  llmGgufPath: string,
-  decodeThreads: number,
-  prefillThreads: number
-) => Promise<NativeFunAsrInitResult>;
-
-export const recognizeFunAsrStreamAsync: (
-  handle: number,
-  samples: Float32Array,
-  lockedLang: string,
-  hotwordsCsv: string,
-  useItn: boolean,
-  onToken?: (piece: string) => void
-) => Promise<NativeFunAsrResult>;
-
-export const releaseFunAsr: (handle: number) => void;
 
 export const initSpeakerAsync: (
   modelPath: string,

@@ -516,7 +516,6 @@ export class TranscriptAssembler {
       capturedAtMs: capturedAtMs,
       asrMs: asrMs,
       speakerMs: speakerMs,
-      basePrevTranslation: basePrevTranslation,
     };
   }
 }

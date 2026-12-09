@@ -1,7 +1,6 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   SileroVadConfig,
-  SpeechSegment as VadSpeechSegment,
   TenVadConfig,
   Vad,
   VadConfig,
@@ -22,26 +21,17 @@ export interface WatchdogTickResult {
   voiceEnded?: boolean;
 }
 
-export interface FallbackVadSegment {
-  audio: Float32Array;
-  cause: SegmentCause;
-}
-
 /**
- * 轻量看门狗 VAD + 10s 滚动缓冲触发器：
- * - 当神经分割器就绪时：维护最长 10s 活跃音频缓冲，尾静音/满 10s 停顿谷底切/3.5s+ 周期抢检返回待分割缓冲；
- * - 当神经分割器未下载时：退化为 Silero-VAD v5 整句弹出（未下载模型时再回退能量检测）。
+ * 逐帧 Silero-VAD（否则回退能量检测）；输出实时 PCM 和自然停顿信号。
+ * 10 秒缓冲只用于触发说话人观察，不结束 ASR 会话。
  */
 export class VadWatchdog {
-  private vad: Vad | null = null;
   private watchdogVad: Vad | null = null;
   private modelManager: OfflineModelManager | null = null;
   private preset: VadSegmentationConfig = findVadSegmentationConfig('BALANCED');
-  private backendLabel: string = '能量检测兜底';
 
   private ringChunks: Float32Array[] = [];
   private ringSamples: number = 0;
-  private windowGeneration: number = 0;
   private acceptedSamples: number = 0;
   private inSpeech: boolean = false;
   private silenceSamples: number = 0;
@@ -49,16 +39,8 @@ export class VadWatchdog {
   private preRollChunks: Float32Array[] = [];
   private preRollSamples: number = 0;
 
-  windowVersion(): number {
-    return this.windowGeneration;
-  }
-
-  windowHead(): number {
+  private windowHead(): number {
     return this.acceptedSamples - this.ringSamples;
-  }
-
-  getBackendLabel(): string {
-    return this.backendLabel;
   }
 
   setPreset(preset: VadSegmentationConfig): void {
@@ -70,30 +52,10 @@ export class VadWatchdog {
 
   init(modelManager: OfflineModelManager): void {
     this.modelManager = modelManager;
-    this.vad = null;
     this.watchdogVad = null;
     if (modelManager.isKindReady('SILERO_VAD')) {
       try {
         const modelPath: string = modelManager.filePath('silero-vad-v5/silero_vad.onnx');
-        const silero: SileroVadConfig = new SileroVadConfig(
-          modelPath,
-          this.preset.threshold,
-          this.preset.minSpeechSec,
-          this.preset.minSilenceSec,
-          512,
-          this.preset.maxSpeechSec
-        );
-        const ten: TenVadConfig = new TenVadConfig(
-          '',
-          0.5,
-          this.preset.minSpeechSec,
-          this.preset.minSilenceSec,
-          256,
-          this.preset.maxSpeechSec
-        );
-        const cfg: VadConfig = new VadConfig(silero, ten, SAMPLE_RATE, false, 1, 'cpu');
-        this.vad = new Vad(cfg, 60);
-
         const wdSilero: SileroVadConfig = new SileroVadConfig(
           modelPath,
           this.preset.threshold,
@@ -112,37 +74,12 @@ export class VadWatchdog {
         );
         const wdCfg: VadConfig = new VadConfig(wdSilero, wdTen, SAMPLE_RATE, false, 1, 'cpu');
         this.watchdogVad = new Vad(wdCfg, 60);
-        this.backendLabel = `Silero-VAD v5 (${Math.round(this.preset.minSilenceSec * 1000)}ms)`;
         return;
       } catch (err) {
-        this.vad = null;
         this.watchdogVad = null;
         hilog.warn(DOMAIN, TAG, 'Silero-VAD init failed: %{public}s', JSON.stringify(err));
       }
     }
-    this.backendLabel = '能量检测兜底';
-  }
-
-  popFallbackVadSegments(frame: Float32Array): FallbackVadSegment[] {
-    const out: FallbackVadSegment[] = [];
-    if (this.vad !== null) {
-      this.vad.acceptWaveform(frame);
-      while (!this.vad.isEmpty()) {
-        const seg: VadSpeechSegment = this.vad.front(false);
-        this.vad.pop();
-        if (seg.samples.length > 0) {
-          const copy: Float32Array = new Float32Array(seg.samples.length);
-          copy.set(seg.samples);
-          out.push({ audio: copy, cause: 'silence' });
-        }
-      }
-      return out;
-    }
-    const tick: WatchdogTickResult = this.acceptWatchdogFrame(frame, false);
-    if (tick.flushAudio !== null) {
-      out.push({ audio: tick.flushAudio, cause: tick.flushCause ?? 'silence' });
-    }
-    return out;
   }
 
   minimumSpeechSamples(): number {
@@ -203,7 +140,6 @@ export class VadWatchdog {
       if (cutPos > 0 && cutPos < full.length) {
         const flushAudio: Float32Array = full.slice(0, cutPos);
         const remain: Float32Array = full.slice(cutPos);
-        this.windowGeneration++;
         this.ringChunks = [remain];
         this.ringSamples = remain.length;
         this.inSpeech = true;
@@ -229,54 +165,7 @@ export class VadWatchdog {
     return { flushAudio: null, probeAudio: null };
   }
 
-  consumePrefix(cutSample: number): void {
-    if (cutSample <= 0 || this.ringSamples === 0) {
-      return;
-    }
-    if (cutSample >= this.ringSamples) {
-      this.clearRing();
-      return;
-    }
-    const full: Float32Array = this.flattenRing();
-    const remain: Float32Array = new Float32Array(full.length - cutSample);
-    remain.set(full.subarray(cutSample));
-    this.windowGeneration++;
-    this.ringChunks = [remain];
-    this.ringSamples = remain.length;
-    this.sinceLastProbeSamples = 0;
-    this.silenceSamples = 0;
-  }
-
-  drainPauseTail(neural: boolean): Float32Array[] {
-    const tails: Float32Array[] = [];
-    try {
-      if (!neural && this.vad !== null) {
-        this.vad.flush();
-        while (!this.vad.isEmpty()) {
-          const seg: VadSpeechSegment = this.vad.front(false);
-          if (seg.samples.length > 0) {
-            tails.push(new Float32Array(seg.samples));
-          }
-          this.vad.pop();
-        }
-      } else if (this.inSpeech && this.ringSamples >= Math.round(this.preset.minSpeechSec * SAMPLE_RATE)) {
-        tails.push(this.flattenRing());
-      }
-    } finally {
-      this.reset();
-    }
-    return tails;
-  }
-
   reset(): void {
-    if (this.vad !== null) {
-      try {
-        this.vad.reset();
-        this.vad.clear();
-      } catch (_e) {
-        // ignore
-      }
-    }
     if (this.watchdogVad !== null) {
       try {
         this.watchdogVad.reset();
@@ -394,7 +283,6 @@ export class VadWatchdog {
   }
 
   private clearRing(): void {
-    this.windowGeneration++;
     this.ringChunks = [];
     this.ringSamples = 0;
     this.inSpeech = false;

@@ -14,7 +14,7 @@
 namespace offline_ai {
 
 // Dynamic dlopen runner for Huawei CANN Kit (.omc) on Kirin 9030 NPU via NNRt C API
-// (libneural_network_core.so + optional libhiai_foundation.so for dynamic_dims caching).
+// Uses libneural_network_core.so for fixed-shape CAM++.
 // Loads cleanly on both Kirin 9030 Pro (arm64-v8a) and x86_64 emulator without link-time failure.
 class NnrtOmcRunner {
 public:
@@ -66,7 +66,6 @@ public:
         const std::string& omc_path,
         const std::string& cache_dir,
         int perf_mode,
-        bool enable_dynamic_shape,
         std::string& err
     ) {
         release();
@@ -110,12 +109,6 @@ public:
             (void)fns.enable_fp16(comp, true);
         }
 
-        if (enable_dynamic_shape && fns.hiai_set_dyn_status && fns.hiai_set_dyn_max_cache && fns.hiai_set_dyn_cache_mode) {
-            (void)fns.hiai_set_dyn_status(comp, 1 /* HIAI_DYNAMIC_SHAPE_ENABLED */);
-            (void)fns.hiai_set_dyn_max_cache(comp, 4);
-            (void)fns.hiai_set_dyn_cache_mode(comp, 0 /* HIAI_DYNAMIC_SHAPE_CACHE_BUILDED_MODEL */);
-        }
-
         rc = fns.build_comp(comp);
         if (rc != OH_NN_SUCCESS) {
             fns.destroy_comp(&comp);
@@ -142,86 +135,6 @@ public:
 
     const std::string& device_name() const { return device_name_; }
     bool is_ready() const { return executor_ != nullptr; }
-
-    bool run_encoder_adaptor(
-        const float* padded_lfr,
-        int t_bucket,
-        int t_valid,
-        std::vector<float>& out_embd,
-        int& out_t,
-        int& out_d,
-        std::string& err
-    ) const {
-        const auto& fns = api();
-        if (!executor_ || !fns.ready || !padded_lfr || t_bucket <= 0) {
-            err = "NNRt OMC encoder_adaptor not ready";
-            return false;
-        }
-
-        std::vector<NN_TensorDesc*> in_descs(input_count_, nullptr);
-        std::vector<NN_Tensor*> in_tensors(input_count_, nullptr);
-        std::vector<NN_TensorDesc*> out_descs(output_count_, nullptr);
-        std::vector<NN_Tensor*> out_tensors(output_count_, nullptr);
-
-        auto cleanup = [&]() {
-            for (auto*& t : in_tensors) if (t) fns.destroy_tensor(&t);
-            for (auto*& d : in_descs) if (d) fns.destroy_tensor_desc(&d);
-            for (auto*& t : out_tensors) if (t) fns.destroy_tensor(&t);
-            for (auto*& d : out_descs) if (d) fns.destroy_tensor_desc(&d);
-        };
-
-        in_descs[0] = fns.create_in_desc(executor_, 0);
-        if (!in_descs[0]) { cleanup(); err = "CreateInputTensorDesc(0) failed"; return false; }
-        const int32_t sp_shape[3] = {1, t_bucket, 560};
-        (void)fns.desc_set_shape(in_descs[0], sp_shape, 3);
-        in_tensors[0] = fns.create_tensor(device_id_, in_descs[0]);
-        if (!in_tensors[0]) { cleanup(); err = "OH_NNTensor_Create(in0) failed"; return false; }
-        void* in0_ptr = fns.tensor_get_data(in_tensors[0]);
-        const size_t sp_bytes = static_cast<size_t>(t_bucket) * 560 * sizeof(float);
-        if (!in0_ptr) { cleanup(); err = "OH_NNTensor_GetDataBuffer(in0) null"; return false; }
-        std::memcpy(in0_ptr, padded_lfr, sp_bytes);
-
-        if (input_count_ >= 2) {
-            in_descs[1] = fns.create_in_desc(executor_, 1);
-            if (!in_descs[1]) { cleanup(); err = "CreateInputTensorDesc(1) failed"; return false; }
-            const int32_t len_shape[1] = {1};
-            (void)fns.desc_set_shape(in_descs[1], len_shape, 1);
-            in_tensors[1] = fns.create_tensor(device_id_, in_descs[1]);
-            if (!in_tensors[1]) { cleanup(); err = "OH_NNTensor_Create(in1) failed"; return false; }
-            int32_t* len_ptr = static_cast<int32_t*>(fns.tensor_get_data(in_tensors[1]));
-            if (len_ptr) len_ptr[0] = std::max(1, std::min(t_bucket, t_valid));
-        }
-
-        out_descs[0] = fns.create_out_desc(executor_, 0);
-        if (!out_descs[0]) { cleanup(); err = "CreateOutputTensorDesc(0) failed"; return false; }
-        const int32_t out_shape_hint[3] = {1, t_bucket, 1024};
-        (void)fns.desc_set_shape(out_descs[0], out_shape_hint, 3);
-        out_tensors[0] = fns.create_tensor(device_id_, out_descs[0]);
-        if (!out_tensors[0]) { cleanup(); err = "OH_NNTensor_Create(out0) failed"; return false; }
-
-        OH_NN_ReturnCode rc = fns.run_sync(
-            executor_, in_tensors.data(), in_tensors.size(), out_tensors.data(), out_tensors.size()
-        );
-        if (rc != OH_NN_SUCCESS) {
-            cleanup();
-            err = "OH_NNExecutor_RunSync(encoder_adaptor) failed (rc=" + std::to_string(rc) + ")";
-            return false;
-        }
-
-        const float* out_ptr = static_cast<const float*>(fns.tensor_get_data(out_tensors[0]));
-        size_t out_bytes = 0;
-        (void)fns.tensor_get_size(out_tensors[0], &out_bytes);
-        if (!out_ptr || out_bytes < static_cast<size_t>(t_bucket) * 1024 * sizeof(float)) {
-            cleanup();
-            err = "Unexpected OMC encoder_adaptor output buffer size";
-            return false;
-        }
-        out_t = t_bucket;
-        out_d = 1024;
-        out_embd.assign(out_ptr, out_ptr + static_cast<size_t>(t_bucket) * 1024);
-        cleanup();
-        return true;
-    }
 
     bool run_campp_fixed3s(
         const float* fbank_298x80,
@@ -296,7 +209,6 @@ private:
     struct NnrtApiTable {
         bool ready = false;
         void* core_lib = nullptr;
-        void* hiai_lib = nullptr;
 
         OH_NN_ReturnCode (*get_all_devices)(const size_t**, uint32_t*) = nullptr;
         OH_NN_ReturnCode (*get_device_name)(size_t, const char**) = nullptr;
@@ -327,9 +239,6 @@ private:
 
         OH_NN_ReturnCode (*run_sync)(OH_NNExecutor*, NN_Tensor*[], size_t, NN_Tensor*[], size_t) = nullptr;
 
-        OH_NN_ReturnCode (*hiai_set_dyn_status)(OH_NNCompilation*, int) = nullptr;
-        OH_NN_ReturnCode (*hiai_set_dyn_max_cache)(OH_NNCompilation*, size_t) = nullptr;
-        OH_NN_ReturnCode (*hiai_set_dyn_cache_mode)(OH_NNCompilation*, int) = nullptr;
     };
 
     static const NnrtApiTable& api() {
@@ -373,15 +282,6 @@ private:
                         tbl.create_tensor && tbl.tensor_get_data && tbl.tensor_get_size && tbl.destroy_tensor &&
                         tbl.run_sync;
 
-            tbl.hiai_lib = dlopen("libhiai_foundation.so", RTLD_LAZY);
-            if (tbl.hiai_lib) {
-                tbl.hiai_set_dyn_status = reinterpret_cast<decltype(tbl.hiai_set_dyn_status)>(
-                    dlsym(tbl.hiai_lib, "HMS_HiAIOptions_SetDynamicShapeStatus"));
-                tbl.hiai_set_dyn_max_cache = reinterpret_cast<decltype(tbl.hiai_set_dyn_max_cache)>(
-                    dlsym(tbl.hiai_lib, "HMS_HiAIOptions_SetDynamicShapeMaxCache"));
-                tbl.hiai_set_dyn_cache_mode = reinterpret_cast<decltype(tbl.hiai_set_dyn_cache_mode)>(
-                    dlsym(tbl.hiai_lib, "HMS_HiAIOptions_SetDynamicShapeCacheMode"));
-            }
             return tbl;
         }();
         return t;

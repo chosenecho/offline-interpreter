@@ -37,7 +37,7 @@ bool CamppEngine::init(
 
     if (use_npu) {
         ensure_dir_exists(cache_dir);
-        if (!omc_.init_omc(model_path, cache_dir, 3 /* PERFORMANCE_HIGH */, false, err)) {
+        if (!omc_.init_omc(model_path, cache_dir, 3 /* PERFORMANCE_HIGH */, err)) {
             return false;
         }
         is_npu_ = true;

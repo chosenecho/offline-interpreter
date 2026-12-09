@@ -57,9 +57,6 @@ export interface Transcript {
   langBasis: LanguageBasis;
   backend: string;
   asrMs: number;
-  encoderMs?: number;
-  decodeMs?: number;
-  genTokens?: number;
   notice?: string;
 }
 
@@ -109,7 +106,6 @@ export interface Utterance {
   capturedAtMs: number;
   asrMs: number;
   speakerMs: number;
-  basePrevTranslation: string;
 }
 
 export interface TranslationChunk {

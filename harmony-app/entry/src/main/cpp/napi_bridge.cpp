@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "campp_engine.h"
-#include "funasr_engine.h"
 #include "qwen3_asr_engine.h"
 #include "segmenter_engine.h"
 #include "translator_engine.h"
@@ -49,7 +48,6 @@ private:
 };
 
 HandleRegistry<offline_ai::LocalSegmenterEngine> g_segmenters;
-HandleRegistry<offline_ai::FunAsrEngine> g_funasrs;
 HandleRegistry<offline_ai::CamppEngine> g_speakers;
 HandleRegistry<offline_ai::TranslatorEngine> g_translators;
 
@@ -319,97 +317,7 @@ napi_value ReleaseSegmenter(napi_env env, napi_callback_info info) {
     return release_handle_impl(env, info, [](int64_t id) { g_segmenters.erase(id); });
 }
 
-// --- 2. Fun-ASR-MLT-Nano ---
-
-napi_value InitFunAsrAsync(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4] = {nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    const std::string enc_path = argc >= 1 ? read_str(env, args[0]) : "";
-    const std::string llm_path = argc >= 2 ? read_str(env, args[1]) : "";
-    int32_t dec_t = 4;
-    int32_t pf_t = 4;
-    if (argc >= 3) napi_get_value_int32(env, args[2], &dec_t);
-    if (argc >= 4) napi_get_value_int32(env, args[3], &pf_t);
-
-    struct Out { int64_t handle = 0; std::string enc; std::string llm; std::string err; };
-    return queue_async<Out>(
-        env, "InitFunAsr", nullptr,
-        [enc_path, llm_path, dec_t, pf_t](napi_threadsafe_function) -> Out {
-            Out o;
-            auto eng = std::make_shared<offline_ai::FunAsrEngine>();
-            if (eng->init(enc_path, llm_path, dec_t, pf_t, o.err)) {
-                o.enc = eng->encoder_backend();
-                o.llm = eng->llm_backend();
-                o.handle = g_funasrs.insert(std::move(eng));
-            }
-            return o;
-        },
-        [](napi_env e, const Out& o) -> napi_value {
-            napi_value obj = nullptr;
-            napi_create_object(e, &obj);
-            set_i64(e, obj, "handle", o.handle);
-            set_str(e, obj, "encoderBackend", o.enc);
-            set_str(e, obj, "llmBackend", o.llm);
-            set_str(e, obj, "errorMessage", o.err);
-            return obj;
-        }
-    );
-}
-
-napi_value RecognizeFunAsrStreamAsync(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value args[6] = {nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    int64_t handle = 0;
-    std::vector<float> samples;
-    std::string locked_lang;
-    std::string hotwords;
-    bool use_itn = true;
-    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
-    if (argc >= 2) read_typedarray<float>(env, args[1], napi_float32_array, samples);
-    if (argc >= 3) locked_lang = read_str(env, args[2]);
-    if (argc >= 4) hotwords = read_str(env, args[3]);
-    if (argc >= 5) napi_get_value_bool(env, args[4], &use_itn);
-    napi_threadsafe_function tsfn = argc >= 6 ? make_optional_token_tsfn(env, args[5], "FunAsrToken") : nullptr;
-
-    return queue_async<offline_ai::FunAsrResult>(
-        env, "RecognizeFunAsr", tsfn,
-        [handle, samples = std::move(samples), locked_lang, hotwords, use_itn](napi_threadsafe_function cb) {
-            auto eng = g_funasrs.get(handle);
-            if (!eng) {
-                offline_ai::FunAsrResult r;
-                r.error = "Invalid Fun-ASR handle";
-                return r;
-            }
-            std::function<void(const std::string&)> on_tok;
-            if (cb) {
-                on_tok = [cb](const std::string& chunk) {
-                    napi_call_threadsafe_function(cb, new std::string(chunk), napi_tsfn_nonblocking);
-                };
-            }
-            return eng->recognize(samples.data(), samples.size(), locked_lang, hotwords, use_itn, on_tok);
-        },
-        [](napi_env e, const offline_ai::FunAsrResult& r) -> napi_value {
-            napi_value obj = nullptr;
-            napi_create_object(e, &obj);
-            set_str(e, obj, "text", r.text);
-            set_i64(e, obj, "encoderMs", r.encoder_ms);
-            set_i64(e, obj, "decodeMs", r.decode_ms);
-            set_i64(e, obj, "genTokens", r.gen_tokens);
-            set_i64(e, obj, "latencyMs", r.latency_ms);
-            set_str(e, obj, "backend", r.backend);
-            set_str(e, obj, "errorMessage", r.error);
-            return obj;
-        }
-    );
-}
-
-napi_value ReleaseFunAsr(napi_env env, napi_callback_info info) {
-    return release_handle_impl(env, info, [](int64_t id) { g_funasrs.erase(id); });
-}
-
-// --- 3. CAM++ Masked Speaker Engine ---
+// --- 2. CAM++ Masked Speaker Engine ---
 
 napi_value InitSpeakerAsync(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -492,7 +400,7 @@ napi_value ReleaseSpeaker(napi_env env, napi_callback_info info) {
     return release_handle_impl(env, info, [](int64_t id) { g_speakers.erase(id); });
 }
 
-// --- 4. Hy-MT3 Translator ---
+// --- 3. Hy-MT3 Translator ---
 
 napi_value InitTranslatorAsync(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -769,9 +677,6 @@ napi_value InitModule(napi_env env, napi_value exports) {
         {"initSegmenterAsync", nullptr, InitSegmenterAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"segmentTurnsAsync", nullptr, SegmentTurnsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseSegmenter", nullptr, ReleaseSegmenter, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"initFunAsrAsync", nullptr, InitFunAsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"recognizeFunAsrStreamAsync", nullptr, RecognizeFunAsrStreamAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"releaseFunAsr", nullptr, ReleaseFunAsr, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"initSpeakerAsync", nullptr, InitSpeakerAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"extractSpeakerMaskedAsync", nullptr, ExtractSpeakerMaskedAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseSpeaker", nullptr, ReleaseSpeaker, nullptr, nullptr, nullptr, napi_default, nullptr},
