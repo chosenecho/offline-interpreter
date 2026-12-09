@@ -12,8 +12,14 @@ const TAG: string = 'NeuralSegmenter';
 const SAMPLE_RATE: number = 16000;
 const MIN_TURN_SAMPLES: number = 6400;  // 0.40 s @ 16 kHz
 
+export interface PositionedTurn extends LocalTurnSegmentItem {
+  // A missing offset is meaningful only for a test double that returns the whole input unchanged.
+  offsetSamples?: number;
+  localSpeaker?: number;
+}
+
 export interface SegmenterOutput {
-  turns: LocalTurnSegmentItem[];
+  turns: PositionedTurn[];
   cutSample: number;
 }
 
@@ -80,7 +86,7 @@ export class NeuralSegmenter implements NeuralSegmenterLike {
         return null;
       }
       const nowMs: number = Date.now();
-      const out: LocalTurnSegmentItem[] = [];
+      const out: PositionedTurn[] = [];
       for (let i = 0; i < res.turns.length; i++) {
         const t: NativeLocalTurnSegment = res.turns[i];
         const s: number = Math.max(0, Math.min(samples.length, t.startSample));
@@ -92,6 +98,8 @@ export class NeuralSegmenter implements NeuralSegmenterLike {
         slice.set(samples.subarray(s, e));
         out.push({
           samples: slice,
+          offsetSamples: s,
+          localSpeaker: t.localSpeaker,
           cleanMask: t.cleanMask,
           frameHopSamples: t.frameHopSamples,
           cleanDurationSec: t.cleanDurationSec,

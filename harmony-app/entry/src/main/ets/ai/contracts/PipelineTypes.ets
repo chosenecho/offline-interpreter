@@ -7,7 +7,7 @@ import {
 
 export type SegmentCause = 'silence' | 'speakerSwitch' | 'maxLength' | 'pause';
 
-export type LanguageBasis = 'manual' | 'script' | 'tentative' | 'unknown';
+export type LanguageBasis = 'manual' | 'model' | 'script' | 'tentative' | 'unknown';
 
 export interface RunIdentity {
   sessionId: string;
@@ -21,7 +21,20 @@ export interface RunStamp {
   playback: number;
 }
 
+/** Absolute 16 kHz coordinates, scoped to the run/records/capture generation. */
+export interface AsrAudioRange {
+  startSample: number;
+  endSample: number;
+  streamId: number;
+}
+
+export interface LiveSpeechSink {
+  append: (id: number, stamp: RunStamp, startSample: number, samples: Float32Array) => void;
+  discard: (id: number) => void;
+}
+
 export interface SpeechSegment {
+  asrRange?: AsrAudioRange;
   segmentId: number;
   stamp: RunStamp;
   startMs: number;

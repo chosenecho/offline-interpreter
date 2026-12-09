@@ -276,7 +276,7 @@ export class InterpreterAppStore {
         onBackpressureChanged: (warning: boolean): void => {
           this.backpressureWarning = warning;
           if (warning) {
-            this.showTransientNotice('发言密集，已自动跳过积压以保持实时', 'warn');
+            this.showTransientNotice('语音较密，字幕可能稍有延迟', 'warn');
           }
         },
         onAudioLevelChanged: (level: number): void => {
@@ -331,7 +331,7 @@ export class InterpreterAppStore {
 
   private syncModelProgress(): void {
     // File presence guides download UI; start still checks actual native handles.
-    this.interpretationModelsInstalled = this.modelManager.isKindReady('FUN_ASR_MLT_NANO') &&
+    this.interpretationModelsInstalled = this.modelManager.isKindReady('QWEN3_ASR') &&
       this.modelManager.isKindReady('HY_MT3_TRANSLATOR');
     this.requiredModelsReady = this.modelManager.areRequiredModelsReady();
     this.totalRequiredMb = this.modelManager.totalRequiredMb();
@@ -1029,11 +1029,15 @@ export class InterpreterAppStore {
     }
   }
 
-  private deriveSessionTitle(): string {
+  private committedSessionSubtitles(): SubtitleRecord[] {
+    return this.pipeline?.getCommittedSubtitles() ?? this.subtitles;
+  }
+
+  private deriveSessionTitle(committed: SubtitleRecord[]): string {
     if (this.hasCustomSessionTitle && this.currentSessionTitle.trim().length > 0) {
       return this.currentSessionTitle.trim();
     }
-    return deriveSmartSessionTitle(this.subtitles, this.currentSessionCreatedAtMs);
+    return deriveSmartSessionTitle(committed, this.currentSessionCreatedAtMs);
   }
 
   private cancelScheduledPersist(): void {
@@ -1066,14 +1070,18 @@ export class InterpreterAppStore {
 
   private persistSessionIfCurrent(owner: string): boolean {
     if (this.suppressPersist || owner.length === 0 || owner !== this.currentSessionId ||
-      this.deleting.has(owner) || this.subtitles.length === 0) {
+      this.deleting.has(owner)) {
       return true;
     }
-    const title: string = this.deriveSessionTitle();
+    const committed: SubtitleRecord[] = this.committedSessionSubtitles();
+    if (committed.length === 0) {
+      return true;
+    }
+    const title: string = this.deriveSessionTitle(committed);
     try {
       this.sessionStorage.saveSession(
         owner, title, this.currentSessionCreatedAtMs, this.targetLang.code,
-        this.subtitles, this.speakerProfiles, this.sessionElapsedSec
+        committed, this.speakerProfiles, this.sessionElapsedSec
       );
       this.currentSessionTitle = title;
       this.sessions = this.sessionStorage.listSessions();
@@ -1141,7 +1149,7 @@ export class InterpreterAppStore {
     if (clean.length === 0 || this.deleting.has(sessionId)) {
       return false;
     }
-    if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
+    if (sessionId === this.currentSessionId && this.committedSessionSubtitles().length > 0) {
       const previous: string = this.currentSessionTitle;
       const wasCustom: boolean = this.hasCustomSessionTitle;
       this.currentSessionTitle = clean;
@@ -1211,10 +1219,14 @@ export class InterpreterAppStore {
   }
 
   getSessionPayloadForExport(sessionId: string): StoredSessionPayload | null {
-    if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
+    if (sessionId !== this.currentSessionId) {
+      return this.sessionStorage.loadSession(sessionId);
+    }
+    const committed: SubtitleRecord[] = this.committedSessionSubtitles();
+    if (committed.length > 0) {
       const storedSubs: StoredSubtitleItem[] = [];
-      for (let i = 0; i < this.subtitles.length; i++) {
-        const s: SubtitleRecord = this.subtitles[i];
+      for (let i = 0; i < committed.length; i++) {
+        const s: SubtitleRecord = committed[i];
         storedSubs.push({
           id: s.id,
           role: s.role,
@@ -1228,7 +1240,7 @@ export class InterpreterAppStore {
       return {
         meta: {
           id: this.currentSessionId,
-          title: this.deriveSessionTitle(),
+          title: this.deriveSessionTitle(committed),
           createdAtMs: this.currentSessionCreatedAtMs,
           updatedAtMs: Date.now(),
           targetLangCode: this.targetLang.code,

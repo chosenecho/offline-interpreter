@@ -14,6 +14,7 @@
 
 #include "campp_engine.h"
 #include "funasr_engine.h"
+#include "qwen3_asr_engine.h"
 #include "segmenter_engine.h"
 #include "translator_engine.h"
 
@@ -580,8 +581,191 @@ napi_value ReleaseTranslator(napi_env env, napi_callback_info info) {
     return release_handle_impl(env, info, [](int64_t id) { g_translators.erase(id); });
 }
 
+// Qwen3-ASR: reserve each JS operation before dispatch. Distinct sessions can queue
+// independently; two writes to the same cumulative stream must never race/reorder.
+using QEngine = offline_ai::QwenAsrEngine;
+using QSession = offline_ai::QwenAsrSession;
+using QResult = offline_ai::QwenAsrResult;
+HandleRegistry<QEngine> g_qwen_engines;
+HandleRegistry<QSession> g_qwen_sessions;
+
+napi_value qwen_result(napi_env env,const QResult& result) {
+    napi_value obj = nullptr;
+    napi_create_object(env,&obj);
+    set_str(env,obj,"text",result.text);
+    set_str(env,obj,"language",result.language);
+    set_str(env,obj,"errorMessage",result.error);
+    return obj;
+}
+
+void reject_qwen(napi_env env,napi_deferred target,const std::string& message) {
+    napi_value text = nullptr, error = nullptr;
+    napi_create_string_utf8(env,message.data(),message.size(),&text);
+    napi_create_error(env,nullptr,text,&error);
+    napi_reject_deferred(env,target,error);
+}
+
+template<class Result>
+napi_value qwen_async(napi_env env,const char* name,std::shared_ptr<QSession> reserved,
+                      std::function<Result()> run,std::function<napi_value(napi_env,const Result&)> convert) {
+    struct Job {
+        std::shared_ptr<QSession> reserved;
+        std::function<Result()> run;
+        std::function<napi_value(napi_env,const Result&)> convert;
+        napi_deferred deferred = nullptr;
+        napi_async_work work = nullptr;
+        Result result{};
+        std::string error;
+        void unlock() { if (reserved) { reserved->unreserve(); reserved.reset(); } }
+        ~Job() { unlock(); }
+    };
+    auto job = std::make_unique<Job>();
+    job->reserved = std::move(reserved);
+    job->run = std::move(run);
+    job->convert = std::move(convert);
+    napi_value promise = nullptr, resource = nullptr;
+    if (napi_create_promise(env,&job->deferred,&promise) != napi_ok) {
+        napi_throw_error(env,nullptr,"Cannot create Qwen3-ASR promise");
+        return nullptr;
+    }
+    auto exec = [](napi_env,void* data) {
+        auto* j = static_cast<Job*>(data);
+        try { j->result = j->run(); }
+        catch (const std::exception& e) { j->error = e.what(); }
+        catch (...) { j->error = "Unhandled Qwen3-ASR native failure"; }
+    };
+    auto done = [](napi_env e,napi_status status,void* data) {
+        std::unique_ptr<Job> j(static_cast<Job*>(data));
+        j->unlock();
+        if (status != napi_ok) reject_qwen(e,j->deferred,"Qwen3-ASR work cancelled");
+        else if (!j->error.empty()) reject_qwen(e,j->deferred,j->error);
+        else {
+            try { napi_resolve_deferred(e,j->deferred,j->convert(e,j->result)); }
+            catch (const std::exception& ex) { reject_qwen(e,j->deferred,ex.what()); }
+        }
+        napi_delete_async_work(e,j->work);
+    };
+    if (napi_create_string_utf8(env,name,NAPI_AUTO_LENGTH,&resource) != napi_ok ||
+        napi_create_async_work(env,nullptr,resource,exec,done,job.get(),&job->work) != napi_ok ||
+        napi_queue_async_work(env,job->work) != napi_ok) {
+        if (job->work) napi_delete_async_work(env,job->work);
+        reject_qwen(env,job->deferred,"Cannot schedule Qwen3-ASR work");
+        return promise;
+    }
+    job.release();
+    return promise;
+}
+
+napi_value InitQwen3AsrAsync(napi_env env,napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    std::string model = argc >= 1 ? read_str(env,args[0]) : "";
+    std::string projector = argc >= 2 ? read_str(env,args[1]) : "";
+    struct Loaded { std::shared_ptr<QEngine> engine; std::string error; };
+    return qwen_async<Loaded>(env,"InitQwen3Asr",nullptr,[model,projector]() {
+        Loaded o;
+        o.engine = QEngine::load(model,projector,o.error);
+        return o;
+    },[](napi_env e,const Loaded& r) {
+        napi_value obj = nullptr;
+        napi_create_object(e,&obj);
+        set_i64(e,obj,"handle",r.engine ? g_qwen_engines.insert(r.engine) : 0);
+        set_str(e,obj,"errorMessage",r.error);
+        return obj;
+    });
+}
+napi_value StartQwen3AsrSession(napi_env env,napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3]{};
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    int64_t engine = 0, id = 0;
+    if (argc == 3 && napi_get_value_int64(env,args[0],&engine) == napi_ok) {
+        auto session = QSession::start(g_qwen_engines.get(engine),read_str(env,args[1]),read_str(env,args[2]));
+        if (session) id = g_qwen_sessions.insert(std::move(session));
+    }
+    napi_value result = nullptr;
+    napi_create_int64(env,id,&result);
+    return result;
+}
+bool read_qwen_audio(napi_env env,napi_value input,std::vector<float>& dst) {
+    napi_typedarray_type type;
+    void* data = nullptr;
+    size_t reported = 0, offset = 0, bytes = 0;
+    napi_value buffer = nullptr, length = nullptr;
+    uint32_t count = 0;
+    void* base = nullptr;
+    // Use the JS element count, not OHOS's ABI-dependent typedarray length. Respect subarray offset.
+    if (napi_get_typedarray_info(env,input,&type,&reported,&data,&buffer,&offset) != napi_ok ||
+        type != napi_float32_array || napi_get_named_property(env,input,"length",&length) != napi_ok ||
+        napi_get_value_uint32(env,length,&count) != napi_ok ||
+        napi_get_arraybuffer_info(env,buffer,&base,&bytes) != napi_ok || offset > bytes ||
+        count > (bytes-offset)/sizeof(float) || (count && !data)) return false;
+    if (count) {
+        const float* ptr = static_cast<const float*>(data);
+        dst.assign(ptr,ptr+count);
+    }
+    return true;
+}
+napi_value FeedQwen3AsrAsync(napi_env env,napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env,args[0],&handle);
+    auto session = g_qwen_sessions.get(handle);
+    std::string err;
+    std::vector<float> pcm;
+    if (!session) err = "Invalid Qwen3-ASR session handle";
+    else if (argc != 2 || !read_qwen_audio(env,args[1],pcm)) err = "Qwen3-ASR feed requires a mono Float32Array";
+    else if (!session->reserve()) err = "Qwen3-ASR feed/finish already in progress";
+    using Results = std::vector<QResult>;
+    return qwen_async<Results>(env,"FeedQwen3Asr",err.empty() ? session : nullptr,
+        [session,pcm=std::move(pcm),err]() {
+            return err.empty() ? session->feed(pcm) : Results{{{}, {}, err}};
+        },[](napi_env e,const Results& r) {
+            napi_value list = nullptr;
+            napi_create_array_with_length(e,r.size(),&list);
+            for (uint32_t i = 0; i < r.size(); ++i) napi_set_element(e,list,i,qwen_result(e,r[i]));
+            return list;
+        });
+}
+napi_value FinishQwen3AsrAsync(napi_env env,napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env,info,&argc,&arg,nullptr,nullptr);
+    int64_t handle = 0;
+    if (argc == 1) napi_get_value_int64(env,arg,&handle);
+    auto session = g_qwen_sessions.get(handle);
+    std::string err;
+    if (!session) err = "Invalid Qwen3-ASR session handle";
+    else if (!session->reserve()) err = "Qwen3-ASR feed/finish already in progress";
+    return qwen_async<QResult>(env,"FinishQwen3Asr",err.empty() ? session : nullptr,
+        [session,err]() { return err.empty() ? session->finish() : QResult{{}, {}, err}; },qwen_result);
+}
+napi_value ReleaseQwen3AsrSession(napi_env env,napi_callback_info info) {
+    return release_handle_impl(env,info,[](int64_t id) {
+        auto s = g_qwen_sessions.get(id);
+        if (s) s->cancel();
+        g_qwen_sessions.erase(id);
+    });
+}
+napi_value ReleaseQwen3Asr(napi_env env,napi_callback_info info) {
+    return release_handle_impl(env,info,[](int64_t id) {
+        auto e = g_qwen_engines.get(id);
+        if (e) e->cancel();
+        g_qwen_engines.erase(id);
+    });
+}
+
 napi_value InitModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
+        {"initQwen3AsrAsync", nullptr, InitQwen3AsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startQwen3AsrSession", nullptr, StartQwen3AsrSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"feedQwen3AsrAsync", nullptr, FeedQwen3AsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"finishQwen3AsrAsync", nullptr, FinishQwen3AsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"releaseQwen3AsrSession", nullptr, ReleaseQwen3AsrSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"releaseQwen3Asr", nullptr, ReleaseQwen3Asr, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"initSegmenterAsync", nullptr, InitSegmenterAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"segmentTurnsAsync", nullptr, SegmentTurnsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseSegmenter", nullptr, ReleaseSegmenter, nullptr, nullptr, nullptr, napi_default, nullptr},

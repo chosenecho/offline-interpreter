@@ -63,6 +63,8 @@ export class TranscriptAssembler {
   private readonly onFlushHeld?: (utterance: Utterance) => void;
 
   private subtitles: SubtitleRecord[] = [];
+  // Never cluster, merge, translate or persist a provisional speaker hypothesis.
+  private drafts: SubtitleRecord[] = [];
   private idCounter: number = 1;
   private utteranceCounter: number = 1;
   private lastTurnEndMs: number = 0;
@@ -122,8 +124,10 @@ export class TranscriptAssembler {
   }
 
   getSubtitles(): SubtitleRecord[] {
-    return this.subtitles;
+    return this.drafts.length > 0 ? this.subtitles.concat(this.drafts) : this.subtitles;
   }
+
+  getCommittedSubtitles(): SubtitleRecord[] { return this.subtitles.slice(); }
 
   resetTiming(): void {
     this.lastTurnEndMs = 0;
@@ -133,9 +137,9 @@ export class TranscriptAssembler {
   upsertLivePartial(itemId: number, text: string, defaultLang: string, nowMs: number = Date.now()): boolean {
     const cleanPartial: string = text.trim();
     if (cleanPartial.length === 0) {
-      return false;
+      return this.discardLivePartial(itemId);
     }
-    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === itemId);
+    const existingIdx: number = this.drafts.findIndex((it: SubtitleRecord): boolean => it.id === itemId);
     if (existingIdx < 0) {
       const rec: SubtitleRecord = new SubtitleRecord(
         itemId,
@@ -149,26 +153,21 @@ export class TranscriptAssembler {
         null,
         nowMs
       );
-      this.subtitles = this.subtitles.concat([rec]);
-      this.lastPartialUiMs.set(itemId, nowMs);
+      this.drafts.push(rec);
       return true;
     }
-    const prevUi: number = this.lastPartialUiMs.get(itemId) ?? 0;
-    if (nowMs - prevUi >= 45) {
-      this.lastPartialUiMs.set(itemId, nowMs);
-      this.subtitles[existingIdx].originalText = cleanPartial;
-    }
-    return false;
+    const draft: SubtitleRecord = this.drafts[existingIdx];
+    if (draft.originalText === cleanPartial && draft.detectedLang === defaultLang) { return false; }
+    draft.originalText = cleanPartial;
+    draft.detectedLang = defaultLang;
+    return true;
   }
 
   discardLivePartial(itemId: number): boolean {
     this.lastPartialUiMs.delete(itemId);
-    const prevLen: number = this.subtitles.length;
-    if (prevLen === 0) {
-      return false;
-    }
-    this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== itemId);
-    return this.subtitles.length !== prevLen;
+    const before: number = this.drafts.length;
+    this.drafts = this.drafts.filter((it: SubtitleRecord): boolean => it.id !== itemId);
+    return this.drafts.length !== before;
   }
 
   commitTurn(params: CommitTurnParams): CommitTurnResult {
@@ -187,8 +186,8 @@ export class TranscriptAssembler {
       params.speakerId,
       gapFromPrevMs
     );
-    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === params.itemId);
-    const existingLive: SubtitleRecord | null = existingIdx >= 0 ? this.subtitles[existingIdx] : null;
+    const existingIdx: number = this.drafts.findIndex((it: SubtitleRecord): boolean => it.id === params.itemId);
+    const existingLive: SubtitleRecord | null = existingIdx >= 0 ? this.drafts.splice(existingIdx, 1)[0] : null;
 
     // 1. 若当前正在暂存同一说话人的未完结片段且可续接（且仍需翻译），则吸收到暂存句里
     if (
@@ -198,9 +197,6 @@ export class TranscriptAssembler {
       this.held.record.id === prevRecord.id &&
       params.decision.shouldTranslate
     ) {
-      if (existingLive !== null) {
-        this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== params.itemId);
-      }
       this.clearHeldTimer(this.held);
       prevRecord.originalText = TranscriptAssembler.joinOriginalText(prevRecord.originalText, params.transcript.text);
       prevRecord.isTranslating = true;
@@ -244,9 +240,6 @@ export class TranscriptAssembler {
     let activeRecord: SubtitleRecord;
     let basePrevTranslation: string = '';
     if (mergeIntoPrev && prevRecord !== null) {
-      if (existingLive !== null) {
-        this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== params.itemId);
-      }
       prevRecord.originalText = TranscriptAssembler.joinOriginalText(prevRecord.originalText, params.transcript.text);
       prevRecord.isTranslating = params.decision.shouldTranslate;
       basePrevTranslation = prevRecord.translatedText !== null ? prevRecord.translatedText : '';
@@ -258,6 +251,7 @@ export class TranscriptAssembler {
       existingLive.isTranslating = params.decision.shouldTranslate;
       existingLive.speakerId = params.speakerId;
       activeRecord = existingLive;
+      this.subtitles = this.subtitles.concat([activeRecord]);
     } else {
       activeRecord = new SubtitleRecord(
         params.itemId,
@@ -417,6 +411,7 @@ export class TranscriptAssembler {
 
   clear(): SubtitleRecord[] {
     this.cancelHeld();
+    this.drafts = [];
     this.lastPartialUiMs.clear();
     this.utteranceMeta.clear();
     this.resetTiming();
@@ -427,6 +422,7 @@ export class TranscriptAssembler {
 
   restore(records: SubtitleRecord[]): void {
     this.cancelHeld();
+    this.drafts = [];
     this.lastPartialUiMs.clear();
     this.utteranceMeta.clear();
     this.resetTiming();
@@ -435,6 +431,7 @@ export class TranscriptAssembler {
 
   load(records: SubtitleRecord[]): void {
     this.cancelHeld();
+    this.drafts = [];
     this.lastPartialUiMs.clear();
     this.utteranceMeta.clear();
     this.resetTiming();

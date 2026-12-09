@@ -12,6 +12,7 @@ set(LLAMA_CPP_DIR "" CACHE PATH "Path to llama.cpp source directory")
 add_library(offline_ai_napi SHARED
     napi_bridge.cpp
     segmenter_engine.cpp
+    qwen3_asr_engine.cpp
     funasr_engine.cpp
     campp_engine.cpp
     translator_engine.cpp
@@ -39,6 +40,8 @@ if(ENABLE_LLAMA_CPP)
     endif()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+    set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -56,7 +59,7 @@ if(ENABLE_LLAMA_CPP)
     endif()
     target_compile_definitions(offline_ai_napi PRIVATE ENABLE_LLAMA_CPP=1)
     target_include_directories(offline_ai_napi PRIVATE "${LLAMA_CPP_DIR}/include")
-    target_link_libraries(offline_ai_napi PRIVATE llama)
+    target_link_libraries(offline_ai_napi PRIVATE llama mtmd)
     if(BUILD_MATE80_BENCH)
         add_executable(bench_mate80 ../../../../tools/bench_mate80.cpp
             funasr_engine.cpp translator_engine.cpp campp_engine.cpp)

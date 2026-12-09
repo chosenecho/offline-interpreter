@@ -19,6 +19,7 @@ export interface WatchdogTickResult {
   flushAudio: Float32Array | null;
   probeAudio: Float32Array | null;
   flushCause?: SegmentCause;
+  voiceEnded?: boolean;
 }
 
 export interface FallbackVadSegment {
@@ -144,7 +145,12 @@ export class VadWatchdog {
     return out;
   }
 
-  acceptWatchdogFrame(frame: Float32Array, allowStreamingProbe: boolean): WatchdogTickResult {
+  minimumSpeechSamples(): number {
+    return Math.round(this.preset.minSpeechSec * SAMPLE_RATE);
+  }
+
+  acceptWatchdogFrame(frame: Float32Array, allowStreamingProbe: boolean,
+    onLiveAudio?: (startSample: number, samples: Float32Array) => void): WatchdogTickResult {
     this.acceptedSamples += frame.length;
     const isVoice: boolean = this.detectFrameSpeech(frame);
     const minSpeechSamples: number = Math.round(this.preset.minSpeechSec * SAMPLE_RATE);
@@ -163,12 +169,18 @@ export class VadWatchdog {
       for (let i = 0; i < this.preRollChunks.length; i++) {
         this.pushRing(this.preRollChunks[i]);
       }
+      if (onLiveAudio !== undefined) {
+        onLiveAudio(this.windowHead(), this.flattenRing());
+      }
       this.preRollChunks = [];
       this.preRollSamples = 0;
       return { flushAudio: null, probeAudio: null };
     }
 
     this.pushRing(frame);
+    if (onLiveAudio !== undefined) {
+      onLiveAudio(this.acceptedSamples - frame.length, frame);
+    }
     if (isVoice) {
       this.silenceSamples = 0;
     } else {
@@ -180,9 +192,9 @@ export class VadWatchdog {
       const audio: Float32Array = this.flattenRing();
       this.clearRing();
       if (audio.length >= minSpeechSamples) {
-        return { flushAudio: audio, probeAudio: null, flushCause: 'silence' };
+        return { flushAudio: audio, probeAudio: null, flushCause: 'silence', voiceEnded: true };
       }
-      return { flushAudio: null, probeAudio: null };
+      return { flushAudio: null, probeAudio: null, voiceEnded: true };
     }
 
     if (this.ringSamples >= MAX_RING_SAMPLES) {
@@ -195,11 +207,14 @@ export class VadWatchdog {
         this.ringChunks = [remain];
         this.ringSamples = remain.length;
         this.inSpeech = true;
-        this.silenceSamples = 0;
         this.sinceLastProbeSamples = 0;
         return { flushAudio: flushAudio, probeAudio: null, flushCause: 'maxLength' };
       }
+      // Exhausting the diarizer's 10 s observation is not a VAD end.
+      const pendingSilence: number = this.silenceSamples;
       this.clearRing();
+      this.inSpeech = true;
+      this.silenceSamples = pendingSilence;
       if (full.length >= minSpeechSamples) {
         return { flushAudio: full, probeAudio: null, flushCause: 'maxLength' };
       }

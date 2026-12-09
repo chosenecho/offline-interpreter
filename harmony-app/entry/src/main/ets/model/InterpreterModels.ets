@@ -348,7 +348,7 @@ export interface EngineStatusSummary {
 export type OfflineModelKind =
   | 'SILERO_VAD'
   | 'SPEAKER_SEGMENTATION'
-  | 'FUN_ASR_MLT_NANO'
+  | 'QWEN3_ASR'
   | 'CAMPP_SPEAKER'
   | 'HY_MT3_TRANSLATOR'
   | 'SUPERTONIC_MULTILINGUAL_TTS';
@@ -356,6 +356,8 @@ export type OfflineModelKind =
 export interface ModelRemoteFile {
   url: string;
   relativePath: string;
+  expectedBytes?: number;
+  sha256?: string;
 }
 
 export interface OfflineModelCatalogItem {

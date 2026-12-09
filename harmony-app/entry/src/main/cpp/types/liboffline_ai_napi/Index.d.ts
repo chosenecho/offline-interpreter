@@ -86,6 +86,26 @@ export const segmentTurnsAsync: (
 
 export const releaseSegmenter: (handle: number) => void;
 
+export interface NativeQwenAsrInitResult {
+  handle: number;
+  errorMessage: string;
+}
+
+export interface NativeQwenAsrResult {
+  text: string;
+  language: string;
+  errorMessage: string;
+}
+
+export const initQwen3AsrAsync: (modelPath: string, mmprojPath: string) => Promise<NativeQwenAsrInitResult>;
+/** Empty language enables detection; otherwise pass an official name (e.g. Chinese). */
+export const startQwen3AsrSession: (engineHandle: number, language: string, context: string) => number;
+/** Feed 16 kHz mono PCM in capture order. Await before the next feed/finish. Results are full snapshots. */
+export const feedQwen3AsrAsync: (sessionHandle: number, samples: Float32Array) => Promise<NativeQwenAsrResult[]>;
+export const finishQwen3AsrAsync: (sessionHandle: number) => Promise<NativeQwenAsrResult>;
+export const releaseQwen3AsrSession: (sessionHandle: number) => void;
+export const releaseQwen3Asr: (engineHandle: number) => void;
+
 export const initFunAsrAsync: (
   encoderOnnxPath: string,
   llmGgufPath: string,
