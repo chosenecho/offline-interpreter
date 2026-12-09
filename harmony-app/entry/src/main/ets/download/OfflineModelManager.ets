@@ -12,6 +12,19 @@ const DOMAIN: number = 0x3205;
 const TAG: string = 'OfflineModelMgr';
 const MS_BASE: string = 'https://www.modelscope.cn/models';
 
+// Relative to the eSpeak dataDir. The HAP verifier checks this same list.
+const KOKORO_ESPEAK_REQUIRED_FILES: string[] = [
+  'phontab',
+  'phonindex',
+  'phondata',
+  'intonations',
+  'en_dict',
+  'cmn_dict',
+  'lang/gmw/en',
+  'lang/gmw/en-US',
+  'lang/sit/cmn',
+];
+
 export type ModelStatusChangeListener = (states: Map<string, ModelDownloadStatus>) => void;
 
 /**
@@ -234,23 +247,26 @@ export class OfflineModelManager {
   }
 
   hasKokoroEspeakData(): boolean {
-    const required: string[] = [
-      'kokoro-tts/espeak-ng-data/phontab',
-      'kokoro-tts/espeak-ng-data/phonindex',
-      'kokoro-tts/espeak-ng-data/phondata',
-      'kokoro-tts/espeak-ng-data/intonations',
-    ];
-    for (let i = 0; i < required.length; i++) {
-      if (!this.hasFile(required[i])) {
-        return false;
-      }
+    if (this.modelsRoot.length === 0) {
+      return false;
     }
-    return true;
+    const dir: string = this.getKokoroEspeakDataDir();
+    try {
+      for (let i = 0; i < KOKORO_ESPEAK_REQUIRED_FILES.length; i++) {
+        const stat: fileIo.Stat = fileIo.statSync(`${dir}/${KOKORO_ESPEAK_REQUIRED_FILES[i]}`);
+        if (!stat.isFile() || stat.size <= 0) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   /**
-   * 首次将随包内置的 rawfile/espeak-ng-data.zip 解压至沙箱 models/kokoro-tts/espeak-ng-data/，
-   * 供 sherpa-onnx Kokoro 音素化使用（完全离线、不走网络）。
+   * 首次使用或已有音素数据不完整时，从随包 rawfile/espeak-ng-data.zip 解压，
+   * 复查沙箱中英文音素数据后才供 Kokoro 使用（完全离线、不走网络）。
    */
   async ensureKokoroEspeakData(): Promise<string | null> {
     const targetDir: string = this.getKokoroEspeakDataDir();

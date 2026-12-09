@@ -1,79 +1,94 @@
-# Deploy signed HarmonyOS HAP + Fun-ASR-MLT-Nano hybrid weights + native Mate 80 Pro benchmark
+# Build the standalone binary from this checkout; run on exactly one explicitly chosen/connected device.
+# All input paths are host paths to approved non-sensitive fixtures. No HAP install, app storage or private cache.
+[CmdletBinding()]
 param(
-    [string]$BundleName = "com.offline.interpreter",
-    [string]$TargetSerial = "",
-    [string]$FunAsrOutDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\funasr-export\out",
-    [string]$OmcDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\funasr-export\omc_kirin9030",
-    [switch]$SkipInstall = $false,
-    [switch]$SkipModelPush = $false
+    [Parameter(Mandatory=$true)][string]$EncoderOnnx,
+    [Parameter(Mandatory=$true)][string]$AsrGguf,
+    [Parameter(Mandatory=$true)][string]$MtGguf,
+    [Parameter(Mandatory=$true)][string]$CamppOnnx,
+    [Parameter(Mandatory=$true)][string]$OrtSo,
+    [Parameter(Mandatory=$true)][string[]]$Wav,
+    [string]$TargetSerial = '',
+    [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio'
 )
-
-$ErrorActionPreference = "Stop"
-$hdc = "C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains\hdc.exe"
-if (-not (Test-Path $hdc)) { throw "hdc.exe not found at $hdc" }
-
-if ($TargetSerial -eq "") {
-    $targets = (& $hdc list targets | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" -and $_ -ne "[Empty]" })
-    if (-not $targets -or $targets.Count -eq 0) {
-        throw "No HarmonyOS device detected via hdc. Please unlock Mate 80 Pro and reconnect USB debugging."
+$ErrorActionPreference = 'Stop'
+$app = Split-Path $PSScriptRoot -Parent
+$hdc = Join-Path $DevEcoRoot 'sdk/default/openharmony/toolchains/hdc.exe'
+if (-not (Test-Path -LiteralPath $hdc -PathType Leaf)) { throw "Cannot find hdc: $hdc" }
+$inputs = [ordered]@{ 'encoder.onnx'=$EncoderOnnx; 'decoder.gguf'=$AsrGguf; 'mt.gguf'=$MtGguf
+    'campp.onnx'=$CamppOnnx; 'libonnxruntime.so'=$OrtSo }
+if (-not $Wav.Count) { throw 'Supply at least one non-sensitive 16 kHz mono PCM16 WAV.' }
+$wavNames = @()
+for ($i = 0; $i -lt $Wav.Count; $i++) {
+    $name = "sample-$i.wav"
+    $inputs[$name] = $Wav[$i]
+    $wavNames += $name
+}
+foreach ($file in $inputs.Values) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -le 0) {
+        throw "Missing or empty input file: $file"
     }
+}
+if (-not $TargetSerial) {
+    $targets = @(& $hdc list targets | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne '[Empty]' })
+    if ($LASTEXITCODE -ne 0 -or $targets.Count -ne 1) { throw 'Expected one connected target. Specify -TargetSerial.' }
     $TargetSerial = $targets[0]
 }
-$hdcPrefix = @("-t", $TargetSerial)
-Write-Output "=== Target Mate 80 Pro: $TargetSerial ==="
+& (Join-Path $app 'build_native_ohos.ps1') -Targets 'arm64-v8a' -WithBenchmark -DevEcoRoot $DevEcoRoot
+$inputs['bench_mate80'] = Join-Path $app 'build/native-bench/arm64-v8a/bench_mate80'
 
-$appRoot = Split-Path -Parent $PSScriptRoot
-$hap = Join-Path $appRoot "entry\build\default\outputs\default\entry-default-signed.hap"
-if (-not $SkipInstall) {
-    if (-not (Test-Path $hap)) { throw "Signed HAP not found: $hap. Run build_harmony.ps1 first." }
-    Write-Output "[1/4] Installing signed HAP ($hap)..."
-    & $hdc @hdcPrefix install -r $hap
-    if ($LASTEXITCODE -ne 0) { throw "HAP install failed" }
+$runId = [guid]::NewGuid().ToString('N')
+$logDir = Join-Path $app 'build/bench-results'
+New-Item -ItemType Directory -Force $logDir | Out-Null
+$log = Join-Path $logDir "$runId.txt"
+$dir = "/data/local/tmp/offline-interpreter-bench-$runId"
+$rev = & git -C $app rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Cannot record repository revision' }
+$dirty = & git -C $app status --porcelain --untracked-files=normal
+if ($LASTEXITCODE -ne 0) { throw 'Cannot record worktree status' }
+$pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'llama-revision.txt') -Raw).Trim()
+"revision=$rev modified=$([bool]$dirty) llama=$pin startedUtc=$([DateTime]::UtcNow.ToString('o')) target=$TargetSerial" | Set-Content -Encoding utf8 $log
+# Record actual source content as well as HEAD (important when benchmarking a working copy).
+$sourceFiles = @(Get-ChildItem -LiteralPath (Join-Path $app 'entry/src/main/cpp') -Recurse -File |
+    Where-Object { $_.Extension -in @('.cpp','.cc','.c','.h','.hpp') -or $_.Name -eq 'CMakeLists.txt' })
+$sourceFiles += @(Get-Item -LiteralPath (Join-Path $app 'build_native_ohos.ps1'),(Join-Path $PSScriptRoot 'bench_mate80.cpp'),$PSCommandPath)
+foreach ($source in $sourceFiles) {
+    $relative = $source.FullName.Substring($app.Length + 1)
+    $sha = (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "source=$relative sha256=$sha" | Out-File -Encoding utf8 -FilePath $log -Append
 }
-
-if (-not $SkipModelPush) {
-    Write-Output "[2/4] Pushing Fun-ASR-MLT-Nano hybrid models (+ .omc if built) to app sandbox..."
-    & (Join-Path $appRoot "push_models_hdc.ps1") `
-        -BundleName $BundleName `
-        -TargetSerial $TargetSerial `
-        -FunAsrOutDir $FunAsrOutDir `
-        -OmcDir $OmcDir
+function Invoke-Hdc([string[]]$Arguments) {
+    $out = @(& $hdc -t $TargetSerial @Arguments 2>&1)
+    $code = $LASTEXITCODE
+    $out | Out-File -Encoding utf8 -FilePath $log -Append
+    if ($code -ne 0 -or ($out -match '^\s*\[Fail\]')) { throw "hdc failed ($code): $($Arguments -join ' '); log: $log" }
+    return $out
 }
-
-Write-Output "[3/4] Staging bench_mate80 + libonnxruntime.so + 5-lang WAVs to /data/local/tmp/mate80_bench ..."
-$cache = "$env:USERPROFILE\.cache\offline-interpreter-native"
-$benchBin = "$cache\bench_mate80_arm64"
-if (-not (Test-Path $benchBin)) { throw "bench_mate80_arm64 not found at $benchBin" }
-
-$ortSo = Get-ChildItem "$env:USERPROFILE\.cache\offline-interpreter-harmony-build\oh_modules" -Recurse -Filter "libonnxruntime.so" -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match "arm64-v8a" } |
-    Select-Object -First 1 -ExpandProperty FullName
-
-& $hdc @hdcPrefix shell "mkdir -p /data/local/tmp/mate80_bench/wavs"
-& $hdc @hdcPrefix file send $benchBin /data/local/tmp/mate80_bench/bench_mate80
-if ($ortSo) {
-    & $hdc @hdcPrefix file send $ortSo /data/local/tmp/mate80_bench/libonnxruntime.so
+# Some hdc versions return local transport success even if a remote command exits nonzero.
+function Invoke-Remote([string]$Command) {
+    $ok = "HDC_OK_$runId"
+    $out = @(Invoke-Hdc @('shell', "($Command) && echo $ok"))
+    if ($ok -notin @($out | ForEach-Object { "$_".Trim() })) { throw "Remote command failed; see $log" }
+    $out | Where-Object { "$_".Trim() -ne $ok } | ForEach-Object { Write-Host $_ }
 }
-foreach ($lang in @("zh", "en", "ja", "ko", "yue")) {
-    $w = Join-Path $FunAsrOutDir "example_wavs\$lang.wav"
-    if (Test-Path $w) {
-        & $hdc @hdcPrefix file send $w "/data/local/tmp/mate80_bench/wavs/$lang.wav"
+Invoke-Remote "mkdir $dir"
+try {
+    Invoke-Remote 'echo device_model; param get const.product.model; echo os_version; param get const.ohos.fullname'
+    foreach ($key in $inputs.Keys) {
+        $local = (Get-Item -LiteralPath $inputs[$key]).FullName
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $local).Hash.ToLowerInvariant()
+        "$key sha256=$hash" | Out-File -Encoding utf8 -FilePath $log -Append
+        Invoke-Hdc @('file','send',$local,"$dir/$key") | Out-Null
+        Invoke-Remote "cd $dir && echo '$hash  $key' | sha256sum -c -"
     }
+    Invoke-Remote "chmod 700 $dir/bench_mate80"
+    $prefix = "cd $dir && LD_LIBRARY_PATH=$dir ./bench_mate80"
+    Invoke-Remote "$prefix --probe"
+    Invoke-Remote "$prefix --funasr encoder.onnx decoder.gguf $($wavNames -join ' ')"
+    Invoke-Remote "$prefix --mt mt.gguf"
+    Invoke-Remote "$prefix --campp campp.onnx $($wavNames[0])"
+} finally {
+    # Only this invocation's random directory, not the app sandbox or another benchmark's files.
+    Invoke-Remote "rm -rf $dir"
 }
-& $hdc @hdcPrefix shell "chmod +x /data/local/tmp/mate80_bench/bench_mate80"
-
-Write-Output "[4/4] Running Mate 80 Pro hardware probe & benchmarks..."
-& $hdc @hdcPrefix shell "LD_LIBRARY_PATH=/data/local/tmp/mate80_bench /data/local/tmp/mate80_bench/bench_mate80 --probe"
-
-$sandboxModels = "data/storage/el2/base/haps/entry/files/models"
-Write-Output "`n--- Fun-ASR-MLT-Nano Q8_0 (5 languages) ---"
-& $hdc @hdcPrefix shell -b $BundleName "LD_LIBRARY_PATH=/data/local/tmp/mate80_bench /data/local/tmp/mate80_bench/bench_mate80 --funasr $sandboxModels/funasr-mlt-nano $sandboxModels/funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf /data/local/tmp/mate80_bench/wavs/zh.wav /data/local/tmp/mate80_bench/wavs/en.wav /data/local/tmp/mate80_bench/wavs/ja.wav /data/local/tmp/mate80_bench/wavs/ko.wav /data/local/tmp/mate80_bench/wavs/yue.wav --threads 4 --batch-threads 6"
-
-Write-Output "`n--- Fun-ASR-MLT-Nano Q4_0 comparison (ZH + EN) ---"
-& $hdc @hdcPrefix shell -b $BundleName "if [ -f $sandboxModels/funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf ]; then LD_LIBRARY_PATH=/data/local/tmp/mate80_bench /data/local/tmp/mate80_bench/bench_mate80 --funasr $sandboxModels/funasr-mlt-nano $sandboxModels/funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf /data/local/tmp/mate80_bench/wavs/zh.wav /data/local/tmp/mate80_bench/wavs/en.wav --threads 4 --batch-threads 6; fi"
-
-Write-Output "`n--- Hy-MT3-1.8B Translation Benchmark (4T/6T) ---"
-& $hdc @hdcPrefix shell -b $BundleName "for m in $sandboxModels/hy-mt3-1.8b/*.gguf; do [ -f \"`$m\" ] && echo \"=== `$m ===\" && LD_LIBRARY_PATH=/data/local/tmp/mate80_bench /data/local/tmp/mate80_bench/bench_mate80 --mt \"`$m\" --threads 4 --batch-threads 6; done"
-
-Write-Output "`n--- CAM++ 3.0s Fixed Window Benchmark ---"
-& $hdc @hdcPrefix shell -b $BundleName "if [ -f $sandboxModels/campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx ]; then LD_LIBRARY_PATH=/data/local/tmp/mate80_bench /data/local/tmp/mate80_bench/bench_mate80 --campp $sandboxModels/campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx /data/local/tmp/mate80_bench/wavs/zh.wav --threads 2; fi"
+"Completed. Results: $log"

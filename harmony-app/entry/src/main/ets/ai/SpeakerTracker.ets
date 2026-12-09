@@ -117,9 +117,12 @@ export class SpeakerTracker {
     cleanDurationSec: number,
     similarity: number | null,
     voiceprintEnabled: boolean,
-    sensitivity: SensitivityConfig
+    sensitivity: SensitivityConfig,
+    languageTrusted: boolean = true
   ): SpeakerDecisionResult {
-    const sameLang: boolean = detectedLang.trim().toLowerCase() === targetLangCode.trim().toLowerCase();
+    // A display hint (e.g. Latin-script English) is not grounds for skipping interpretation.
+    const sameLang: boolean = languageTrusted && detectedLang !== 'und' &&
+      detectedLang.trim().toLowerCase() === targetLangCode.trim().toLowerCase();
 
     if (!voiceprintEnabled || similarity === null) {
       if (sameLang) {
@@ -187,11 +190,20 @@ export class SpeakerTracker {
       return { speakerId: this.lastSpeakerId, merges: [] };
     }
     const normEmb: Float32Array = this.l2Normalize(embedding);
+    if (!Number.isFinite(normEmb[0]) || SpeakerTracker.cosineSimilarity(normEmb, normEmb) < 0.99) {
+      return { speakerId: null, merges: [] };
+    }
 
     let bestCluster: SpeakerClusterNode | null = null;
     let bestSim: number = -1;
     let secondBestSim: number = -1;
+    let matchableCount: number = 0;
     this.clusters.forEach((c: SpeakerClusterNode) => {
+      // Restored profiles are display metadata, never biometric evidence.
+      if (c.centroid.length === 0 || c.centroid.length !== normEmb.length) {
+        return;
+      }
+      matchableCount++;
       const sim: number = SpeakerTracker.cosineSimilarity(normEmb, c.centroid);
       if (sim > bestSim) {
         secondBestSim = bestSim;
@@ -225,20 +237,19 @@ export class SpeakerTracker {
       const canUpdateCentroid: boolean =
         isHighPurity &&
         bestSim >= CENTROID_GATE_MIN_SIM &&
-        (this.clusters.size < 2 || margin >= CENTROID_GATE_MIN_MARGIN);
+        (matchableCount < 2 || margin >= CENTROID_GATE_MIN_MARGIN);
       if (canUpdateCentroid) {
         this.updateCentroid(matched, normEmb);
       }
-    } else if (this.clusters.size < this.maxSpeakers) {
+    } else if (matchableCount < this.maxSpeakers) {
       // 3. 未命中且未达上限：新建对方角色
       const created: SpeakerClusterNode = this.createNewCluster(normEmb);
       assignedId = created.id;
       createdNew = true;
-    } else if (bestCluster !== null) {
-      // 4. 达 6 人硬上限：归入最相似者
-      assignedId = (bestCluster as SpeakerClusterNode).id;
     } else {
-      return { speakerId: this.lastSpeakerId, merges: [] };
+      // Reaching capacity is not evidence that an unmatched voice belongs to anyone on file.
+      this.lastSpeakerId = null;
+      return { speakerId: null, merges: [] };
     }
 
     this.lastSpeakerId = assignedId;
@@ -285,7 +296,12 @@ export class SpeakerTracker {
     let mergedAny: boolean = true;
     while (mergedAny && this.clusters.size >= 2) {
       mergedAny = false;
-      const ids: string[] = Array.from(this.clusters.keys());
+      const ids: string[] = [];
+      this.clusters.forEach((c: SpeakerClusterNode) => {
+        if (c.centroid.length > 0) {
+          ids.push(c.id);
+        }
+      });
       let bestPairA: string = '';
       let bestPairB: string = '';
       let bestAvgSim: number = -1;
@@ -379,7 +395,11 @@ export class SpeakerTracker {
     if (src === undefined || dst === undefined) {
       return false;
     }
-    if (src.centroid.length === dst.centroid.length) {
+    if (dst.centroid.length === 0 && src.centroid.length > 0) {
+      // Explicitly merging a new live voice into a historical label is a user-initiated rebind.
+      dst.centroid = new Float32Array(src.centroid);
+      dst.sampleCount = src.sampleCount;
+    } else if (src.centroid.length === dst.centroid.length && src.centroid.length > 0) {
       const totalW: number = Math.max(1, src.sampleCount + dst.sampleCount);
       const merged: Float32Array = new Float32Array(dst.centroid.length);
       for (let i = 0; i < dst.centroid.length; i++) {
@@ -456,7 +476,7 @@ export class SpeakerTracker {
   }
 
   restore(snap: ClusterSnapshotState): void {
-    this.clusters.clear();
+    this.reset();
     for (let i = 0; i < snap.clusters.length; i++) {
       const st: SpeakerClusterNode = snap.clusters[i];
       this.clusters.set(st.id, {
@@ -499,21 +519,24 @@ export class SpeakerTracker {
   }
 
   private createNewCluster(normEmb: Float32Array): SpeakerClusterNode {
-    const letters: string[] = ['A', 'B', 'C', 'D', 'E', 'F'];
-    let chosenIndex: number = this.nextSlotIndex % letters.length;
-    for (let i = 0; i < letters.length; i++) {
-      if (!this.clusters.has(letters[i])) {
-        chosenIndex = i;
-        break;
+    // Keep old labels addressable without reusing an ID (A…Z, AA…).
+    let letter: string = '';
+    let index: number = 0;
+    do {
+      index = this.nextSlotIndex++;
+      let value: number = index + 1;
+      letter = '';
+      while (value > 0) {
+        value--;
+        letter = String.fromCharCode(65 + value % 26) + letter;
+        value = Math.floor(value / 26);
       }
-    }
-    const letter: string = letters[chosenIndex];
-    this.nextSlotIndex = Math.max(this.nextSlotIndex + 1, chosenIndex + 1);
+    } while (this.clusters.has(letter));
     const node: SpeakerClusterNode = {
       id: letter,
       defaultLabel: `说话人 ${letter}`,
       customName: null,
-      colorIndex: chosenIndex,
+      colorIndex: index % 6,
       centroid: new Float32Array(normEmb),
       sampleCount: 1,
       userLocked: false,

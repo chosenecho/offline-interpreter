@@ -29,6 +29,21 @@ interface KokoroChunkData {
 export class TtsEngine {
   private kokoroTts: OfflineTts | null = null;
   private backendLabel: string = '未初始化';
+  private modelEpoch: number = 0;
+  private outputRoute: AudioRouteController | null = null;
+  private onModelPending: (() => void) | null = null;
+  private nativeOwner: OfflineTts | null = null;
+  private nativeIdle: Promise<void> = Promise.resolve();
+
+  setOnPlaybackModelPending(listener: () => void): void {
+    this.onModelPending = listener;
+  }
+
+  private modelPending(): void {
+    if (this.onModelPending !== null) {
+      this.onModelPending();
+    }
+  }
   private zhVoiceSid: number = 3;
   private enVoiceSid: number = 0;
 
@@ -47,6 +62,7 @@ export class TtsEngine {
 
   async initialize(modelManager: OfflineModelManager): Promise<void> {
     this.release();
+    const epoch: number = this.modelEpoch;
 
     if (!modelManager.isKindReady('KOKORO_MULTILINGUAL_TTS')) {
       this.backendLabel = '未下载语音包';
@@ -54,6 +70,9 @@ export class TtsEngine {
     }
 
     const espeakDir: string | null = await modelManager.ensureKokoroEspeakData();
+    if (epoch !== this.modelEpoch) {
+      return;
+    }
     if (espeakDir === null) {
       this.backendLabel = '音素数据解压失败';
       hilog.error(DOMAIN, TAG, 'Kokoro init aborted: espeak-ng-data unavailable');
@@ -101,13 +120,18 @@ export class TtsEngine {
     targetLang: LanguageOption,
     speed: number,
     routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void
+    onFirstAudioByte?: () => void,
+    manual: boolean = false
   ): Promise<boolean> {
-    if (this.kokoroTts === null || !targetLang.supportsTts) {
+    if (!targetLang.supportsTts || text.trim().length === 0) {
+      return false;
+    }
+    if (this.kokoroTts === null) {
+      this.modelPending();
       return false;
     }
     const sid: number = targetLang.code === 'en' ? this.enVoiceSid : this.zhVoiceSid;
-    return this.streamKokoroBySid(text, sid, speed, routeCtrl, onFirstAudioByte);
+    return this.streamKokoroBySid(text, sid, speed, routeCtrl, onFirstAudioByte, manual);
   }
 
   async previewVoice(
@@ -115,11 +139,14 @@ export class TtsEngine {
     speed: number,
     routeCtrl: AudioRouteController
   ): Promise<boolean> {
-    if (this.kokoroTts === null) {
+    if (voice.sampleText.trim().length === 0) {
       return false;
     }
-    routeCtrl.abortPlayback();
-    return this.streamKokoroBySid(voice.sampleText, voice.sid, speed, routeCtrl);
+    if (this.kokoroTts === null) {
+      this.modelPending();
+      return false;
+    }
+    return this.streamKokoroBySid(voice.sampleText, voice.sid, speed, routeCtrl, undefined, true);
   }
 
   private float32ToPcm16Bytes(samples: Float32Array): Uint8Array {
@@ -131,14 +158,45 @@ export class TtsEngine {
     return new Uint8Array(pcm16.buffer);
   }
 
+  // The native worker retains a raw pointer to its engine. Keep its wrapper
+  // alive and do not generate concurrently on it, even after UI cancellation.
+  private async generateExclusive(engine: OfflineTts, input: TtsInput, session: StreamingAudioSession): Promise<TtsOutput | null> {
+    if (this.nativeOwner !== null) {
+      // Cancellation normally unwinds sherpa at the next callback. If it is
+      // stuck, a later request must fail rather than hold the UI queue forever.
+      let timerId: number = -1;
+      const limit: Promise<void> = new Promise<void>((resolve: () => void) => {
+        timerId = setTimeout(resolve, 2000);
+      });
+      try {
+        await Promise.race<void>([this.nativeIdle, session.whenCancelled(), limit]);
+      } finally {
+        clearTimeout(timerId);
+      }
+    }
+    if (session.isAborted() || this.kokoroTts !== engine || this.nativeOwner !== null) {
+      return null;
+    }
+    this.nativeOwner = engine;
+    try {
+      const work: Promise<TtsOutput> = engine.generateAsync(input);
+      this.nativeIdle = work.then((): void => {}, (): void => {});
+      return await work;
+    } finally {
+      this.nativeOwner = null;
+    }
+  }
+
   private async streamKokoroBySid(
     text: string,
     sid: number,
     speed: number,
     routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void
+    onFirstAudioByte?: () => void,
+    manual: boolean = false
   ): Promise<boolean> {
-    if (this.kokoroTts === null) {
+    const engine: OfflineTts | null = this.kokoroTts;
+    if (engine === null) {
       return false;
     }
     const clean: string = text.trim();
@@ -146,15 +204,17 @@ export class TtsEngine {
       return false;
     }
 
-    const safeSid: number = Math.max(0, Math.min(this.kokoroTts.numSpeakers - 1, sid));
+    const safeSid: number = Math.max(0, Math.min(engine.numSpeakers - 1, sid));
     const safeSpeed: number = Math.max(0.6, Math.min(1.8, speed));
-    const sampleRate: number = this.kokoroTts.sampleRate > 0 ? this.kokoroTts.sampleRate : 24000;
-    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0);
+    const sampleRate: number = engine.sampleRate > 0 ? engine.sampleRate : 24000;
+    this.outputRoute = routeCtrl;
+    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0, manual);
     if (session === null) {
       return false;
     }
 
-    let gotAnyAudio: boolean = false;
+    let submitted: number = 0;
+    let acceptingChunks: boolean = true;
     let firstFired: boolean = false;
 
     try {
@@ -164,11 +224,11 @@ export class TtsEngine {
       input.speed = safeSpeed;
       input.enableExternalBuffer = true;
       input.callback = (chunk: KokoroChunkData): number => {
-        if (session.isAborted()) {
+        if (!acceptingChunks || session.isAborted()) {
           return 0;
         }
         if (chunk.samples.length > 0) {
-          gotAnyAudio = true;
+          submitted += chunk.samples.length;
           if (!firstFired) {
             firstFired = true;
             if (onFirstAudioByte !== undefined) {
@@ -180,20 +240,34 @@ export class TtsEngine {
         return 1;
       };
 
-      const out: TtsOutput = await this.kokoroTts.generateAsync(input);
-      if (!gotAnyAudio && out.samples.length > 0 && !session.isAborted()) {
-        gotAnyAudio = true;
+      // Stop/mute/preview settles this caller even if native synthesis has no
+      // more callbacks. Its original input callback will reject late samples.
+      const cancelled: Promise<TtsOutput | null> = session.whenCancelled().then((): null => null);
+      const out: TtsOutput | null = await Promise.race<TtsOutput | null>([
+        this.generateExclusive(engine, input, session), cancelled,
+      ]);
+      acceptingChunks = false;
+      if (out === null || session.isAborted()) {
+        await session.release();
+        return false;
+      }
+      // sherpa 1.13.3 uses a non-blocking JS callback for each Kokoro batch.
+      // Its resolved output concatenates those same samples. Append only the
+      // not-yet-delivered suffix and disregard any callbacks arriving later.
+      if (out.samples.length > submitted) {
+        const tail: Float32Array = out.samples.subarray(submitted);
+        submitted = out.samples.length;
         if (!firstFired) {
           firstFired = true;
           if (onFirstAudioByte !== undefined) {
             onFirstAudioByte();
           }
         }
-        session.pushPcmBytes(this.float32ToPcm16Bytes(out.samples));
+        session.pushPcmBytes(this.float32ToPcm16Bytes(tail));
       }
 
       session.endInput();
-      if (!gotAnyAudio) {
+      if (submitted === 0) {
         await session.release();
         return false;
       }
@@ -206,6 +280,11 @@ export class TtsEngine {
   }
 
   release(): void {
+    ++this.modelEpoch;
+    if (this.outputRoute !== null) {
+      this.outputRoute.abortPlayback();
+      this.outputRoute = null;
+    }
     this.kokoroTts = null;
   }
 }

@@ -1,6 +1,5 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
-  AsrRecognizedOutput,
   LanguageOption,
   LocalTurnSegmentItem,
   SensitivityConfig,
@@ -15,6 +14,7 @@ import {
 } from '../model/InterpreterModels';
 import { AudioRouteController } from '../system/AudioRouteController';
 import {
+  AsrAdapterResult,
   AsrEngineAdapter,
   SegmenterEngineAdapter,
   SegmenterOutput,
@@ -37,7 +37,32 @@ export interface SessionClearSnapshot {
   clusterSnapshot: ClusterSnapshotState;
 }
 
+/** Opaque run identity. Subtitle IDs alone are only unique within one history file. */
+interface SessionRun {
+  sessionId: string;
+  epoch: number;
+}
+
+interface WorkStamp {
+  run: SessionRun;
+  records: number;
+  capture: number;
+  playback: number;
+}
+
+interface QueuedTurn {
+  turn: LocalTurnSegmentItem;
+  stamp: WorkStamp;
+  pauseTail: boolean;
+}
+
+interface SourceTurnPlayback {
+  modelDeferred: boolean;
+}
+
 interface PlaybackQueueItem {
+  stamp: WorkStamp;
+  source: SourceTurnPlayback;
   itemId: number;
   text: string;
   lang: LanguageOption;
@@ -45,6 +70,7 @@ interface PlaybackQueueItem {
 }
 
 export interface PipelineCallbacks {
+  onRecognitionError?: (message: string) => void;
   onSubtitlesChanged: (items: SubtitleRecord[]) => void;
   onSpeakersChanged: (profiles: SessionSpeakerItem[]) => void;
   onBackpressureChanged: (warning: boolean) => void;
@@ -88,11 +114,28 @@ export class InterpretationPipeline {
 
   private smoothedLevel: number = 0;
   private lastLevelEmitMs: number = 0;
-  private probeInFlight: boolean = false;
+  private probeOwner: number = 0;
+  private nextProbe: number = 0;
+  private runSerial: number = 0;
+  private run: SessionRun | null = null;
+  private recordSerial: number = 0;
+  private captureSerial: number = 0;
+  private playbackSerial: number = 0;
+  private manualPlayback: number = 0;
+  private lastTurnCapture: number = -1;
+  private lastRecognitionNotice: string = '';
+  private hotwordRevision: number = 0;
+  private pendingPauseWindows: number = 0;
+  private startTask: Promise<boolean> | null = null;
+  private resumeTask: Promise<boolean> | null = null;
+  private captureStopTask: Promise<void> | null = null;
+  private captureStopUnconfirmed: boolean = false;
+  // Native handles are shared. Serialize window commits even when flush/probe resolve at different speeds.
+  private segmentationLane: Promise<void> = Promise.resolve();
+  private processingTask: Promise<void> | null = null;
   private lastTurnEndMs: number = 0;
 
-  private segmentQueue: LocalTurnSegmentItem[] = [];
-  private processingSegments: boolean = false;
+  private segmentQueue: QueuedTurn[] = [];
   private playbackQueue: PlaybackQueueItem[] = [];
   private playingAudio: boolean = false;
 
@@ -131,7 +174,11 @@ export class InterpretationPipeline {
   }
 
   setHotwordsCsv(hotwords: string): void {
-    this.hotwordsCsv = hotwords.trim();
+    if (this.hotwordsCsv !== hotwords.trim()) {
+      this.lastRecognitionNotice = '';
+      this.hotwordRevision++;
+      this.hotwordsCsv = hotwords.trim();
+    }
   }
 
   setSensitivity(sens: SensitivityConfig): void {
@@ -142,21 +189,77 @@ export class InterpretationPipeline {
     this.speechSpeed = speed;
   }
 
+  private cancelPlayback(): void {
+    this.playbackSerial++;
+    this.manualPlayback = 0;
+    this.playbackQueue = [];
+    this.routeCtrl.abortPlayback();
+    this.callbacks.onPlayingSubtitleChanged(null);
+  }
+
   setMuted(muted: boolean): void {
     this.muted = muted;
     if (muted) {
-      this.routeCtrl.abortPlayback();
-      this.callbacks.onPlayingSubtitleChanged(null);
+      this.cancelPlayback();
     }
   }
 
-  setPaused(paused: boolean): void {
-    this.paused = paused;
+  async setPaused(paused: boolean): Promise<boolean> {
+    const run: SessionRun | null = this.run;
+    if (!this.running || run === null) { return false; }
+    if (this.paused === paused) {
+      if (paused && (this.resumeTask !== null || this.captureStopUnconfirmed)) {
+        // Ignore all pre-pause PCM, but don't confuse logical invalidation with OS confirmation.
+        this.captureSerial++;
+        this.resumeTask = null;
+        await this.confirmCaptureStopped();
+      }
+      return this.run === run;
+    }
     if (paused) {
-      this.vadWatchdog.reset();
+      // Reserve the old capture/playback identities for the tail BEFORE revoking them.
+      const stamp: WorkStamp = this.stamp(run);
+      this.paused = true;
+      this.captureSerial++;
+      this.probeOwner = 0;
+      this.cancelPlayback();
       this.smoothedLevel = 0;
       this.callbacks.onAudioLevelChanged(0);
+      const stopping: Promise<void> = this.confirmCaptureStopped();
+      try {
+        const neural: boolean = this.segmenter.isReady();
+        const tails: Float32Array[] = this.vadWatchdog.drainPauseTail(neural);
+        for (let i = 0; i < tails.length; i++) {
+          if (neural) { this.dispatchSegmentation(tails[i], false, stamp, true); }
+          else { this.enqueueRaw(tails[i], stamp, true); }
+        }
+      } finally {
+        await stopping;
+      }
+      return this.run === run;
     }
+    if (this.resumeTask !== null) { return this.resumeTask; }
+    this.vadWatchdog.reset();
+    const task: Promise<boolean> = this.resumeOwned(run, ++this.captureSerial);
+    this.resumeTask = task;
+    try { return await task; }
+    finally {
+      if (this.resumeTask === task) { this.resumeTask = null; }
+    }
+  }
+
+  private async resumeOwned(run: SessionRun, capture: number): Promise<boolean> {
+    // Live overload may discard ordinary segments, never a committed Pause boundary. When the
+    // reserved backlog is full keep the mic closed until inference drains it, rather than accumulating PCM.
+    let reserved: number = this.pendingPauseWindows;
+    for (let i = 0; i < this.segmentQueue.length; i++) {
+      if (this.segmentQueue[i].pauseTail) { reserved++; }
+    }
+    if (reserved >= MAX_SEGMENT_QUEUE) { await this.waitForInferenceIdle(); }
+    const ok: boolean = await this.openMic(run, capture);
+    if (this.run !== run || this.captureSerial !== capture) { return false; }
+    this.paused = !ok;
+    return ok;
   }
 
   setSelfVoiceprints(anchors: Float32Array[]): void {
@@ -174,7 +277,7 @@ export class InterpretationPipeline {
   setThermalTier(tier: ThermalTier): void {
     this.thermalTier = tier;
     if (tier === 'HOT') {
-      this.routeCtrl.abortPlayback();
+      this.cancelPlayback();
     }
   }
 
@@ -182,38 +285,105 @@ export class InterpretationPipeline {
     return this.running;
   }
 
-  async start(): Promise<boolean> {
-    if (this.running) {
-      return true;
-    }
-    this.vadWatchdog.reset();
-    this.segmentQueue = [];
-    this.playbackQueue = [];
-    this.probeInFlight = false;
-    this.lastTurnEndMs = 0;
+  private stamp(run: SessionRun): WorkStamp {
+    return { run: run, records: this.recordSerial, capture: this.captureSerial, playback: this.playbackSerial };
+  }
 
-    const ok: boolean = await this.routeCtrl.startCapture((frame: Float32Array) => {
-      if (!this.running || this.paused) {
+  private owns(stamp: WorkStamp): boolean {
+    return this.running && this.run === stamp.run && this.recordSerial === stamp.records;
+  }
+
+  private canSpeak(stamp: WorkStamp): boolean {
+    return this.owns(stamp) && !this.paused && !this.muted && !this.isThermalHot() &&
+      stamp.capture === this.captureSerial && stamp.playback === this.playbackSerial;
+  }
+
+  private confirmCaptureStopped(): Promise<void> {
+    if (this.captureStopTask !== null) { return this.captureStopTask; }
+    this.captureStopUnconfirmed = true;
+    const task: Promise<void> = this.routeCtrl.stopCapture().then((): void => {
+      this.captureStopUnconfirmed = false;
+    }).finally((): void => { this.captureStopTask = null; });
+    this.captureStopTask = task;
+    return task;
+  }
+
+  private async openMic(run: SessionRun, capture: number): Promise<boolean> {
+    if (this.captureStopUnconfirmed) { await this.confirmCaptureStopped(); }
+    if (this.run !== run || this.captureSerial !== capture) { return false; }
+    return this.routeCtrl.startCapture((frame: Float32Array): void => {
+      if (!this.running || this.paused || this.run !== run || this.captureSerial !== capture) {
         return;
       }
       this.emitSmoothedAudioLevel(frame);
-      this.handleCapturedFrame(frame);
+      this.handleCapturedFrame(frame, this.stamp(run));
     });
+  }
+
+  async start(sessionId: string = ''): Promise<boolean> {
+    if (this.startTask !== null) { return this.startTask; }
+    if (this.running) {
+      if (this.captureStopUnconfirmed) { await this.confirmCaptureStopped(); }
+      return this.running;
+    }
+    const run: SessionRun = { sessionId: sessionId, epoch: ++this.runSerial };
+    this.run = run;
+    this.paused = false;
+    this.vadWatchdog.reset();
+    this.segmentQueue = [];
+    this.playbackQueue = [];
+    this.probeOwner = 0;
+    this.lastTurnEndMs = 0;
+    this.lastTurnCapture = -1;
+    this.lastRecognitionNotice = '';
+    const task: Promise<boolean> = this.startOwned(run, ++this.captureSerial);
+    this.startTask = task;
+    try { return await task; }
+    catch (err) {
+      if (this.run === run) { this.run = null; }
+      throw err;
+    } finally {
+      if (this.startTask === task) { this.startTask = null; }
+    }
+  }
+
+  private async startOwned(run: SessionRun, capture: number): Promise<boolean> {
+    const ok: boolean = await this.openMic(run, capture);
+    if (this.run !== run) { return false; }
     this.running = ok;
+    if (!ok) { this.run = null; }
     return ok;
   }
 
-  async stop(): Promise<void> {
+  private invalidateRun(): void {
+    this.run = null;
+    this.startTask = null;
+    this.resumeTask = null;
     this.running = false;
     this.paused = false;
+    this.captureSerial++;
+    this.recordSerial++;
+    this.pendingPauseWindows = 0;
+    this.probeOwner = 0;
     this.smoothedLevel = 0;
     this.segmentQueue = [];
-    this.playbackQueue = [];
+    this.vadWatchdog.reset();
+    this.cancelPlayback();
+  }
+
+  async stop(): Promise<void> {
+    this.invalidateRun(); // synchronous: late partials/finals cannot edit a different session.
     this.callbacks.onBackpressureChanged(false);
     this.callbacks.onAudioLevelChanged(0);
-    this.callbacks.onPlayingSubtitleChanged(null);
-    this.routeCtrl.abortPlayback();
-    await this.routeCtrl.stopCapture();
+    await this.confirmCaptureStopped();
+  }
+
+  /** Await outstanding native users before model reload/release; normal Stop need not block on ASR. */
+  async waitForInferenceIdle(): Promise<void> {
+    await this.segmentationLane;
+    if (this.processingTask !== null) {
+      await this.processingTask;
+    }
   }
 
   private emitSmoothedAudioLevel(frame: Float32Array): void {
@@ -233,120 +403,128 @@ export class InterpretationPipeline {
     }
   }
 
-  private handleCapturedFrame(frame: Float32Array): void {
+  private enqueueRaw(audio: Float32Array, stamp: WorkStamp, pauseTail: boolean = false): void {
+    this.enqueueTurn({
+      samples: audio, cleanMask: new Uint8Array(0), frameHopSamples: 270,
+      cleanDurationSec: audio.length / 16000, overlapRatio: 0, capturedAtMs: Date.now(),
+    }, stamp, pauseTail);
+  }
+
+  private handleCapturedFrame(frame: Float32Array, stamp: WorkStamp): void {
     // 无神经分割模型时自动退化为纯 Silero-VAD 整句弹出
     if (!this.segmenter.isReady()) {
       const rawSegs: Float32Array[] = this.vadWatchdog.popFallbackVadSegments(frame);
-      const nowMs: number = Date.now();
       for (let i = 0; i < rawSegs.length; i++) {
-        const s: Float32Array = rawSegs[i];
-        this.enqueueTurn({
-          samples: s,
-          cleanMask: new Uint8Array(0),
-          frameHopSamples: 270,
-          cleanDurationSec: s.length / 16000.0,
-          overlapRatio: 0.0,
-          capturedAtMs: nowMs,
-        });
+        this.enqueueRaw(rawSegs[i], stamp);
       }
       return;
     }
 
     // v2.0 看门狗 + 无状态局部神经分割（HOT 温控时关闭 0.75s 周期抢切）
-    const allowProbe: boolean = this.thermalTier !== 'HOT' && !this.probeInFlight;
+    const allowProbe: boolean = this.thermalTier !== 'HOT' && this.probeOwner === 0;
     const tick: WatchdogTickResult = this.vadWatchdog.acceptWatchdogFrame(frame, allowProbe);
     if (tick.flushAudio !== null) {
-      this.dispatchSegmentation(tick.flushAudio, false);
+      this.probeOwner = 0;
+      this.dispatchSegmentation(tick.flushAudio, false, stamp);
     } else if (tick.probeAudio !== null) {
-      this.dispatchSegmentation(tick.probeAudio, true);
+      this.dispatchSegmentation(tick.probeAudio, true, stamp);
     }
   }
 
-  private dispatchSegmentation(audio: Float32Array, streamingProbe: boolean): void {
-    if (streamingProbe) {
-      this.probeInFlight = true;
-    }
-    this.segmenter.segment(audio, streamingProbe).then((out: SegmenterOutput | null): void => {
-      if (streamingProbe) {
-        this.probeInFlight = false;
-      }
-      if (!this.running) {
+  private dispatchSegmentation(audio: Float32Array, probe: boolean, stamp: WorkStamp, retainTail: boolean = false): void {
+    const ticket: number = probe ? ++this.nextProbe : 0;
+    const version: number = this.vadWatchdog.windowVersion();
+    const head: number = this.vadWatchdog.windowHead();
+    if (probe) { this.probeOwner = ticket; }
+    if (retainTail) { this.pendingPauseWindows++; }
+    const allowed = (): boolean => this.owns(stamp) && (!probe || (this.probeOwner === ticket &&
+      this.captureSerial === stamp.capture && this.vadWatchdog.windowVersion() === version &&
+      this.vadWatchdog.windowHead() === head));
+    this.segmentationLane = this.segmentationLane.then(async (): Promise<void> => {
+      if (!allowed()) { return; }
+      const out: SegmenterOutput | null = await this.segmenter.segment(audio, probe);
+      if (!allowed()) { return; }
+      if (out === null || (retainTail && out.turns.length === 0)) {
+        if (!probe) { this.enqueueRaw(audio, stamp, retainTail); }
         return;
       }
-      if (out === null) {
-        if (!streamingProbe) {
-          this.enqueueTurn({
-            samples: audio,
-            cleanMask: new Uint8Array(0),
-            frameHopSamples: 270,
-            cleanDurationSec: audio.length / 16000.0,
-            overlapRatio: 0.0,
-            capturedAtMs: Date.now(),
-          });
-        }
-        return;
-      }
-      if (streamingProbe && out.cutSample > 0 && out.turns.length > 0) {
+      if (probe) {
+        if (!Number.isInteger(out.cutSample) || out.cutSample <= 0 || out.cutSample > audio.length ||
+          out.turns.length === 0) { return; }
         this.vadWatchdog.consumePrefix(out.cutSample);
       }
       for (let i = 0; i < out.turns.length; i++) {
-        this.enqueueTurn(out.turns[i]);
+        this.enqueueTurn(out.turns[i], stamp, retainTail);
       }
     }).catch((err: Object): void => {
-      if (streamingProbe) {
-        this.probeInFlight = false;
-      }
+      if (!probe && allowed()) { this.enqueueRaw(audio, stamp, retainTail); }
       hilog.warn(DOMAIN, TAG, 'Segmentation dispatch error: %{public}s', JSON.stringify(err));
+    }).finally((): void => {
+      if (probe && this.probeOwner === ticket) { this.probeOwner = 0; }
+      if (retainTail && this.owns(stamp)) { this.pendingPauseWindows--; }
     });
   }
 
-  private enqueueTurn(turn: LocalTurnSegmentItem): void {
+  private enqueueTurn(turn: LocalTurnSegmentItem, stamp: WorkStamp, pauseTail: boolean = false): void {
+    if (!this.owns(stamp)) { return; }
     if (this.segmentQueue.length >= MAX_SEGMENT_QUEUE) {
-      this.segmentQueue.shift();
+      const replace: number = this.segmentQueue.findIndex((it: QueuedTurn): boolean => !it.pauseTail);
       this.callbacks.onBackpressureChanged(true);
+      if (replace >= 0) { this.segmentQueue.splice(replace, 1); }
+      else if (!pauseTail) { return; }
     } else {
       this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
     }
-    this.segmentQueue.push(turn);
-    if (!this.processingSegments) {
-      this.drainSegmentQueue();
-    }
+    this.segmentQueue.push({ turn: turn, stamp: stamp, pauseTail: pauseTail });
+    this.kickSegments();
+  }
+
+  private kickSegments(): void {
+    if (this.processingTask !== null || this.segmentQueue.length === 0) { return; }
+    this.processingTask = this.drainSegmentQueue().finally((): void => {
+      this.processingTask = null;
+      this.kickSegments();
+    });
   }
 
   private async drainSegmentQueue(): Promise<void> {
-    this.processingSegments = true;
-    try {
-      while (this.running && this.segmentQueue.length > 0) {
-        const turn: LocalTurnSegmentItem = this.segmentQueue.shift()!;
-        this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
-        await this.processSingleTurn(turn);
+    while (this.segmentQueue.length > 0) {
+      const item: QueuedTurn = this.segmentQueue.shift()!;
+      if (!this.owns(item.stamp)) { continue; }
+      this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
+      try {
+        await this.processSingleTurn(item.turn, item.stamp);
+      } catch (err) {
+        hilog.error(DOMAIN, TAG, 'Turn processing failed: %{public}s', JSON.stringify(err));
       }
-    } finally {
-      this.processingSegments = false;
     }
   }
 
-  private async processSingleTurn(turn: LocalTurnSegmentItem): Promise<void> {
+  private async processSingleTurn(turn: LocalTurnSegmentItem, stamp: WorkStamp): Promise<void> {
     const turnDurMs: number = Math.round((turn.samples.length / 16000.0) * 1000);
-    const gapFromPrevMs: number = this.lastTurnEndMs > 0
+    const gapFromPrevMs: number = this.lastTurnCapture === stamp.capture && this.lastTurnEndMs > 0
       ? Math.max(0, (turn.capturedAtMs - turnDurMs) - this.lastTurnEndMs)
       : 99999;
     this.lastTurnEndMs = turn.capturedAtMs;
+    this.lastTurnCapture = stamp.capture;
 
     const itemId: number = this.idCounter++;
     let asrMs: number = 0;
     let speakerMs: number = 0;
     let liveRecord: SubtitleRecord | null = null;
     let lastAsrUiMs: number = 0;
+    let acceptAsrPartial: boolean = true;
+    const hotwordRevision: number = this.hotwordRevision;
 
     // 1. 跨线程真并行：Fun-ASR 流式原文 ∥ 掩码提纯麒麟 NPU CAM++
-    const asrPromise: Promise<AsrRecognizedOutput> = (async (): Promise<AsrRecognizedOutput> => {
+    const asrPromise: Promise<AsrAdapterResult> = (async (): Promise<AsrAdapterResult> => {
       const t0: number = Date.now();
-      const out: AsrRecognizedOutput = await this.asrEngine.recognize(
+      const out: AsrAdapterResult = await this.asrEngine.recognize(
         turn.samples,
         this.lockedSourceLang,
         this.hotwordsCsv,
         (partialText: string): void => {
+          if (!acceptAsrPartial || !this.owns(stamp)) { return; }
           const cleanPartial: string = partialText.trim();
           if (cleanPartial.length === 0) {
             return;
@@ -356,7 +534,7 @@ export class InterpretationPipeline {
             liveRecord = new SubtitleRecord(
               itemId,
               'OTHER',
-              this.lockedSourceLang === 'auto' ? 'zh' : this.lockedSourceLang,
+              this.lockedSourceLang === 'auto' ? 'und' : this.lockedSourceLang,
               cleanPartial,
               null,
               true,
@@ -374,9 +552,14 @@ export class InterpretationPipeline {
           }
         }
       );
+      acceptAsrPartial = false;
       asrMs = Date.now() - t0;
       return out;
-    })();
+    })().catch((err: Object): AsrAdapterResult => {
+      acceptAsrPartial = false;
+      hilog.error(DOMAIN, TAG, 'ASR failed: %{public}s', JSON.stringify(err));
+      return { text: '', detectedLang: 'und', backend: 'error' };
+    });
 
     const spkPromise: Promise<SpeakerExtractOutput | null> = (async (): Promise<SpeakerExtractOutput | null> => {
       // 解绑本人声纹：只要启用本人过滤或多人聚类就提取纯净声纹
@@ -394,10 +577,18 @@ export class InterpretationPipeline {
       );
       speakerMs = Date.now() - t0;
       return out;
-    })();
+    })().catch((err: Object): SpeakerExtractOutput | null => {
+      hilog.warn(DOMAIN, TAG, 'Speaker extraction failed: %{public}s', JSON.stringify(err));
+      return null;
+    });
 
-    const results: [AsrRecognizedOutput, SpeakerExtractOutput | null] = await Promise.all([asrPromise, spkPromise]);
-    const asr: AsrRecognizedOutput = results[0];
+    const results: [AsrAdapterResult, SpeakerExtractOutput | null] = await Promise.all([asrPromise, spkPromise]);
+    if (!this.owns(stamp)) { return; }
+    const asr: AsrAdapterResult = results[0];
+    if (asr.notice !== undefined && this.hotwordRevision === hotwordRevision && this.lastRecognitionNotice !== asr.notice) {
+      this.lastRecognitionNotice = asr.notice;
+      if (this.callbacks.onRecognitionError !== undefined) { this.callbacks.onRecognitionError(asr.notice); }
+    }
     const spkOut: SpeakerExtractOutput | null = results[1];
 
     if (asr.text.trim().length === 0) {
@@ -420,7 +611,8 @@ export class InterpretationPipeline {
       effectiveCleanSec,
       selfSim,
       this.voiceprintEnabled && this.selfAnchors.length > 0,
-      this.sensitivity
+      this.sensitivity,
+      asr.languageBasis === 'manual' || asr.languageBasis === 'script'
     );
 
     // 3. 双轨说话人聚类（快轨在线匹配 + 慢轨后台 AHC 重聚）
@@ -493,36 +685,53 @@ export class InterpretationPipeline {
     // 5. Hy-MT3 流式直译（100% 命中静态指令前缀 LCP KV-Cache 复用）+ 首子句标点即刻并发播报
     const langSnap: LanguageOption = this.targetLang;
     const tMtStart: number = Date.now();
+    // Several callbacks/clauses may refer to one turn, and distinct turns may merge into the same subtitle.
+    const sourcePlayback: SourceTurnPlayback = { modelDeferred: false };
     let dispatchedLen: number = 0;
     let lastUiMs: number = 0;
+    let acceptMtPartial: boolean = true;
 
-    const translated: string = await this.translatorEngine.translateStream(
-      asr.text,
-      langSnap,
-      (partial: string): void => {
-        const now: number = Date.now();
-        if (now - lastUiMs >= 40) {
-          lastUiMs = now;
-          activeRecord.translatedText = basePrevTranslation.length > 0
-            ? `${basePrevTranslation} ${partial}`
-            : partial;
-        }
-        const readyEnd: number = ClauseSplitter.findReadyClauseEnd(partial, dispatchedLen, langSnap.code);
-        if (readyEnd > dispatchedLen) {
-          const clause: string = partial.slice(dispatchedLen, readyEnd).trim();
-          dispatchedLen = readyEnd;
-          if (clause.length > 0) {
-            this.enqueuePlayback({
-              itemId: activeRecord.id,
-              text: clause,
-              lang: langSnap,
-              enqueuedAtMs: turn.capturedAtMs,
-            });
+    let translated: string;
+    try {
+      translated = await this.translatorEngine.translateStream(
+        asr.text,
+        langSnap,
+        (partial: string): void => {
+          if (!acceptMtPartial || !this.owns(stamp)) { return; }
+          const now: number = Date.now();
+          if (now - lastUiMs >= 40) {
+            lastUiMs = now;
+            activeRecord.translatedText = basePrevTranslation.length > 0
+              ? `${basePrevTranslation} ${partial}`
+              : partial;
+          }
+          const readyEnd: number = ClauseSplitter.findReadyClauseEnd(partial, dispatchedLen, langSnap.code);
+          if (readyEnd > dispatchedLen) {
+            const clause: string = partial.slice(dispatchedLen, readyEnd).trim();
+            dispatchedLen = readyEnd;
+            if (clause.length > 0) {
+              this.enqueuePlayback({
+                stamp: stamp,
+                source: sourcePlayback,
+                itemId: activeRecord.id,
+                text: clause,
+                lang: langSnap,
+                enqueuedAtMs: turn.capturedAtMs,
+              });
+            }
           }
         }
+      );
+    } catch (err) {
+      if (this.owns(stamp)) {
+        activeRecord.isTranslating = false;
+        this.callbacks.onSubtitlesChanged(this.subtitles.slice());
       }
-    );
-
+      throw err;
+    } finally {
+      acceptMtPartial = false;
+    }
+    if (!this.owns(stamp)) { return; }
     const translateMs: number = Date.now() - tMtStart;
     const mtStats: TranslationMetricStats | null = this.translatorEngine.getLastStats();
     const totalSubtitleMs: number = Math.max(0, Date.now() - turn.capturedAtMs);
@@ -546,6 +755,8 @@ export class InterpretationPipeline {
       : (dispatchedLen === 0 ? translated.trim() : '');
     if (remaining.length > 0) {
       this.enqueuePlayback({
+        stamp: stamp,
+        source: sourcePlayback,
         itemId: activeRecord.id,
         text: remaining,
         lang: langSnap,
@@ -575,9 +786,14 @@ export class InterpretationPipeline {
   }
 
   private enqueuePlayback(task: PlaybackQueueItem): void {
+    if (task.source.modelDeferred || !this.canSpeak(task.stamp) || !task.lang.supportsTts) { return; }
     this.playbackQueue.push(task);
-    if (!this.playingAudio) {
-      this.drainPlaybackQueue();
+    this.kickPlayback();
+  }
+
+  private kickPlayback(): void {
+    if (!this.playingAudio && this.manualPlayback === 0 && this.playbackQueue.length > 0) {
+      void this.drainPlaybackQueue();
     }
   }
 
@@ -588,59 +804,63 @@ export class InterpretationPipeline {
   private async drainPlaybackQueue(): Promise<void> {
     this.playingAudio = true;
     try {
-      while (this.running && this.playbackQueue.length > 0) {
+      while (this.manualPlayback === 0 && this.playbackQueue.length > 0) {
         const task: PlaybackQueueItem = this.playbackQueue.shift()!;
-        if (Date.now() - task.enqueuedAtMs > BACKPRESSURE_DROP_MS) {
-          hilog.warn(DOMAIN, TAG, 'Playback lagged > 10s, dropping stale utterance');
+        if (task.source.modelDeferred || !this.canSpeak(task.stamp) || Date.now() - task.enqueuedAtMs > BACKPRESSURE_DROP_MS) {
           continue;
         }
-        if (this.muted || this.isThermalHot()) {
-          continue;
-        }
-        this.callbacks.onPlayingSubtitleChanged(task.itemId);
+        let announcedPlaying: boolean = false;
         const clauses: string[] = ClauseSplitter.splitForStreaming(task.text);
-        for (let idx = 0; idx < clauses.length; idx++) {
-          if (!this.running || this.muted || this.isThermalHot()) {
-            break;
+        try {
+          for (let idx = 0; idx < clauses.length; idx++) {
+            if (!this.canSpeak(task.stamp) || task.source.modelDeferred) { break; }
+            if (!this.ttsEngine.isReady()) {
+              // Still make this first real request: TtsEngine emits the timer notice. Never retry
+              // old clauses (including later MT callbacks) if the model becomes ready mid-turn.
+              task.source.modelDeferred = true;
+            } else if (!announcedPlaying) {
+              announcedPlaying = true;
+              this.callbacks.onPlayingSubtitleChanged(task.itemId);
+            }
+            const played: boolean = await this.ttsEngine.streamSynthesizeAndPlay(
+              clauses[idx], task.lang, this.speechSpeed.rate, this.routeCtrl);
+            if (!played) { break; }
           }
-          await this.ttsEngine.streamSynthesizeAndPlay(
-            clauses[idx],
-            task.lang,
-            this.speechSpeed.rate,
-            this.routeCtrl
-          );
+        } finally {
+          if (announcedPlaying && this.canSpeak(task.stamp) && this.manualPlayback === 0) {
+            this.callbacks.onPlayingSubtitleChanged(null);
+          }
         }
-        this.callbacks.onPlayingSubtitleChanged(null);
       }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Playback failed: %{public}s', JSON.stringify(err));
     } finally {
       this.playingAudio = false;
-      this.callbacks.onPlayingSubtitleChanged(null);
+      this.kickPlayback();
     }
   }
 
   async replayText(text: string, targetLang: LanguageOption, itemId: number | null = null): Promise<boolean> {
-    if (text.trim().length === 0) {
-      return false;
-    }
-    if (itemId !== null) {
-      this.callbacks.onPlayingSubtitleChanged(itemId);
-    }
+    if (text.trim().length === 0 || !targetLang.supportsTts || this.paused || this.isThermalHot()) { return false; }
+    this.cancelPlayback();
+    const ticket: number = this.playbackSerial;
+    this.manualPlayback = ticket;
+    if (itemId !== null) { this.callbacks.onPlayingSubtitleChanged(itemId); }
     try {
       const clauses: string[] = ClauseSplitter.splitForStreaming(text);
       for (let i = 0; i < clauses.length; i++) {
+        if (this.manualPlayback !== ticket) { return false; }
         const played: boolean = await this.ttsEngine.streamSynthesizeAndPlay(
-          clauses[i],
-          targetLang,
-          this.speechSpeed.rate,
-          this.routeCtrl
-        );
-        if (!played) {
-          return false;
-        }
+          clauses[i], targetLang, this.speechSpeed.rate, this.routeCtrl, undefined, true);
+        if (!played) { return false; }
       }
-      return true;
+      return this.manualPlayback === ticket;
     } finally {
-      this.callbacks.onPlayingSubtitleChanged(null);
+      if (this.manualPlayback === ticket) {
+        this.manualPlayback = 0;
+        this.callbacks.onPlayingSubtitleChanged(null);
+        this.kickPlayback();
+      }
     }
   }
 
@@ -668,6 +888,7 @@ export class InterpretationPipeline {
       subtitles: this.subtitles.slice(),
       clusterSnapshot: this.speakerTracker.snapshot(),
     };
+    this.discardRecordWork();
     this.subtitles = [];
     this.speakerTracker.reset();
     this.callbacks.onSubtitlesChanged([]);
@@ -675,7 +896,18 @@ export class InterpretationPipeline {
     return snap;
   }
 
+  private discardRecordWork(): void {
+    this.recordSerial++;
+    this.pendingPauseWindows = 0;
+    this.segmentQueue = [];
+    this.probeOwner = 0;
+    this.lastTurnEndMs = 0;
+    this.vadWatchdog.reset();
+    this.cancelPlayback();
+  }
+
   restoreClearedSession(snap: SessionClearSnapshot): void {
+    this.discardRecordWork();
     this.subtitles = snap.subtitles.slice();
     this.speakerTracker.restore(snap.clusterSnapshot);
     this.callbacks.onSubtitlesChanged(this.subtitles);
@@ -683,6 +915,11 @@ export class InterpretationPipeline {
   }
 
   loadSessionRecords(records: SubtitleRecord[], speakers: SessionSpeakerItem[]): void {
+    // History belongs to the caller's confirmed Stop. Never fire-and-forget a physical mic close.
+    if (this.running || this.startTask !== null || this.captureStopUnconfirmed) {
+      throw new Error('请先确认麦克风已停止，再切换会话');
+    }
+    this.invalidateRun(); // Also revoke a manual replay of a stopped session.
     this.subtitles = records.slice();
     let maxId: number = 0;
     for (let i = 0; i < records.length; i++) {

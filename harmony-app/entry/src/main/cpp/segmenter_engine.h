@@ -37,6 +37,11 @@ public:
         int sample_rate,
         bool streaming_probe
     );
+    // Deterministic post-processing boundary: callers with a model and tests using
+    // fixed score tracks use the exact same smoothing, clean mask and timings.
+    static SegmentTurnsResult postprocess_logits(
+        const std::vector<float>& logits, int total_frames, int num_classes,
+        size_t used_samples, int sample_rate, bool streaming_probe);
     void release();
 
     const std::string& backend() const { return backend_; }

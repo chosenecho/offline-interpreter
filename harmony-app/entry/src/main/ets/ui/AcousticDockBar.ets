@@ -77,6 +77,9 @@ export struct AcousticDockBar {
   }
 
   private getCenterHintText(): string {
+    if (this.storeRef.captureStopPending) {
+      return '点击重试停止';
+    }
     if (this.holdingAction === 'PAUSE') {
       return '继续按住暂停';
     }
@@ -86,7 +89,7 @@ export struct AcousticDockBar {
     if (this.storeRef.loadingEngines) {
       return '准备中…';
     }
-    if (!this.storeRef.requiredModelsReady) {
+    if (!this.storeRef.interpretationModelsInstalled) {
       return this.storeRef.isDownloadingAny ? '下载中…' : '下载必需包';
     }
     if (!this.storeRef.isRunning) {
@@ -96,16 +99,13 @@ export struct AcousticDockBar {
   }
 
   private handleCoreTouch(event: TouchEvent): void {
-    if (this.storeRef.loadingEngines) {
-      return;
-    }
     if (event.type === TouchType.Down) {
       this.pressStartMs = Date.now();
       this.holdCompleted = false;
       this.holdProgress = 0;
       this.holdingAction = 'NONE';
 
-      if (this.storeRef.isRunning) {
+      if (this.storeRef.isRunning && !this.storeRef.captureStopPending) {
         const targetAction: 'PAUSE' | 'STOP' = this.storeRef.isPaused ? 'STOP' : 'PAUSE';
         this.cancelHoldTimer();
         this.holdTimerId = setInterval(() => {
@@ -143,7 +143,11 @@ export struct AcousticDockBar {
   }
 
   private handleQuickTap(): void {
-    if (!this.storeRef.requiredModelsReady) {
+    if (this.storeRef.captureStopPending) {
+      this.storeRef.stopInterpreting();
+      return;
+    }
+    if (!this.storeRef.interpretationModelsInstalled) {
       if (!this.storeRef.isDownloadingAny) {
         this.storeRef.downloadAllRequired();
       }
@@ -267,7 +271,7 @@ export struct AcousticDockBar {
                 .width(24)
                 .height(24)
                 .color(Color.White)
-            } else if (!this.storeRef.requiredModelsReady) {
+            } else if (!this.storeRef.interpretationModelsInstalled) {
               SymbolGlyph($r('sys.symbol.arrow_down_circle'))
                 .fontSize(24)
                 .fontColor([Color.White])

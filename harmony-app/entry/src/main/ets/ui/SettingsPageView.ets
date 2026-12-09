@@ -266,7 +266,7 @@ export struct SettingsPageView {
 
                 Blank()
 
-                Text('点喇叭试听')
+                Text(this.storeRef.playbackModelNoticeVisible ? '播报模型正在准备' : '点喇叭试听')
                   .fontSize(11)
                   .fontColor($r('sys.color.font_tertiary'))
               }
