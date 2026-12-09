@@ -17,11 +17,14 @@ import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo,
   EngineStatusSummary,
+  findKokoroEnVoice,
+  findKokoroZhVoice,
   findLanguageOption,
   findSensitivityConfig,
   findSpeechSpeedConfig,
   findVadSegmentationConfig,
   InterpretationSessionMeta,
+  KokoroVoiceOption,
   LanguageOption,
   ModelDownloadStatus,
   normalizeSourceLangLock,
@@ -77,6 +80,9 @@ export class InterpreterAppStore {
   @Trace public vadSegmentation: VadSegmentationConfig = findVadSegmentationConfig('BALANCED');
   @Trace public sensitivity: SensitivityConfig = findSensitivityConfig('STANDARD');
   @Trace public speechSpeed: SpeechSpeedConfig = findSpeechSpeedConfig('NORMAL');
+  @Trace public zhVoice: KokoroVoiceOption = findKokoroZhVoice('zf_001');
+  @Trace public enVoice: KokoroVoiceOption = findKokoroEnVoice('af_maple');
+  @Trace public previewingVoiceId: string = '';
   @Trace public largeSubtitleFont: boolean = false;
   @Trace public showLatencyDebug: boolean = false;
 
@@ -112,7 +118,7 @@ export class InterpreterAppStore {
   };
 
   @Trace public requiredModelsReady: boolean = false;
-  @Trace public totalRequiredMb: number = 2476;
+  @Trace public totalRequiredMb: number = 2492;
   @Trace public completedRequiredMb: number = 0;
   @Trace public isDownloadingAny: boolean = false;
   @Trace public modelVersionTick: number = 0;
@@ -160,6 +166,9 @@ export class InterpreterAppStore {
     this.largeSubtitleFont = saved.largeSubtitleFont;
     this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId);
+    this.zhVoice = findKokoroZhVoice(saved.zhVoiceId);
+    this.enVoice = findKokoroEnVoice(saved.enVoiceId);
+    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled;
     this.targetLang = findLanguageOption(saved.targetLangCode);
     this.lockedSourceLang = normalizeSourceLangLock(saved.lockedSourceLang);
@@ -305,6 +314,7 @@ export class InterpreterAppStore {
       await this.speakerEngine.init(this.modelManager);
       await this.translatorEngine.init(this.modelManager);
       await this.ttsEngine.initialize(this.modelManager);
+      this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
       this.enginesReady = this.translatorEngine.isReady() || this.asrEngine.isReady();
       this.engineStatus = {
         segmenterBackend: this.segmenterEngine.getBackendLabel(),
@@ -461,6 +471,36 @@ export class InterpreterAppStore {
     this.speechSpeed = findSpeechSpeedConfig(id);
     this.pipeline?.setSpeechSpeed(this.speechSpeed);
     await this.storage.saveString('speechSpeedId', id);
+  }
+
+  async selectZhVoice(id: string): Promise<void> {
+    this.zhVoice = findKokoroZhVoice(id);
+    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    await this.storage.saveString('zhVoiceId', this.zhVoice.id);
+  }
+
+  async selectEnVoice(id: string): Promise<void> {
+    this.enVoice = findKokoroEnVoice(id);
+    this.ttsEngine.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    await this.storage.saveString('enVoiceId', this.enVoice.id);
+  }
+
+  async previewVoice(voice: KokoroVoiceOption): Promise<void> {
+    if (!this.ttsEngine.isReady()) {
+      this.showTransientNotice('请先在离线语音包中下载语音播报包', 'warn', 2000);
+      return;
+    }
+    this.previewingVoiceId = voice.id;
+    try {
+      const ok: boolean = await this.ttsEngine.previewVoice(voice, this.speechSpeed.rate, this.routeCtrl);
+      if (!ok) {
+        this.showTransientNotice('音色试听失败，请检查语音包完整性', 'warn', 1800);
+      }
+    } finally {
+      if (this.previewingVoiceId === voice.id) {
+        this.previewingVoiceId = '';
+      }
+    }
   }
 
   async setLargeSubtitleFont(enabled: boolean): Promise<void> {

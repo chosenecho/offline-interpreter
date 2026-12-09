@@ -4,9 +4,13 @@ import { ClauseSplitter } from '../main/ets/ai/ClauseSplitter';
 import { HyMtPromptBuilder } from '../main/ets/ai/HyMtPromptBuilder';
 import { SpeakerAssignOutcome, SpeakerTracker } from '../main/ets/ai/SpeakerTracker';
 import {
+  findKokoroEnVoice,
+  findKokoroZhVoice,
   findLanguageOption,
   findSensitivityConfig,
   InterpretationSessionMeta,
+  KOKORO_EN_VOICES,
+  KOKORO_ZH_VOICES,
   normalizeSourceLangLock,
   SessionGroupSection,
   StoredSessionPayload,
@@ -210,6 +214,21 @@ export default function coreLogicTest(): void {
       expect(md.indexOf('# 今天会议') === 0).assertTrue();
       expect(md.indexOf('时长：01:00') > 0).assertTrue();
       expect(buildExportFilename('Q4/预算:评审?', 'md')).assertEqual('Q4_预算_评审_.md');
+    });
+
+    it('kokoroVoiceCatalogAndLanguageTtsFlagsAreConsistent', 0, () => {
+      expect(KOKORO_ZH_VOICES.length).assertEqual(8);
+      expect(KOKORO_EN_VOICES.length).assertEqual(3);
+      expect(findKokoroZhVoice('zf_001').sid).assertEqual(3);
+      expect(findKokoroZhVoice('zm_010').sid).assertEqual(59);
+      expect(findKokoroZhVoice('invalid_id').id).assertEqual('zf_001');
+      expect(findKokoroEnVoice('af_maple').sid).assertEqual(0);
+      expect(findKokoroEnVoice('bf_vale').sid).assertEqual(2);
+      expect(findKokoroEnVoice('invalid_id').id).assertEqual('af_maple');
+
+      expect(findLanguageOption('zh').supportsTts).assertTrue();
+      expect(findLanguageOption('en').supportsTts).assertTrue();
+      expect(findLanguageOption('ja').supportsTts).assertFalse();
     });
   });
 }

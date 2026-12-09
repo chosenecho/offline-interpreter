@@ -1,8 +1,12 @@
 import {
+  KOKORO_EN_VOICES,
+  KOKORO_ZH_VOICES,
+  KokoroVoiceOption,
   SENSITIVITY_PRESETS,
   SensitivityConfig,
   SPEECH_SPEED_OPTIONS,
   SpeechSpeedConfig,
+  TtsVoiceLangGroup,
   VAD_SEGMENTATION_PRESETS,
   VadSegmentationConfig,
 } from '../model/InterpreterModels';
@@ -19,6 +23,7 @@ export struct SettingsPageView {
 
   @Local hotwordsDraft: string = '';
   @Local advancedExpanded: boolean = false;
+  @Local activeVoiceTab: TtsVoiceLangGroup = 'zh';
 
   private readonly storeRef = interpreterStore;
 
@@ -39,6 +44,92 @@ export struct SettingsPageView {
       this.storeRef.setAsrHotwords(trimmed);
       this.storeRef.showTransientNotice(trimmed.length > 0 ? '专有名词已保存' : '已清空专有名词', 'ok', 1500);
     }
+  }
+
+  private isVoiceSelected(voice: KokoroVoiceOption): boolean {
+    if (voice.langGroup === 'en') {
+      return this.storeRef.enVoice.id === voice.id;
+    }
+    return this.storeRef.zhVoice.id === voice.id;
+  }
+
+  private handleSelectVoice(voice: KokoroVoiceOption): void {
+    this.storeRef.triggerHaptic(10);
+    if (voice.langGroup === 'en') {
+      void this.storeRef.selectEnVoice(voice.id);
+    } else {
+      void this.storeRef.selectZhVoice(voice.id);
+    }
+  }
+
+  @Builder
+  private buildVoiceChip(voice: KokoroVoiceOption): void {
+    Row({ space: 6 }) {
+      Column({ space: 2 }) {
+        Text(voice.name)
+          .fontSize(13)
+          .fontWeight(this.isVoiceSelected(voice) ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(
+            this.isVoiceSelected(voice)
+              ? $r('app.color.fluid_blue')
+              : $r('sys.color.font_primary')
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+
+        Text(voice.tag)
+          .fontSize(11)
+          .fontColor($r('sys.color.font_tertiary'))
+          .maxLines(1)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      // 离线试听按钮
+      Button() {
+        SymbolGlyph($r('sys.symbol.speaker_wave_2'))
+          .fontSize(14)
+          .fontColor([
+            this.storeRef.previewingVoiceId === voice.id
+              ? Color.White
+              : (this.isVoiceSelected(voice) ? $r('app.color.fluid_blue') : $r('sys.color.icon_secondary')),
+          ])
+      }
+      .width(28)
+      .height(28)
+      .type(ButtonType.Circle)
+      .backgroundColor(
+        this.storeRef.previewingVoiceId === voice.id
+          ? $r('app.color.fluid_blue')
+          : $r('app.color.surface_card')
+      )
+      .hitTestBehavior(HitTestMode.Block)
+      .onClick(() => {
+        this.handleSelectVoice(voice);
+        void this.storeRef.previewVoice(voice);
+      })
+    }
+    .width('48.5%')
+    .padding({ left: 11, right: 8, top: 9, bottom: 9 })
+    .margin({ bottom: 8 })
+    .borderRadius(14)
+    .backgroundColor(
+      this.isVoiceSelected(voice)
+        ? $r('app.color.playing_highlight_bg')
+        : $r('app.color.surface_elevated')
+    )
+    .border({
+      width: this.isVoiceSelected(voice) ? 1.0 : 0.5,
+      color: this.isVoiceSelected(voice)
+        ? $r('app.color.fluid_blue')
+        : $r('app.color.hairline_divider'),
+    })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.handleSelectVoice(voice);
+    })
   }
 
   @Builder
@@ -123,6 +214,75 @@ export struct SettingsPageView {
               .padding(3)
               .borderRadius(20)
               .backgroundColor($r('app.color.surface_elevated'))
+            }
+            .width('100%')
+
+            Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
+
+            // 播报音色（Kokoro-82M 离线多音色）
+            Column({ space: 10 }) {
+              Row() {
+                Text('播报音色')
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_primary'))
+                Blank()
+                Text(`${this.storeRef.zhVoice.name} · ${this.storeRef.enVoice.name}`)
+                  .fontSize(12)
+                  .fontColor($r('app.color.fluid_blue'))
+                  .maxLines(1)
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                Row({ space: 4 }) {
+                  Button('中文音色')
+                    .height(30)
+                    .padding({ left: 12, right: 12 })
+                    .type(ButtonType.Capsule)
+                    .fontSize(12)
+                    .fontWeight(this.activeVoiceTab === 'zh' ? FontWeight.Medium : FontWeight.Regular)
+                    .fontColor(this.activeVoiceTab === 'zh' ? Color.White : $r('sys.color.font_primary'))
+                    .backgroundColor(this.activeVoiceTab === 'zh' ? $r('app.color.fluid_blue') : Color.Transparent)
+                    .onClick(() => {
+                      this.activeVoiceTab = 'zh';
+                    })
+
+                  Button('英语音色')
+                    .height(30)
+                    .padding({ left: 12, right: 12 })
+                    .type(ButtonType.Capsule)
+                    .fontSize(12)
+                    .fontWeight(this.activeVoiceTab === 'en' ? FontWeight.Medium : FontWeight.Regular)
+                    .fontColor(this.activeVoiceTab === 'en' ? Color.White : $r('sys.color.font_primary'))
+                    .backgroundColor(this.activeVoiceTab === 'en' ? $r('app.color.fluid_blue') : Color.Transparent)
+                    .onClick(() => {
+                      this.activeVoiceTab = 'en';
+                    })
+                }
+                .padding(3)
+                .borderRadius(18)
+                .backgroundColor($r('app.color.surface_elevated'))
+
+                Blank()
+
+                Text('点喇叭试听')
+                  .fontSize(11)
+                  .fontColor($r('sys.color.font_tertiary'))
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+                ForEach(
+                  this.activeVoiceTab === 'zh' ? KOKORO_ZH_VOICES : KOKORO_EN_VOICES,
+                  (voice: KokoroVoiceOption) => {
+                    this.buildVoiceChip(voice)
+                  },
+                  (voice: KokoroVoiceOption): string => voice.id
+                )
+              }
+              .width('100%')
             }
             .width('100%')
 

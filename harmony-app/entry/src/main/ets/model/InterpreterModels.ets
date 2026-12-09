@@ -42,25 +42,78 @@ export interface LanguageOption {
   flag: string;
   displayName: string;
   shortLabel: string;
-  coreSpeechCode: string;
-  supportsSystemNpuTts: boolean;
-  supportsKokoroTts: boolean;
+  supportsTts: boolean;
 }
 
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
-  { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', coreSpeechCode: 'zh-CN', supportsSystemNpuTts: true, supportsKokoroTts: true },
-  { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', coreSpeechCode: 'en-US', supportsSystemNpuTts: true, supportsKokoroTts: true },
-  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
-  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
-  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
-  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
-  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
-  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
-  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
-  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: true },
-  { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
-  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', coreSpeechCode: '', supportsSystemNpuTts: false, supportsKokoroTts: false },
+  { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', supportsTts: true },
+  { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', supportsTts: true },
+  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', supportsTts: false },
+  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', supportsTts: false },
+  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', supportsTts: false },
+  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', supportsTts: false },
+  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', supportsTts: false },
+  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', supportsTts: false },
+  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: false },
+  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: false },
+  { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', supportsTts: false },
+  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: false },
 ];
+
+export type TtsVoiceLangGroup = 'zh' | 'en';
+
+export interface KokoroVoiceOption {
+  id: string;
+  sid: number;
+  langGroup: TtsVoiceLangGroup;
+  gender: 'F' | 'M';
+  name: string;
+  tag: string;
+  sampleText: string;
+}
+
+/**
+ * Kokoro-82M v1.1-zh 精选中文音色（sid 严格对应 sherpa-onnx voices.bin 103 音色表）。
+ */
+export const KOKORO_ZH_VOICES: KokoroVoiceOption[] = [
+  { id: 'zf_001', sid: 3, langGroup: 'zh', gender: 'F', name: '清雅女声', tag: '推荐', sampleText: '你好，这是清雅女声，离线同声传译已就绪。' },
+  { id: 'zf_002', sid: 4, langGroup: 'zh', gender: 'F', name: '温柔女声', tag: '柔和', sampleText: '你好，这是温柔女声，听起来更轻松自然。' },
+  { id: 'zf_003', sid: 5, langGroup: 'zh', gender: 'F', name: '明快女声', tag: '干练', sampleText: '你好，这是明快女声，适合快节奏会议播报。' },
+  { id: 'zf_006', sid: 8, langGroup: 'zh', gender: 'F', name: '知性女声', tag: '大方', sampleText: '你好，这是知性女声，适合商务沟通与演讲。' },
+  { id: 'zm_010', sid: 59, langGroup: 'zh', gender: 'M', name: '沉稳男声', tag: '推荐', sampleText: '你好，这是沉稳男声，离线同声传译已就绪。' },
+  { id: 'zm_009', sid: 58, langGroup: 'zh', gender: 'M', name: '醇厚男声', tag: '磁性', sampleText: '你好，这是醇厚男声，声音浑厚清晰。' },
+  { id: 'zm_011', sid: 60, langGroup: 'zh', gender: 'M', name: '清晰男声', tag: '播音', sampleText: '你好，这是清晰男声，适合会议实时同传。' },
+  { id: 'zm_013', sid: 62, langGroup: 'zh', gender: 'M', name: '温和男声', tag: '亲切', sampleText: '你好，这是温和男声，适合面对面交流。' },
+];
+
+/**
+ * Kokoro-82M v1.1-zh 官方英语音色（sid 0~2）。
+ */
+export const KOKORO_EN_VOICES: KokoroVoiceOption[] = [
+  { id: 'af_maple', sid: 0, langGroup: 'en', gender: 'F', name: 'Maple', tag: '美式女声', sampleText: 'Hello, I am Maple. Offline voice interpretation is ready.' },
+  { id: 'af_sol', sid: 1, langGroup: 'en', gender: 'F', name: 'Sol', tag: '美式清亮', sampleText: 'Hello, I am Sol. Clear and crisp for live meetings.' },
+  { id: 'bf_vale', sid: 2, langGroup: 'en', gender: 'F', name: 'Vale', tag: '英式沉稳', sampleText: 'Hello, I am Vale. Speaking in a calm British accent.' },
+];
+
+export function findKokoroZhVoice(id: string): KokoroVoiceOption {
+  const normalized: string = id.trim().toLowerCase();
+  for (let i = 0; i < KOKORO_ZH_VOICES.length; i++) {
+    if (KOKORO_ZH_VOICES[i].id === normalized) {
+      return KOKORO_ZH_VOICES[i];
+    }
+  }
+  return KOKORO_ZH_VOICES[0];
+}
+
+export function findKokoroEnVoice(id: string): KokoroVoiceOption {
+  const normalized: string = id.trim().toLowerCase();
+  for (let i = 0; i < KOKORO_EN_VOICES.length; i++) {
+    if (KOKORO_EN_VOICES[i].id === normalized) {
+      return KOKORO_EN_VOICES[i];
+    }
+  }
+  return KOKORO_EN_VOICES[0];
+}
 
 export function findLanguageOption(code: string): LanguageOption {
   const normalized: string = code.trim().toLowerCase();

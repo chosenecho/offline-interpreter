@@ -34,7 +34,7 @@ export struct LanguagePopover {
   private async handleSelectTarget(opt: LanguageOption): Promise<void> {
     await this.storeRef.selectTargetLang(opt.code);
     this.storeRef.triggerHaptic(12);
-    if (!opt.supportsSystemNpuTts && !opt.supportsKokoroTts) {
+    if (!opt.supportsTts) {
       this.storeRef.showTransientNotice(`已切为${opt.displayName}（仅显示字幕）`, 'info', 2000);
     } else {
       this.storeRef.showTransientNotice(`已切为译成${opt.displayName}`, 'ok', 1300);

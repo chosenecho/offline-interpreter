@@ -319,6 +319,10 @@ export class StreamingAudioSession {
     });
   }
 
+  isAborted(): boolean {
+    return this.released || this.isAbortedFn();
+  }
+
   pushPcmBytes(chunk: Uint8Array): void {
     if (this.released || chunk.byteLength === 0) {
       return;

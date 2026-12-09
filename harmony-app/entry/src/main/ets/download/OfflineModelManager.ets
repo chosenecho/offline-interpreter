@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { BusinessError, request } from '@kit.BasicServicesKit';
+import { BusinessError, request, zlib } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -103,9 +103,9 @@ export class OfflineModelManager {
     {
       kind: 'KOKORO_MULTILINGUAL_TTS',
       id: 'kokoro_multilingual_tts',
-      name: '多语种语音播报包',
-      description: '支持日/法/西/意/葡等多语种离线语音播报',
-      sizeMb: 160,
+      name: '离线语音播报包（Kokoro）',
+      description: '中英文多音色离线语音播报，无需系统语音引擎',
+      sizeMb: 176,
       required: true,
       files: [
         {
@@ -119,6 +119,26 @@ export class OfflineModelManager {
         {
           url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/tokens.txt`,
           relativePath: 'kokoro-tts/tokens.txt',
+        },
+        {
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/lexicon-us-en.txt`,
+          relativePath: 'kokoro-tts/lexicon-us-en.txt',
+        },
+        {
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/lexicon-zh.txt`,
+          relativePath: 'kokoro-tts/lexicon-zh.txt',
+        },
+        {
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/date-zh.fst`,
+          relativePath: 'kokoro-tts/date-zh.fst',
+        },
+        {
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/number-zh.fst`,
+          relativePath: 'kokoro-tts/number-zh.fst',
+        },
+        {
+          url: `${MS_BASE}/liaowenbin/kokoro-int8-multi-lang-v1_1/resolve/master/phone-zh.fst`,
+          relativePath: 'kokoro-tts/phone-zh.fst',
         },
       ],
     },
@@ -207,6 +227,66 @@ export class OfflineModelManager {
   getTranslatorGgufPath(): string | null {
     const rel: string = 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf';
     return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getKokoroEspeakDataDir(): string {
+    return this.filePath('kokoro-tts/espeak-ng-data');
+  }
+
+  hasKokoroEspeakData(): boolean {
+    const required: string[] = [
+      'kokoro-tts/espeak-ng-data/phontab',
+      'kokoro-tts/espeak-ng-data/phonindex',
+      'kokoro-tts/espeak-ng-data/phondata',
+      'kokoro-tts/espeak-ng-data/intonations',
+    ];
+    for (let i = 0; i < required.length; i++) {
+      if (!this.hasFile(required[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 首次将随包内置的 rawfile/espeak-ng-data.zip 解压至沙箱 models/kokoro-tts/espeak-ng-data/，
+   * 供 sherpa-onnx Kokoro 音素化使用（完全离线、不走网络）。
+   */
+  async ensureKokoroEspeakData(): Promise<string | null> {
+    const targetDir: string = this.getKokoroEspeakDataDir();
+    if (this.hasKokoroEspeakData()) {
+      return targetDir;
+    }
+    if (this.context === null || this.modelsRoot.length === 0) {
+      return null;
+    }
+    const tempZipPath: string = `${this.context.cacheDir}/espeak-ng-data.zip`;
+    try {
+      const rawBytes: Uint8Array = await this.context.resourceManager.getRawFileContent('espeak-ng-data.zip');
+      const zipFile: fileIo.File = fileIo.openSync(
+        tempZipPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      try {
+        const buf: ArrayBuffer = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+        fileIo.writeSync(zipFile.fd, buf);
+      } finally {
+        fileIo.closeSync(zipFile);
+      }
+      this.ensureDir(targetDir);
+      await zlib.decompressFile(tempZipPath, targetDir);
+      try {
+        if (fileIo.accessSync(tempZipPath)) {
+          fileIo.unlinkSync(tempZipPath);
+        }
+      } catch (_e) {
+        // ignore cleanup error
+      }
+      return this.hasKokoroEspeakData() ? targetDir : null;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Extract espeak-ng-data.zip failed: %{public}s', JSON.stringify(err));
+      return null;
+    }
   }
 
   addListener(cb: ModelStatusChangeListener): void {

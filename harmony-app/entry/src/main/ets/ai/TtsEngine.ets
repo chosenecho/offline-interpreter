@@ -1,4 +1,3 @@
-import { textToSpeech } from '@kit.CoreSpeechKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   OfflineTts,
@@ -9,101 +8,91 @@ import {
   TtsOutput,
 } from 'sherpa_onnx';
 import { OfflineModelManager } from '../download/OfflineModelManager';
-import { LanguageOption } from '../model/InterpreterModels';
+import { KokoroVoiceOption, LanguageOption } from '../model/InterpreterModels';
 import { AudioRouteController, StreamingAudioSession } from '../system/AudioRouteController';
 
 const DOMAIN: number = 0x3210;
 const TAG: string = 'TtsEngine';
 
+interface KokoroChunkData {
+  samples: Float32Array;
+  progress: number;
+}
+
 /**
- * 精简单一流式离线 TTS 引擎（v2.0）：
- * - 移除重复的整句 synthesize() 状态机，实时同传与历史回放统一走流式 PCM 播报通道；
- * - 中/英优先走鸿蒙系统 @kit.CoreSpeechKit NPU（onData 截获首包直推 AudioRenderer）；
- * - 日/韩/粤或系统引擎不可用时无缝回退 Kokoro-82M INT8。
+ * 纯离线 Kokoro-82M v1.1-zh 流式 TTS 引擎：
+ * - 不依赖鸿蒙系统 CoreSpeechKit，全链路端侧 sherpa-onnx ONNX INT8 推理；
+ * - 完整挂载 espeak-ng-data + 中英词典（lexicon-us-en/zh）+ 中文数字/日期/电话规整 FST；
+ * - 通过 TtsInput.callback 逐句流式回推 24kHz PCM 至 AudioRenderer，静音/停止立即中止合成；
+ * - 支持中/英独立音色切换与离线一键试听。
  */
 export class TtsEngine {
-  private zhEngine: textToSpeech.TextToSpeechEngine | null = null;
-  private enEngine: textToSpeech.TextToSpeechEngine | null = null;
   private kokoroTts: OfflineTts | null = null;
   private backendLabel: string = '未初始化';
-  private reqCounter: number = 1;
+  private zhVoiceSid: number = 3;
+  private enVoiceSid: number = 0;
 
   getBackendLabel(): string {
     return this.backendLabel;
   }
 
+  isReady(): boolean {
+    return this.kokoroTts !== null;
+  }
+
+  setVoices(zhSid: number, enSid: number): void {
+    this.zhVoiceSid = zhSid;
+    this.enVoiceSid = enSid;
+  }
+
   async initialize(modelManager: OfflineModelManager): Promise<void> {
     this.release();
-    let coreOk: boolean = false;
 
-    if (canIUse('SystemCapability.AI.TextToSpeech')) {
-      try {
-        const zhParams: textToSpeech.CreateEngineParams = {
-          language: 'zh-CN',
-          person: 13,
-          online: 1,
-          extraParams: {
-            'style': 'interaction-broadcast',
-            'locate': 'CN',
-            'name': 'OfflineInterpreterZh',
-            'isBackStage': true,
-          },
-        };
-        this.zhEngine = await textToSpeech.createEngine(zhParams);
-        coreOk = true;
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'CoreSpeechKit zh-CN skipped: %{public}s', JSON.stringify(err));
-        this.zhEngine = null;
-      }
-
-      try {
-        const enParams: textToSpeech.CreateEngineParams = {
-          language: 'en-US',
-          person: 8,
-          online: 1,
-          extraParams: {
-            'style': 'interaction-broadcast',
-            'locate': 'CN',
-            'name': 'OfflineInterpreterEn',
-            'isBackStage': true,
-          },
-        };
-        this.enEngine = await textToSpeech.createEngine(enParams);
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'CoreSpeechKit en-US skipped: %{public}s', JSON.stringify(err));
-        this.enEngine = null;
-      }
+    if (!modelManager.isKindReady('KOKORO_MULTILINGUAL_TTS')) {
+      this.backendLabel = '未下载语音包';
+      return;
     }
 
-    if (modelManager.isKindReady('KOKORO_MULTILINGUAL_TTS')) {
-      try {
-        const kokoroCfg: OfflineTtsKokoroModelConfig = new OfflineTtsKokoroModelConfig();
-        kokoroCfg.model = modelManager.filePath('kokoro-tts/model.int8.onnx');
-        kokoroCfg.voices = modelManager.filePath('kokoro-tts/voices.bin');
-        kokoroCfg.tokens = modelManager.filePath('kokoro-tts/tokens.txt');
-
-        const modelCfg: OfflineTtsModelConfig = new OfflineTtsModelConfig();
-        modelCfg.kokoro = kokoroCfg;
-        modelCfg.numThreads = 2;
-        modelCfg.provider = 'cpu';
-
-        const ttsCfg: OfflineTtsConfig = new OfflineTtsConfig();
-        ttsCfg.model = modelCfg;
-        this.kokoroTts = new OfflineTts(ttsCfg);
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'Kokoro-82M init failed: %{public}s', JSON.stringify(err));
-        this.kokoroTts = null;
-      }
+    const espeakDir: string | null = await modelManager.ensureKokoroEspeakData();
+    if (espeakDir === null) {
+      this.backendLabel = '音素数据解压失败';
+      hilog.error(DOMAIN, TAG, 'Kokoro init aborted: espeak-ng-data unavailable');
+      return;
     }
 
-    if (coreOk && this.kokoroTts !== null) {
-      this.backendLabel = 'CoreSpeechKit NPU + Kokoro-82M';
-    } else if (coreOk) {
-      this.backendLabel = 'CoreSpeechKit NPU (中/英)';
-    } else if (this.kokoroTts !== null) {
-      this.backendLabel = 'Kokoro-82M CPU';
-    } else {
-      this.backendLabel = '仅字幕模式';
+    try {
+      const kokoroCfg: OfflineTtsKokoroModelConfig = new OfflineTtsKokoroModelConfig();
+      kokoroCfg.model = modelManager.filePath('kokoro-tts/model.int8.onnx');
+      kokoroCfg.voices = modelManager.filePath('kokoro-tts/voices.bin');
+      kokoroCfg.tokens = modelManager.filePath('kokoro-tts/tokens.txt');
+      kokoroCfg.dataDir = espeakDir;
+      kokoroCfg.lexicon = `${modelManager.filePath('kokoro-tts/lexicon-us-en.txt')},${modelManager.filePath('kokoro-tts/lexicon-zh.txt')}`;
+
+      const modelCfg: OfflineTtsModelConfig = new OfflineTtsModelConfig();
+      modelCfg.kokoro = kokoroCfg;
+      modelCfg.numThreads = 4;
+      modelCfg.provider = 'cpu';
+
+      const ttsCfg: OfflineTtsConfig = new OfflineTtsConfig();
+      ttsCfg.model = modelCfg;
+      ttsCfg.ruleFsts = `${modelManager.filePath('kokoro-tts/date-zh.fst')},${modelManager.filePath('kokoro-tts/number-zh.fst')},${modelManager.filePath('kokoro-tts/phone-zh.fst')}`;
+      ttsCfg.maxNumSentences = 1;
+      ttsCfg.silenceScale = 0.2;
+
+      this.kokoroTts = new OfflineTts(ttsCfg);
+      const srKhz: number = Math.round(this.kokoroTts.sampleRate / 1000);
+      this.backendLabel = `Kokoro-82M (${srKhz}kHz · ${this.kokoroTts.numSpeakers}音色)`;
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'Kokoro-82M initialized: sampleRate=%{public}d, numSpeakers=%{public}d',
+        this.kokoroTts.sampleRate,
+        this.kokoroTts.numSpeakers
+      );
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Kokoro-82M init failed: %{public}s', JSON.stringify(err));
+      this.kokoroTts = null;
+      this.backendLabel = 'Kokoro 初始化失败';
     }
   }
 
@@ -114,146 +103,37 @@ export class TtsEngine {
     routeCtrl: AudioRouteController,
     onFirstAudioByte?: () => void
   ): Promise<boolean> {
-    const clean: string = text.trim();
-    if (clean.length === 0) {
+    if (this.kokoroTts === null || !targetLang.supportsTts) {
       return false;
     }
-
-    const coreEngine: textToSpeech.TextToSpeechEngine | null = this.pickCoreEngine(targetLang.code);
-    if (coreEngine !== null) {
-      const ok: boolean = await this.streamCoreSpeech(coreEngine, clean, speed, routeCtrl, onFirstAudioByte);
-      if (ok) {
-        return true;
-      }
-    }
-
-    if (this.kokoroTts !== null && targetLang.supportsKokoroTts) {
-      return this.streamKokoro(clean, targetLang.code, speed, routeCtrl, onFirstAudioByte);
-    }
-    return false;
+    const sid: number = targetLang.code === 'en' ? this.enVoiceSid : this.zhVoiceSid;
+    return this.streamKokoroBySid(text, sid, speed, routeCtrl, onFirstAudioByte);
   }
 
-  private pickCoreEngine(langCode: string): textToSpeech.TextToSpeechEngine | null {
-    if (langCode === 'zh') {
-      return this.zhEngine;
-    }
-    if (langCode === 'en') {
-      return this.enEngine ?? this.zhEngine;
-    }
-    return null;
-  }
-
-  private async streamCoreSpeech(
-    engine: textToSpeech.TextToSpeechEngine,
-    text: string,
+  async previewVoice(
+    voice: KokoroVoiceOption,
     speed: number,
-    routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void
+    routeCtrl: AudioRouteController
   ): Promise<boolean> {
-    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(16000, 1.0);
-    if (session === null) {
+    if (this.kokoroTts === null) {
       return false;
     }
-    const reqId: string = `tts_${Date.now()}_${this.reqCounter++}`;
-    let gotAnyAudio: boolean = false;
-    let firstFired: boolean = false;
-
-    const synthDone: Promise<boolean> = new Promise<boolean>((resolve: (ok: boolean) => void) => {
-      let settled: boolean = false;
-      const done = (ok: boolean): void => {
-        if (!settled) {
-          settled = true;
-          session.endInput();
-          resolve(ok);
-        }
-      };
-
-      const listener: textToSpeech.SpeakListener = {
-        onStart: (_requestId: string, _response: textToSpeech.StartResponse): void => {},
-        onData: (_requestId: string, audioData: ArrayBuffer, _response: textToSpeech.SynthesisResponse): void => {
-          if (audioData.byteLength === 0) {
-            return;
-          }
-          gotAnyAudio = true;
-          if (!firstFired) {
-            firstFired = true;
-            if (onFirstAudioByte !== undefined) {
-              onFirstAudioByte();
-            }
-          }
-          const copy: Uint8Array = new Uint8Array(audioData.byteLength);
-          copy.set(new Uint8Array(audioData));
-          session.pushPcmBytes(copy);
-        },
-        onComplete: (_requestId: string, _response: textToSpeech.CompleteResponse): void => {
-          done(gotAnyAudio);
-        },
-        onStop: (_requestId: string, _response: textToSpeech.StopResponse): void => {
-          done(gotAnyAudio);
-        },
-        onError: (_requestId: string, errCode: number, errMsg: string): void => {
-          hilog.warn(DOMAIN, TAG, 'CoreSpeechKit error %{public}d: %{public}s', errCode, errMsg);
-          done(false);
-        },
-      };
-
-      try {
-        engine.setListener(listener);
-        const speakParams: textToSpeech.SpeakParams = {
-          requestId: reqId,
-          extraParams: {
-            'speed': Math.max(0.5, Math.min(2.0, speed)),
-            'volume': 1.0,
-            'pitch': 1.0,
-            'audioType': 'pcm',
-            'playType': 0,
-            'queueMode': 0,
-          },
-        };
-        engine.speak(text, speakParams);
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'CoreSpeechKit speak exception: %{public}s', JSON.stringify(err));
-        done(false);
-      }
-
-      setTimeout(() => {
-        done(gotAnyAudio);
-      }, 10000);
-    });
-
-    const synthOk: boolean = await synthDone;
-    if (!synthOk) {
-      await session.release();
-      return false;
-    }
-    return session.waitAndRelease();
+    routeCtrl.abortPlayback();
+    return this.streamKokoroBySid(voice.sampleText, voice.sid, speed, routeCtrl);
   }
 
-  private mapKokoroSid(langCode: string): number {
-    if (langCode === 'ja') {
-      return 38;
+  private float32ToPcm16Bytes(samples: Float32Array): Uint8Array {
+    const pcm16: Int16Array = new Int16Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const clamped: number = Math.max(-1.0, Math.min(1.0, samples[i]));
+      pcm16[i] = Math.round(clamped * 32767);
     }
-    if (langCode === 'es') {
-      return 28;
-    }
-    if (langCode === 'fr') {
-      return 31;
-    }
-    if (langCode === 'it') {
-      return 36;
-    }
-    if (langCode === 'pt') {
-      return 43;
-    }
-    if (langCode === 'zh') {
-      return 46;
-    }
-    return 0;
+    return new Uint8Array(pcm16.buffer);
   }
 
-  private async streamKokoro(
+  private async streamKokoroBySid(
     text: string,
-    langCode: string,
+    sid: number,
     speed: number,
     routeCtrl: AudioRouteController,
     onFirstAudioByte?: () => void
@@ -261,53 +141,71 @@ export class TtsEngine {
     if (this.kokoroTts === null) {
       return false;
     }
+    const clean: string = text.trim();
+    if (clean.length === 0) {
+      return false;
+    }
+
+    const safeSid: number = Math.max(0, Math.min(this.kokoroTts.numSpeakers - 1, sid));
+    const safeSpeed: number = Math.max(0.6, Math.min(1.8, speed));
+    const sampleRate: number = this.kokoroTts.sampleRate > 0 ? this.kokoroTts.sampleRate : 24000;
+    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0);
+    if (session === null) {
+      return false;
+    }
+
+    let gotAnyAudio: boolean = false;
+    let firstFired: boolean = false;
+
     try {
       const input: TtsInput = new TtsInput();
-      input.text = text;
-      input.sid = this.mapKokoroSid(langCode);
-      input.speed = speed;
+      input.text = clean;
+      input.sid = safeSid;
+      input.speed = safeSpeed;
+      input.enableExternalBuffer = true;
+      input.callback = (chunk: KokoroChunkData): number => {
+        if (session.isAborted()) {
+          return 0;
+        }
+        if (chunk.samples.length > 0) {
+          gotAnyAudio = true;
+          if (!firstFired) {
+            firstFired = true;
+            if (onFirstAudioByte !== undefined) {
+              onFirstAudioByte();
+            }
+          }
+          session.pushPcmBytes(this.float32ToPcm16Bytes(chunk.samples));
+        }
+        return 1;
+      };
+
       const out: TtsOutput = await this.kokoroTts.generateAsync(input);
-      if (out.samples.length === 0) {
-        return false;
+      if (!gotAnyAudio && out.samples.length > 0 && !session.isAborted()) {
+        gotAnyAudio = true;
+        if (!firstFired) {
+          firstFired = true;
+          if (onFirstAudioByte !== undefined) {
+            onFirstAudioByte();
+          }
+        }
+        session.pushPcmBytes(this.float32ToPcm16Bytes(out.samples));
       }
-      const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(out.sampleRate, 1.0);
-      if (session === null) {
-        return false;
-      }
-      const pcm16: Int16Array = new Int16Array(out.samples.length);
-      for (let i = 0; i < out.samples.length; i++) {
-        const clamped: number = Math.max(-1.0, Math.min(1.0, out.samples[i]));
-        pcm16[i] = Math.round(clamped * 32767);
-      }
-      if (onFirstAudioByte !== undefined) {
-        onFirstAudioByte();
-      }
-      session.pushPcmBytes(new Uint8Array(pcm16.buffer));
+
       session.endInput();
-      return session.waitAndRelease();
+      if (!gotAnyAudio) {
+        await session.release();
+        return false;
+      }
+      return await session.waitAndRelease();
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'Kokoro synth failed: %{public}s', JSON.stringify(err));
+      hilog.warn(DOMAIN, TAG, 'Kokoro synth failed (sid=%{public}d): %{public}s', safeSid, JSON.stringify(err));
+      await session.release();
       return false;
     }
   }
 
   release(): void {
-    if (this.zhEngine !== null) {
-      try {
-        this.zhEngine.shutdown();
-      } catch (_e) {
-        // ignore
-      }
-      this.zhEngine = null;
-    }
-    if (this.enEngine !== null) {
-      try {
-        this.enEngine.shutdown();
-      } catch (_e) {
-        // ignore
-      }
-      this.enEngine = null;
-    }
     this.kokoroTts = null;
   }
 }
