@@ -1,5 +1,6 @@
 import { SensitivityConfig, SpeakerDecisionResult } from '../../model/InterpreterModels';
 import { SpeakerAnalysis, Transcript } from '../contracts/PipelineTypes';
+import { detectTextLanguage } from '../layers/asr/TextLanguage';
 
 const MIN_DURATION_FOR_SV_S: number = 0.80;
 
@@ -15,10 +16,15 @@ export class RoutingPolicy {
     voiceprintActive: boolean,
     sensitivity: SensitivityConfig
   ): SpeakerDecisionResult {
-    const languageTrusted: boolean =
-      transcript.langBasis === 'manual' || transcript.langBasis === 'script';
+    // Keep Qwen's language for display/metadata, not for deciding who spoke.
+    // The prior ASR used script evidence and treated guessed English as tentative.
+    const useLegacyEvidence: boolean = transcript.langBasis === 'model';
+    const routingLang: string = useLegacyEvidence ? detectTextLanguage(transcript.text) : transcript.lang;
+    const languageTrusted: boolean = useLegacyEvidence
+      ? routingLang !== 'en' && routingLang !== 'und'
+      : transcript.langBasis === 'manual' || transcript.langBasis === 'script';
     return RoutingPolicy.decideFromFields(
-      transcript.lang,
+      routingLang,
       targetLangCode,
       analysis.cleanSec,
       analysis.selfSimilarity,

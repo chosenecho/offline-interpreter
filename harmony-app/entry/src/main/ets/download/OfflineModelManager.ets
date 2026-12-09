@@ -1,9 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError, request } from '@kit.BasicServicesKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, hash } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ModelDownloadStatus,
+  ModelRemoteFile,
   OfflineModelCatalogItem,
   OfflineModelKind,
 } from '../model/InterpreterModels';
@@ -11,6 +12,26 @@ import {
 const DOMAIN: number = 0x3205;
 const TAG: string = 'OfflineModelMgr';
 const MS_BASE: string = 'https://www.modelscope.cn/models';
+
+// Use both GGUFs from the same immutable ggml-org conversion. Keep old FunASR
+// downloads untouched and outside this directory: the files are not compatible.
+const QWEN3_ASR_REV: string = 'b98bf4381df3b400b929dcaff0dc83b6dafe221b';
+const QWEN3_ASR_BASE: string = `https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/${QWEN3_ASR_REV}`;
+const QWEN3_ASR_DIR: string = `qwen3-asr-0.6b/${QWEN3_ASR_REV}`;
+const QWEN3_ASR_MODEL_NAME: string = 'Qwen3-ASR-0.6B-Q8_0.gguf';
+const QWEN3_ASR_MMPROJ_NAME: string = 'mmproj-Qwen3-ASR-0.6B-Q8_0.gguf';
+const QWEN3_ASR_MODEL: ModelRemoteFile = {
+  url: `${QWEN3_ASR_BASE}/${QWEN3_ASR_MODEL_NAME}`,
+  relativePath: `${QWEN3_ASR_DIR}/${QWEN3_ASR_MODEL_NAME}`,
+  expectedBytes: 804749536,
+  sha256: '05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d',
+};
+const QWEN3_ASR_MMPROJ: ModelRemoteFile = {
+  url: `${QWEN3_ASR_BASE}/${QWEN3_ASR_MMPROJ_NAME}`,
+  relativePath: `${QWEN3_ASR_DIR}/${QWEN3_ASR_MMPROJ_NAME}`,
+  expectedBytes: 214392544,
+  sha256: '3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d',
+};
 
 export type ModelStatusChangeListener = (states: Map<string, ModelDownloadStatus>) => void;
 
@@ -55,22 +76,13 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'FUN_ASR_MLT_NANO',
-      id: 'funasr_mlt_nano_2512',
-      name: '多语种听写',
-      description: '将现场语音离线识别为文字（中/英/日/韩/粤）',
-      sizeMb: 995,
+      kind: 'QWEN3_ASR',
+      id: 'qwen3_asr_0_6b_q8_0',
+      name: '多语种听写（Qwen3-ASR-0.6B）',
+      description: '将现场语音离线转为文字，需要配套的声音编码器和文字解码器',
+      sizeMb: 1019,
       required: true,
-      files: [
-        {
-          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/encoder_adaptor.int8.onnx`,
-          relativePath: 'funasr-mlt-nano/encoder_adaptor.int8.onnx',
-        },
-        {
-          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/funasr-qwen3-0.6b-q8_0.gguf`,
-          relativePath: 'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
-        },
-      ],
+      files: [QWEN3_ASR_MODEL, QWEN3_ASR_MMPROJ],
     },
     {
       kind: 'CAMPP_SPEAKER',
@@ -155,13 +167,17 @@ export class OfflineModelManager {
     return `${this.modelsRoot}/${relativePath}`;
   }
 
-  hasFile(relativePath: string): boolean {
+  hasFile(relativePath: string, expectedBytes?: number): boolean {
     if (this.modelsRoot.length === 0) {
       return false;
     }
     const full: string = this.filePath(relativePath);
     try {
-      return fileIo.accessSync(full) && fileIo.statSync(full).size > 0;
+      if (!fileIo.accessSync(full)) {
+        return false;
+      }
+      const bytes: number = fileIo.statSync(full).size;
+      return expectedBytes !== undefined ? bytes === expectedBytes : bytes > 0;
     } catch (_e) {
       return false;
     }
@@ -180,30 +196,14 @@ export class OfflineModelManager {
     return null;
   }
 
-  getFunAsrEncoderOnnxPath(): string | null {
-    const candidates: string[] = [
-      'funasr-mlt-nano/encoder_adaptor.int8.onnx',
-      'funasr-mlt-nano/encoder_adaptor.onnx',
-    ];
-    for (let i = 0; i < candidates.length; i++) {
-      if (this.hasFile(candidates[i])) {
-        return this.filePath(candidates[i]);
-      }
-    }
-    return null;
+  getQwen3AsrModelPath(): string | null {
+    return this.hasFile(QWEN3_ASR_MODEL.relativePath, QWEN3_ASR_MODEL.expectedBytes) ?
+      this.filePath(QWEN3_ASR_MODEL.relativePath) : null;
   }
 
-  getFunAsrLlmGgufPath(): string | null {
-    const candidates: string[] = [
-      'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
-      'funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf',
-    ];
-    for (let i = 0; i < candidates.length; i++) {
-      if (this.hasFile(candidates[i])) {
-        return this.filePath(candidates[i]);
-      }
-    }
-    return null;
+  getQwen3AsrMmprojPath(): string | null {
+    return this.hasFile(QWEN3_ASR_MMPROJ.relativePath, QWEN3_ASR_MMPROJ.expectedBytes) ?
+      this.filePath(QWEN3_ASR_MMPROJ.relativePath) : null;
   }
 
   getCamppOmcPath(): string | null {
@@ -236,8 +236,6 @@ export class OfflineModelManager {
       let ready: boolean = false;
       if (spec.kind === 'SPEAKER_SEGMENTATION') {
         ready = this.getSegmenterOnnxPath() !== null;
-      } else if (spec.kind === 'FUN_ASR_MLT_NANO') {
-        ready = this.getFunAsrEncoderOnnxPath() !== null && this.getFunAsrLlmGgufPath() !== null;
       } else if (spec.kind === 'CAMPP_SPEAKER') {
         ready = this.getCamppOmcPath() !== null || this.getCamppOnnxPath() !== null;
       } else if (spec.kind === 'HY_MT3_TRANSLATOR') {
@@ -245,7 +243,7 @@ export class OfflineModelManager {
       } else {
         ready = true;
         for (let j = 0; j < spec.files.length; j++) {
-          if (!this.hasFile(spec.files[j].relativePath)) {
+          if (!this.hasFile(spec.files[j].relativePath, spec.files[j].expectedBytes)) {
             ready = false;
             break;
           }
@@ -333,7 +331,7 @@ export class OfflineModelManager {
     try {
       for (let idx = 0; idx < totalFiles; idx++) {
         const item = spec.files[idx];
-        if (this.hasFile(item.relativePath)) {
+        if (this.hasFile(item.relativePath, item.expectedBytes)) {
           this.setStatus(spec.id, {
             status: 'DOWNLOADING',
             progress: (idx + 1) / totalFiles,
@@ -353,7 +351,7 @@ export class OfflineModelManager {
         const parentDir: string = targetPath.substring(0, targetPath.lastIndexOf('/'));
         this.ensureDir(parentDir);
 
-        await this.downloadViaRequestAgent(item.url, targetPath, `${spec.id}_${idx}`, (fileProg: number) => {
+        await this.downloadViaRequestAgent(item, targetPath, `${spec.id}_${idx}`, (fileProg: number) => {
           const overall: number = Math.min(1.0, Math.max(0.0, (idx + fileProg) / totalFiles));
           this.setStatus(spec.id, {
             status: 'DOWNLOADING',
@@ -390,7 +388,7 @@ export class OfflineModelManager {
    * 鸿蒙原生 request.agent 大文件下载（支持断点续传与后台下载，完成后移动至沙箱模型目录）。
    */
   private async downloadViaRequestAgent(
-    url: string,
+    item: ModelRemoteFile,
     targetPath: string,
     taskTag: string,
     onProgress: (p: number) => void
@@ -404,7 +402,7 @@ export class OfflineModelManager {
 
     const config: request.agent.Config = {
       action: request.agent.Action.DOWNLOAD,
-      url: url,
+      url: item.url,
       title: `download_${taskTag}`,
       saveas: tempFileName,
       overwrite: true,
@@ -418,58 +416,66 @@ export class OfflineModelManager {
     };
 
     const task: request.agent.Task = await request.agent.create(ctx, config);
-    await new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
-      let settled: boolean = false;
-      const cleanup = (): void => {
-        try {
-          request.agent.remove(task.tid);
-        } catch (_e) {
-          // ignore
-        }
-      };
+    try {
+      await new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
+        let settled: boolean = false;
 
-      task.on('progress', (prog: request.agent.Progress) => {
-        const totalSize: number = prog.sizes.length > 0 ? prog.sizes[0] : -1;
-        if (totalSize > 0) {
-          onProgress(Math.min(0.99, prog.processed / totalSize));
-        }
-      });
-
-      task.on('completed', (_prog: request.agent.Progress) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        try {
-          if (fileIo.accessSync(targetPath)) {
-            fileIo.unlinkSync(targetPath);
+        task.on('progress', (prog: request.agent.Progress) => {
+          const totalSize: number = prog.sizes.length > 0 ? prog.sizes[0] : -1;
+          if (totalSize > 0) {
+            onProgress(Math.min(0.99, prog.processed / totalSize));
           }
-          fileIo.moveFileSync(cacheTempPath, targetPath);
-          onProgress(1.0);
-          resolve();
-        } catch (moveErr) {
-          reject(new Error(`Move downloaded model failed: ${JSON.stringify(moveErr)}`));
-        }
-      });
+        });
 
-      task.on('failed', (prog: request.agent.Progress) => {
-        if (settled || prog.state === request.agent.State.RETRYING) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(new Error(`Download failed (state=${prog.state})`));
-      });
-
-      task.start((err: BusinessError) => {
-        if (err && !settled) {
+        task.on('completed', (_prog: request.agent.Progress) => {
+          if (settled) {
+            return;
+          }
           settled = true;
-          cleanup();
-          reject(new Error(`Download start error: ${err.code} ${err.message}`));
-        }
+          resolve();
+        });
+
+        task.on('failed', (prog: request.agent.Progress) => {
+          if (settled || prog.state === request.agent.State.RETRYING) {
+            return;
+          }
+          settled = true;
+          reject(new Error(`Download failed (state=${prog.state})`));
+        });
+
+        task.start((err: BusinessError) => {
+          if (err && !settled) {
+            settled = true;
+            reject(new Error(`Download start error: ${err.code} ${err.message}`));
+          }
+        });
       });
-    });
+      if (item.expectedBytes !== undefined && fileIo.statSync(cacheTempPath).size !== item.expectedBytes) {
+        throw new Error(`模型下载不完整：${item.relativePath}`);
+      }
+      if (item.sha256 !== undefined && (await hash.hash(cacheTempPath, 'sha256')).toLowerCase() !== item.sha256) {
+        throw new Error(`模型内容与发布版本不符：${item.relativePath}`);
+      }
+      if (fileIo.accessSync(targetPath)) {
+        fileIo.unlinkSync(targetPath);
+      }
+      fileIo.moveFileSync(cacheTempPath, targetPath);
+      onProgress(1.0);
+    } finally {
+      // Keep the completed task (and its output) until verification and the move finish.
+      try {
+        await request.agent.remove(task.tid);
+      } catch (_e) {
+        // The OS may already have removed the task.
+      }
+      try {
+        if (fileIo.accessSync(cacheTempPath)) {
+          fileIo.unlinkSync(cacheTempPath);
+        }
+      } catch (_e) {
+        // Do not mask a download or integrity error with a cleanup error.
+      }
+    }
   }
 
   private setStatus(modelId: string, st: ModelDownloadStatus): void {

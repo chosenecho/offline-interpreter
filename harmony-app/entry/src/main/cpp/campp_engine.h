@@ -59,7 +59,7 @@ private:
     std::string device_name_ = "CPU";
     NnrtOmcRunner omc_;
     OrtDynRunner ort_;
-    KaldiFbankExtractor fbank_{KaldiFbankExtractor::campp_config()};
+    KaldiFbankExtractor fbank_;
 };
 
 }  // namespace offline_ai

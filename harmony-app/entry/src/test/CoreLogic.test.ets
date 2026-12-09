@@ -575,7 +575,7 @@ export default function coreLogicTest(): void {
       mtLayer.enqueue(
         {
           utteranceId: 1, recordId: 1, stamp: stamp, text: 'Nvidia sales in May.',
-          sourceLang: 'en', targetLang: zh, capturedAtMs: 1000, asrMs: 90, speakerMs: 30, basePrevTranslation: '',
+          sourceLang: 'en', targetLang: zh, capturedAtMs: 1000, asrMs: 90, speakerMs: 30,
         },
         (): boolean => true,
         (c: TranslationChunk): void => { chunks1.push(c); },
@@ -584,7 +584,7 @@ export default function coreLogicTest(): void {
       mtLayer.enqueue(
         {
           utteranceId: 2, recordId: 2, stamp: stamp, text: 'And Megaspeed too.',
-          sourceLang: 'en', targetLang: zh, capturedAtMs: 2000, asrMs: 90, speakerMs: 30, basePrevTranslation: '',
+          sourceLang: 'en', targetLang: zh, capturedAtMs: 2000, asrMs: 90, speakerMs: 30,
         },
         (): boolean => true,
         (c: TranslationChunk): void => { chunks2.push(c); },

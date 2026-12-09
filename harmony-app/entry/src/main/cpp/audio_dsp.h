@@ -259,9 +259,7 @@ inline void l2_normalize_inplace(std::vector<float>& vec) {
     }
 }
 
-// Unified Kaldi-compatible 80-dim log-Mel Fbank extractor:
-// - Fun-ASR-MLT-Nano WavFrontend (Hamming, scale=32768, high_freq=8000, NO CMN, LFR m=7 n=6)
-// - 3D-Speaker CAM++ (Povey, scale=1.0, high_freq=7600, per-utterance CMN)
+// Kaldi-compatible 80-dim log-Mel Fbank for CAM++ (Povey window, utterance CMN).
 class KaldiFbankExtractor {
 public:
     struct Config {
@@ -273,30 +271,9 @@ public:
         float low_freq = 20.0f;
         float high_freq = 8000.0f;
         float preemph = 0.97f;
-        float sample_scale = 32768.0f;
-        bool use_hamming = true;
-        bool apply_utterance_cmn = false;
     };
 
-    static Config funasr_config() {
-        Config c;
-        c.high_freq = 8000.0f;
-        c.sample_scale = 32768.0f;
-        c.use_hamming = true;
-        c.apply_utterance_cmn = false;
-        return c;
-    }
-
-    static Config campp_config() {
-        Config c;
-        c.high_freq = 8000.0f;
-        c.sample_scale = 1.0f;
-        c.use_hamming = false;
-        c.apply_utterance_cmn = true;
-        return c;
-    }
-
-    explicit KaldiFbankExtractor(const Config& cfg = funasr_config()) : cfg_(cfg) {
+    KaldiFbankExtractor() {
         init_window();
         init_mel_filterbank();
     }
@@ -317,15 +294,14 @@ public:
             const size_t offset = static_cast<size_t>(f) * static_cast<size_t>(cfg_.frame_shift);
             double mean = 0.0;
             for (int i = 0; i < cfg_.frame_len; ++i) {
-                mean += static_cast<double>(samples[offset + static_cast<size_t>(i)]) *
-                        static_cast<double>(cfg_.sample_scale);
+                mean += static_cast<double>(samples[offset + static_cast<size_t>(i)]);
             }
             const float fmean = static_cast<float>(mean / static_cast<double>(cfg_.frame_len));
 
             for (int i = 0; i < cfg_.frame_len; ++i) {
-                const float cur = samples[offset + static_cast<size_t>(i)] * cfg_.sample_scale - fmean;
+                const float cur = samples[offset + static_cast<size_t>(i)] - fmean;
                 const float prev = (i > 0)
-                    ? (samples[offset + static_cast<size_t>(i - 1)] * cfg_.sample_scale - fmean)
+                    ? (samples[offset + static_cast<size_t>(i - 1)] - fmean)
                     : cur;
                 const float pre = cur - cfg_.preemph * prev;
                 fft_buf[static_cast<size_t>(i)] = std::complex<float>(pre * window_[static_cast<size_t>(i)], 0.0f);
@@ -352,56 +328,18 @@ public:
             }
         }
 
-        if (cfg_.apply_utterance_cmn) {
-            for (int m = 0; m < cfg_.num_mel_bins; ++m) {
-                double sum = 0.0;
-                for (int f = 0; f < num_frames; ++f) {
-                    sum += static_cast<double>(feats[static_cast<size_t>(f) * static_cast<size_t>(cfg_.num_mel_bins) +
-                                                     static_cast<size_t>(m)]);
-                }
-                const float avg = static_cast<float>(sum / static_cast<double>(num_frames));
-                for (int f = 0; f < num_frames; ++f) {
-                    feats[static_cast<size_t>(f) * static_cast<size_t>(cfg_.num_mel_bins) + static_cast<size_t>(m)] -= avg;
-                }
+        for (int m = 0; m < cfg_.num_mel_bins; ++m) {
+            double sum = 0.0;
+            for (int f = 0; f < num_frames; ++f) {
+                sum += static_cast<double>(feats[static_cast<size_t>(f) * static_cast<size_t>(cfg_.num_mel_bins) +
+                                                 static_cast<size_t>(m)]);
+            }
+            const float avg = static_cast<float>(sum / static_cast<double>(num_frames));
+            for (int f = 0; f < num_frames; ++f) {
+                feats[static_cast<size_t>(f) * static_cast<size_t>(cfg_.num_mel_bins) + static_cast<size_t>(m)] -= avg;
             }
         }
         return feats;
-    }
-
-    static std::vector<float> apply_lfr(
-        const std::vector<float>& fbank,
-        int num_frames,
-        int feat_dim,
-        int lfr_m,
-        int lfr_n,
-        int& out_lfr_frames
-    ) {
-        if (num_frames <= 0 || fbank.empty()) {
-            out_lfr_frames = 0;
-            return {};
-        }
-        const int left_pad = (lfr_m - 1) / 2;
-        const int padded_len = num_frames + left_pad;
-        out_lfr_frames = static_cast<int>(std::ceil(static_cast<double>(num_frames) / static_cast<double>(lfr_n)));
-        const int out_dim = feat_dim * lfr_m;
-        std::vector<float> out(static_cast<size_t>(out_lfr_frames) * static_cast<size_t>(out_dim), 0.0f);
-
-        auto get_padded_row = [&](int idx) -> const float* {
-            const int src_idx = std::max(0, std::min(num_frames - 1, idx - left_pad));
-            return fbank.data() + static_cast<size_t>(src_idx) * static_cast<size_t>(feat_dim);
-        };
-
-        for (int t = 0; t < out_lfr_frames; ++t) {
-            float* dst = out.data() + static_cast<size_t>(t) * static_cast<size_t>(out_dim);
-            const int base = t * lfr_n;
-            for (int k = 0; k < lfr_m; ++k) {
-                const int p_idx = std::min(padded_len - 1, base + k);
-                std::memcpy(dst + static_cast<size_t>(k) * static_cast<size_t>(feat_dim),
-                            get_padded_row(p_idx),
-                            static_cast<size_t>(feat_dim) * sizeof(float));
-            }
-        }
-        return out;
     }
 
 private:
@@ -412,12 +350,8 @@ private:
         const float denom = static_cast<float>(cfg_.frame_len - 1);
         for (int i = 0; i < cfg_.frame_len; ++i) {
             const float phase = 2.0f * kDspPi * static_cast<float>(i) / denom;
-            if (cfg_.use_hamming) {
-                window_[static_cast<size_t>(i)] = 0.54f - 0.46f * std::cos(phase);
-            } else {
-                const float hann = 0.5f - 0.5f * std::cos(phase);
-                window_[static_cast<size_t>(i)] = std::pow(hann, 0.85f);
-            }
+            const float hann = 0.5f - 0.5f * std::cos(phase);
+            window_[static_cast<size_t>(i)] = std::pow(hann, 0.85f);
         }
     }
 

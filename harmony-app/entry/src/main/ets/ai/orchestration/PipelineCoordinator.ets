@@ -22,7 +22,7 @@ import {
   TranslationChunk,
   Utterance,
 } from '../contracts/PipelineTypes';
-import { AsrLayer } from '../layers/asr/AsrLayer';
+import { AsrLayer, QwenSpeechStream } from '../layers/asr/AsrLayer';
 import { SegmentationLayer } from '../layers/segmentation/SegmentationLayer';
 import { SpeakerLayer } from '../layers/speaker/SpeakerLayer';
 import { TranslationLayer } from '../layers/translation/TranslationLayer';
@@ -33,8 +33,21 @@ import { CommitTurnResult, TranscriptAssembler } from './TranscriptAssembler';
 
 const DOMAIN: number = 0x3212;
 const TAG: string = 'PipelineCoord';
-const MAX_SEGMENT_QUEUE: number = 6;
 const CONTINUATION_HOLD_MS: number = 800;
+
+interface SpeechOptions {
+  language: SourceLangLockCode;
+  context: string;
+  revision: number;
+}
+
+interface LiveRecognition {
+  start: number;
+  end: number;
+  itemId: number;
+  stamp: RunStamp;
+  stream: QwenSpeechStream;
+}
 
 /**
  * 端侧离线同声传译核心编排器：
@@ -69,6 +82,9 @@ export class PipelineCoordinator {
   private captureStopUnconfirmed: boolean = false;
   private processingTask: Promise<void> | null = null;
   private segmentQueue: SpeechSegment[] = [];
+  private live: Map<number, LiveRecognition> = new Map<number, LiveRecognition>();
+  private decoding: Map<number, QwenSpeechStream> = new Map<number, QwenSpeechStream>();
+  private speechOptions: WeakMap<RunStamp, SpeechOptions> = new WeakMap<RunStamp, SpeechOptions>();
 
   constructor(
     routeCtrl: AudioRouteController,
@@ -98,6 +114,12 @@ export class PipelineCoordinator {
     });
     this.assembler = new TranscriptAssembler(CONTINUATION_HOLD_MS, (utt: Utterance): void => {
       this.enqueueTranslation(utt);
+    });
+    this.segmentationLayer.setLiveSpeechSink({
+      append: (id: number, stamp: RunStamp, start: number, pcm: Float32Array): void => {
+        this.acceptLive(id, stamp, start, pcm);
+      },
+      discard: (id: number): void => { this.dropLive(id); }
     });
   }
 
@@ -217,15 +239,6 @@ export class PipelineCoordinator {
   }
 
   private async resumeOwned(run: RunIdentity, capture: number): Promise<boolean> {
-    let reserved: number = this.segmentationLayer.getPendingPauseWindows();
-    for (let i = 0; i < this.segmentQueue.length; i++) {
-      if (this.segmentQueue[i].pauseTail) {
-        reserved++;
-      }
-    }
-    if (reserved >= MAX_SEGMENT_QUEUE) {
-      await this.waitForInferenceIdle();
-    }
     const ok: boolean = await this.openMic(run, capture);
     if (this.runContext.getCurrentRun() !== run || this.runContext.getCaptureSerial() !== capture) {
       return false;
@@ -318,6 +331,7 @@ export class PipelineCoordinator {
 
   private invalidateRun(): void {
     this.runContext.invalidateRun();
+    this.cancelAsrWork();
     this.startTask = null;
     this.resumeTask = null;
     this.smoothedLevel = 0;
@@ -341,6 +355,7 @@ export class PipelineCoordinator {
     if (this.processingTask !== null) {
       await this.processingTask;
     }
+    await this.asrLayer.waitIdle();
     await this.translationLayer.waitIdle();
   }
 
@@ -361,21 +376,82 @@ export class PipelineCoordinator {
     }
   }
 
+  private getOptions(stamp: RunStamp): SpeechOptions {
+    let settings: SpeechOptions | undefined = this.speechOptions.get(stamp);
+    if (settings === undefined) {
+      settings = { language: this.lockedSourceLang, context: this.hotwordsCsv, revision: this.hotwordRevision };
+      this.speechOptions.set(stamp, settings);
+    }
+    return settings;
+  }
+
+  private acceptLive(id: number, stamp: RunStamp, start: number, pcm: Float32Array): void {
+    if (!this.runContext.owns(stamp)) { return; }
+    let slot: LiveRecognition | undefined = this.live.get(id);
+    if (slot === undefined) {
+      const itemId: number = this.assembler.allocateRecordId();
+      const settings: SpeechOptions = this.getOptions(stamp);
+      const stream: QwenSpeechStream = this.asrLayer.open(itemId, settings.language, settings.context,
+        (t: Transcript): void => {
+          if (!this.live.has(id) || !this.runContext.owns(stamp) || !this.runContext.matchesCapture(stamp) ||
+            this.runContext.isPaused()) { return; }
+          if (this.assembler.upsertLivePartial(itemId, t.text, t.lang)) {
+            this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles());
+          }
+        });
+      slot = { start: start, end: start, itemId: itemId, stamp: stamp, stream: stream };
+      this.live.set(id, slot);
+      this.decoding.set(itemId, stream);
+    }
+    if (slot.stamp !== stamp || slot.end !== start) {
+      this.dropLive(id);
+      throw new Error('Qwen ASR capture range is discontinuous');
+    }
+    slot.stream.append(pcm);
+    slot.end += pcm.length;
+  }
+
+  private dropLive(id: number): void {
+    const slot: LiveRecognition | undefined = this.live.get(id);
+    if (slot === undefined) { return; }
+    this.live.delete(id);
+    slot.stream.cancel();
+    this.decoding.delete(slot.itemId);
+    if (this.assembler.discardLivePartial(slot.itemId)) {
+      this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles());
+    }
+  }
+
+  private cancelAsrWork(): void {
+    let changed: boolean = false;
+    this.decoding.forEach((stream: QwenSpeechStream, id: number): void => {
+      stream.cancel();
+      if (this.assembler.discardLivePartial(id)) { changed = true; }
+    });
+    this.live.clear();
+    this.decoding.clear();
+    if (changed) { this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles()); }
+  }
+
+  private exactStream(seg: SpeechSegment): LiveRecognition | undefined {
+    const range = seg.asrRange;
+    if (range === undefined || range.streamId <= 0) { return undefined; }
+    const slot: LiveRecognition | undefined = this.live.get(range.streamId);
+    if (slot === undefined) { return undefined; }
+    if (seg.stamp !== slot.stamp || range.startSample !== slot.start || range.endSample !== slot.end ||
+      seg.samples.length !== range.endSample - range.startSample) {
+      this.dropLive(range.streamId);
+      return undefined;
+    }
+    return slot;
+  }
+
   private enqueueSegment(seg: SpeechSegment): void {
-    if (!this.runContext.owns(seg.stamp)) {
-      return;
-    }
-    if (this.segmentQueue.length >= MAX_SEGMENT_QUEUE) {
-      const replace: number = this.segmentQueue.findIndex((it: SpeechSegment): boolean => !it.pauseTail);
-      this.callbacks.onBackpressureChanged(true);
-      if (replace >= 0) {
-        this.segmentQueue.splice(replace, 1);
-      } else if (!seg.pauseTail) {
-        return;
-      }
-    } else {
-      this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
-    }
+    if (!this.runContext.owns(seg.stamp)) { return; }
+    // Flush tail audio even when a previous speaker is still being routed.
+    const slot: LiveRecognition | undefined = this.exactStream(seg);
+    if (slot !== undefined) { slot.stream.finish(); }
+    this.callbacks.onBackpressureChanged(this.segmentQueue.length >= 3);
     this.segmentQueue.push(seg);
     this.kickSegments();
   }
@@ -407,39 +483,24 @@ export class PipelineCoordinator {
 
   private async processSegment(seg: SpeechSegment): Promise<void> {
     const turnDurMs: number = Math.round((seg.samples.length / 16000.0) * 1000);
-    const itemId: number = this.assembler.allocateRecordId();
-    let acceptAsrPartial: boolean = true;
-    const hotwordRevision: number = this.hotwordRevision;
-    const defaultLang: string = this.lockedSourceLang === 'auto' ? 'und' : this.lockedSourceLang;
-
-    // 1. 真并行：② ASR 层转写 ∥ ③ 说话人层提取声纹（均只依赖 SpeechSegment）
-    const asrPromise: Promise<Transcript> = this.asrLayer.transcribe(
-      seg,
-      this.lockedSourceLang,
-      this.hotwordsCsv,
-      (partial: Transcript): void => {
-        if (!acceptAsrPartial || !this.runContext.owns(seg.stamp)) {
-          return;
-        }
-        if (this.assembler.upsertLivePartial(itemId, partial.text, defaultLang)) {
-          this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles());
-        }
-      }
-    ).then((res: Transcript): Transcript => {
-      acceptAsrPartial = false;
-      return res;
-    }).catch((err: Object): Transcript => {
-      acceptAsrPartial = false;
-      hilog.error(DOMAIN, TAG, 'ASR failed: %{public}s', JSON.stringify(err));
-      return {
-        segmentId: seg.segmentId,
-        text: '',
-        partial: false,
-        lang: 'und',
-        langBasis: 'unknown',
-        backend: 'error',
-        asrMs: 0,
+    const slot: LiveRecognition | undefined = this.exactStream(seg);
+    const itemId: number = slot !== undefined ? slot.itemId : this.assembler.allocateRecordId();
+    const settings: SpeechOptions = this.getOptions(seg.stamp);
+    const hotwordRevision: number = settings.revision;
+    const stream: QwenSpeechStream = slot !== undefined ? slot.stream :
+      this.asrLayer.open(itemId, settings.language, settings.context);
+    if (slot === undefined) {
+      // A delayed speaker split invalidated cumulative text; decode only the
+      // real samples belonging to this turn, never slice text between people.
+      this.decoding.set(itemId, stream);
+      stream.append(seg.samples);
+    }
+    const asrPromise: Promise<Transcript> = stream.finish().catch((err: Object): Transcript => {
+      const failed: Transcript = {
+        segmentId: seg.segmentId, text: '', partial: false, lang: 'und', langBasis: 'unknown',
+        backend: 'error', asrMs: 0, notice: String(err),
       };
+      return failed;
     });
 
     const spkPromise: Promise<SpeakerAnalysis> = this.speakerLayer.analyze(seg).catch((err: Object): SpeakerAnalysis => {
@@ -456,6 +517,10 @@ export class PipelineCoordinator {
     });
 
     const results: [Transcript, SpeakerAnalysis] = await Promise.all([asrPromise, spkPromise]);
+    if (this.decoding.get(itemId) === stream) { this.decoding.delete(itemId); }
+    if (slot !== undefined && seg.asrRange !== undefined && this.live.get(seg.asrRange.streamId) === slot) {
+      this.live.delete(seg.asrRange.streamId);
+    }
     if (!this.runContext.owns(seg.stamp)) {
       return;
     }
@@ -578,6 +643,8 @@ export class PipelineCoordinator {
     }
   }
 
+  getCommittedSubtitles(): SubtitleRecord[] { return this.assembler.getCommittedSubtitles(); }
+
   clearSubtitles(): SessionClearSnapshot {
     this.discardRecordWork();
     const prevSubtitles: SubtitleRecord[] = this.assembler.clear();
@@ -593,6 +660,7 @@ export class PipelineCoordinator {
 
   private discardRecordWork(): void {
     this.runContext.bumpRecords();
+    this.cancelAsrWork();
     this.segmentQueue = [];
     this.assembler.cancelHeld();
     this.assembler.resetTiming();

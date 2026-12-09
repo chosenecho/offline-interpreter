@@ -55,25 +55,7 @@ inline std::string take_valid_utf8_prefix(std::string& pending) {
     return out;
 }
 
-inline std::string strip_think_block(const std::string& raw) {
-    std::string out = raw;
-    const std::string open_tag = "<think>";
-    const std::string close_tag = "</think>";
-    size_t p1 = out.find(open_tag);
-    while (p1 != std::string::npos) {
-        const size_t p2 = out.find(close_tag, p1 + open_tag.size());
-        if (p2 != std::string::npos) {
-            out.erase(p1, (p2 + close_tag.size()) - p1);
-        } else {
-            out.erase(p1);
-            break;
-        }
-        p1 = out.find(open_tag);
-    }
-    return trim_ascii_ws(out);
-}
-
-// Shared CPU LLM execution mutex so Fun-ASR Qwen3-0.6B and Hy-MT3-1.8B do not thrash big-core RAM bandwidth
+// Serialize CPU ASR and translation inference to avoid competing for memory bandwidth.
 inline std::mutex& llama_exec_mu() {
     static std::mutex mu;
     return mu;
