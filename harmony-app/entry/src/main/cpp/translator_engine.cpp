@@ -8,23 +8,8 @@ namespace offline_ai {
 namespace {
 
 #ifdef ENABLE_LLAMA_CPP
-std::string apply_hymt3_chat_template(const llama_model* model, const std::string& user_prompt) {
-    const char* tmpl = llama_model_chat_template(model, nullptr);
-    if (tmpl != nullptr && tmpl[0] != '\0') {
-        llama_chat_message msg{};
-        msg.role = "user";
-        msg.content = user_prompt.c_str();
-        std::vector<char> buf(user_prompt.size() * 2 + 512, '\0');
-        int32_t res = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), static_cast<int32_t>(buf.size()));
-        if (res > static_cast<int32_t>(buf.size())) {
-            buf.resize(static_cast<size_t>(res) + 1, '\0');
-            res = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), static_cast<int32_t>(buf.size()));
-        }
-        if (res > 0) {
-            return std::string(buf.data(), static_cast<size_t>(res));
-        }
-    }
-    return "<|hy_begin_of_text|><|hy_User|>" + user_prompt + "<|hy_Assistant|>";
+std::string apply_hymt3_chat_template(const std::string& user_prompt) {
+    return "<｜hy_begin▁of▁sentence｜><｜hy_User｜>" + user_prompt + "<｜hy_Assistant｜>";
 }
 #endif
 
@@ -129,7 +114,7 @@ TranslateResult TranslatorEngine::translate(
 
     std::lock_guard<std::mutex> llm_lock(llama_exec_mu());
 
-    const std::string formatted = apply_hymt3_chat_template(model_, prompt);
+    const std::string formatted = apply_hymt3_chat_template(prompt);
     std::vector<llama_token> tokens(formatted.size() + 32);
     int32_t n_prompt = llama_tokenize(
         vocab_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
