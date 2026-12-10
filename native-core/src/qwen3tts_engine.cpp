@@ -1016,6 +1016,7 @@ Qwen3TtsResult Qwen3TtsEngine::synthesize_from_text_tokens(
     }
 
     ScopedTrace tr("Qwen3Tts::synthesize");
+    PlatformHooks::instance().apply_thread_qos(ThreadQosClass::UserInitiated);
     const auto t_start = std::chrono::steady_clock::now();
     res.backend = backend_label_;
     res.text_tokens = static_cast<int>(text_tokens.size());

@@ -2115,7 +2115,6 @@ bool CoreSession::synthesize_and_play_clause(
 
     tts_cancel_flag_.store(false, std::memory_order_release);
     Qwen3TtsOptions opts;
-    opts.do_sample = true;
     const std::string qwen_lang = map_lang_code_to_qwen3_tts(lang_code);
 
     bool got_audio = false;

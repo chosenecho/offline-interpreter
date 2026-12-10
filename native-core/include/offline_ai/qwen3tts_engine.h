@@ -21,23 +21,23 @@ struct llama_vocab;
 namespace offline_ai {
 
 struct Qwen3TtsOptions {
-    bool do_sample = true;
-    float temperature = 0.9f;
-    int top_k = 50;
-    float top_p = 1.0f;
+    bool do_sample = false;
+    float temperature = 0.45f;
+    int top_k = 16;
+    float top_p = 0.85f;
     float repetition_penalty = 1.05f;
 
-    bool subtalker_do_sample = true;
-    float subtalker_temperature = 0.9f;
-    int subtalker_top_k = 50;
-    float subtalker_top_p = 1.0f;
+    bool subtalker_do_sample = false;
+    float subtalker_temperature = 0.45f;
+    int subtalker_top_k = 16;
+    float subtalker_top_p = 0.85f;
 
     // 0 -> auto cap based on text length: clamp(text_tokens * 12 + 40, 60, 380)
     int max_frames = 0;
-    int first_chunk_frames = 6;  // 480 ms first audio packet (smooth jitter buffer)
-    int stream_chunk_frames = 8; // 640 ms subsequent chunks
+    int first_chunk_frames = 3;   // 240 ms first audio packet (low TTFA)
+    int stream_chunk_frames = 12; // 960 ms subsequent chunks (higher stateful ORT throughput)
     int left_context_frames = 16; // 16 + 8 = 24 static NPU window
-    uint32_t seed = 0;           // 0 -> non-deterministic seed when do_sample=true
+    uint32_t seed = 0;            // 0 -> non-deterministic seed when do_sample=true
 };
 
 struct Qwen3TtsResult {

@@ -146,6 +146,7 @@ interface BenchVariantSpec {
   decodeThreads: number;
   prefillThreads: number;
   decoderThreads: number;
+  greedy: boolean;
 }
 
 export async function runQwen3TtsBenchSuite(
@@ -200,18 +201,66 @@ export async function runQwen3TtsBenchSuite(
     },
   ];
 
-  const variants: BenchVariantSpec[] = [
-    {
-      variant: 'prod_q4_0_fast_mmint8_t3_d4',
-      talkerFile: 'qwen3_tts_talker_q4_0.gguf',
-      cpFile: 'qwen3_tts_cp_q4_0.gguf',
-      decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
-      omcFile: mode === 'npu' ? 'qwen3_tts_decoder_24f.omc' : 'NO_OMC',
-      decodeThreads: 3,
-      prefillThreads: 4,
-      decoderThreads: 4,
-    },
-  ];
+  const variants: BenchVariantSpec[] = mode === 'opt'
+    ? [
+      {
+        variant: 'opt_t2_d4_calm',
+        talkerFile: 'qwen3_tts_talker_q4_0.gguf',
+        cpFile: 'qwen3_tts_cp_q4_0.gguf',
+        decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+        omcFile: 'NO_OMC',
+        decodeThreads: 2,
+        prefillThreads: 4,
+        decoderThreads: 4,
+        greedy: false,
+      },
+      {
+        variant: 'opt_t3_d4_calm',
+        talkerFile: 'qwen3_tts_talker_q4_0.gguf',
+        cpFile: 'qwen3_tts_cp_q4_0.gguf',
+        decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+        omcFile: 'NO_OMC',
+        decodeThreads: 3,
+        prefillThreads: 4,
+        decoderThreads: 4,
+        greedy: false,
+      },
+      {
+        variant: 'opt_t4_d4_calm',
+        talkerFile: 'qwen3_tts_talker_q4_0.gguf',
+        cpFile: 'qwen3_tts_cp_q4_0.gguf',
+        decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+        omcFile: 'NO_OMC',
+        decodeThreads: 4,
+        prefillThreads: 4,
+        decoderThreads: 4,
+        greedy: false,
+      },
+      {
+        variant: 'opt_t4_d6_greedy',
+        talkerFile: 'qwen3_tts_talker_q4_0.gguf',
+        cpFile: 'qwen3_tts_cp_q4_0.gguf',
+        decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+        omcFile: 'NO_OMC',
+        decodeThreads: 4,
+        prefillThreads: 4,
+        decoderThreads: 6,
+        greedy: true,
+      },
+    ]
+    : [
+      {
+        variant: 'prod_q4_0_fast_mmint8_t3_d4',
+        talkerFile: 'qwen3_tts_talker_q4_0.gguf',
+        cpFile: 'qwen3_tts_cp_q4_0.gguf',
+        decoderFile: 'qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+        omcFile: mode === 'npu' ? 'qwen3_tts_decoder_24f.omc' : 'NO_OMC',
+        decodeThreads: 3,
+        prefillThreads: 4,
+        decoderThreads: 4,
+        greedy: true,
+      },
+    ];
 
   const report: TtsBenchReport = {
     generatedAtMs: Date.now(),
@@ -269,12 +318,13 @@ export async function runQwen3TtsBenchSuite(
           for (let ci = 0; ci < cases.length; ci++) {
             const cSpec: BenchCaseSpec = cases[ci];
             const chunks: ArrayBuffer[] = [];
+            const useGreedy: boolean = mode === 'opt' ? vSpec.greedy : cSpec.greedy;
             const res: NativeQwen3TtsResult = await nativeAi.synthesizeQwen3TtsStreamAsync(
               initRes.handle,
               cSpec.text,
               cSpec.language,
               cSpec.speaker,
-              cSpec.greedy,
+              useGreedy,
               (buf: ArrayBuffer, _cidx: number, _isFinal: boolean): void => {
                 if (buf.byteLength > 0) {
                   chunks.push(buf);
