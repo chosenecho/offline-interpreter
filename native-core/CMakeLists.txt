@@ -9,12 +9,18 @@ option(OFFLINE_AI_BUILD_TESTS "Build standalone host C++17 unit tests for native
 
 add_library(offline_ai_core STATIC
     src/campp_engine.cpp
+    src/core_session.cpp
     src/inference_scheduler.cpp
     src/qwen3asr_engine.cpp
     src/qwen3tts_engine.cpp
     src/segmenter_engine.cpp
+    src/sentence_committer.cpp
     src/silero_vad_engine.cpp
+    src/speaker_clusterer.cpp
+    src/text_processing.cpp
+    src/transcript_assembler.cpp
     src/translator_engine.cpp
+    src/vad_endpoint.cpp
 )
 
 target_include_directories(offline_ai_core PUBLIC
@@ -41,4 +47,8 @@ if(OFFLINE_AI_BUILD_TESTS)
     add_executable(test_native_core tests/test_native_core.cpp)
     target_link_libraries(test_native_core PRIVATE offline_ai_core)
     add_test(NAME native_core_unit_tests COMMAND test_native_core)
+
+    add_executable(test_core_logic tests/test_core_logic.cpp)
+    target_link_libraries(test_core_logic PRIVATE offline_ai_core)
+    add_test(NAME core_logic_unit_tests COMMAND test_core_logic)
 endif()

@@ -6,7 +6,6 @@
   "author": "",
   "license": "Apache-2.0",
   "dependencies": {
-    "sherpa_onnx": "1.13.3",
     "liboffline_ai_napi.so": "file:./src/main/cpp/types/liboffline_ai_napi"
   },
   "devDependencies": {},

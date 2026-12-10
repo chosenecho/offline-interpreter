@@ -60,6 +60,20 @@ inline void register_ohos_platform_hooks() {
                 []() { fn_finish(); }
             );
         }
+
+        // 4. Dynamically load HarmonyOS HiLog NDK (libhilog_ndk.z.so) for CoreSession & OHAudio logs.
+        using FnHilogPrint = int (*)(int type, int level, unsigned int domain, const char* tag, const char* fmt, ...);
+        static void* hilog_lib = dlopen("libhilog_ndk.z.so", RTLD_LAZY);
+        static FnHilogPrint fn_hilog = hilog_lib
+            ? reinterpret_cast<FnHilogPrint>(dlsym(hilog_lib, "OH_LOG_Print"))
+            : nullptr;
+        if (fn_hilog) {
+            PlatformHooks::instance().set_log_hook([](int level, const char* tag, const char* msg) {
+                // LOG_APP = 0; LOG_INFO = 4, LOG_WARN = 5, LOG_ERROR = 6
+                const int oh_lvl = (level >= 2) ? 6 : (level == 1 ? 5 : 4);
+                (void)fn_hilog(0, oh_lvl, 0x3212u, tag, "%{public}s", msg);
+            });
+        }
     });
 }
 

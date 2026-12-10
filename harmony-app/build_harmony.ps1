@@ -46,12 +46,14 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE): $($Arguments -join ' ')" }
 }
 
-# Do not report a package ready if no native library was built.
+# Do not report a package ready if native libraries or standalone ORT runtime are missing.
 if ($Action -in @('build','run')) {
     foreach ($abi in @('arm64-v8a','x86_64')) {
-        $so = Join-Path $src "entry/libs/$abi/liboffline_ai_napi.so"
-        if (-not (Test-Path -LiteralPath $so -PathType Leaf) -or (Get-Item -LiteralPath $so).Length -le 0) {
-            throw "Build both ABIs with build_native_ohos.ps1 first: missing or empty $so"
+        foreach ($libName in @('liboffline_ai_napi.so','libonnxruntime.so','libc++_shared.so')) {
+            $so = Join-Path $src "entry/libs/$abi/$libName"
+            if (-not (Test-Path -LiteralPath $so -PathType Leaf) -or (Get-Item -LiteralPath $so).Length -le 0) {
+                throw "Build both ABIs with build_native_ohos.ps1 first: missing or empty $so"
+            }
         }
     }
 }

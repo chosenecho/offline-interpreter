@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "offline_ai/campp_engine.h"
+#include "offline_ai/core_session.h"
 #include "offline_ai/inference_scheduler.h"
 #include "offline_ai/platform_hooks.h"
 #include "offline_ai/qwen3asr_engine.h"
@@ -20,6 +21,7 @@
 #include "offline_ai/segmenter_engine.h"
 #include "offline_ai/silero_vad_engine.h"
 #include "offline_ai/translator_engine.h"
+#include "ohos_audio_io.h"
 #include "ohos_platform_hooks.h"
 
 namespace {
@@ -59,12 +61,41 @@ struct Qwen3TtsBox {
     std::atomic<bool> cancel_flag{false};
 };
 
+struct CoreSessionBox {
+    std::shared_ptr<offline_ai::CoreSession> session;
+    std::mutex tsfn_mu;
+    napi_threadsafe_function event_tsfn = nullptr;
+    bool released = false;
+
+    void close() {
+        napi_threadsafe_function to_release = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(tsfn_mu);
+            released = true;
+            to_release = event_tsfn;
+            event_tsfn = nullptr;
+        }
+        if (session) {
+            session->set_event_callback(nullptr);
+            session->release_all();
+        }
+        if (to_release) {
+            napi_release_threadsafe_function(to_release, napi_tsfn_abort);
+        }
+    }
+
+    ~CoreSessionBox() {
+        close();
+    }
+};
+
 HandleRegistry<offline_ai::LocalSegmenterEngine> g_segmenters;
 HandleRegistry<offline_ai::Qwen3AsrEngine> g_qwen3asrs;
 HandleRegistry<offline_ai::CamppEngine> g_speakers;
 HandleRegistry<offline_ai::TranslatorEngine> g_translators;
 HandleRegistry<offline_ai::SileroVadEngine> g_vads;
 HandleRegistry<Qwen3TtsBox> g_qwen3tts;
+HandleRegistry<CoreSessionBox> g_sessions;
 
 // --- Minimal N-API marshaling helpers ---
 
@@ -1231,6 +1262,784 @@ napi_value GetPerfSnapshot(napi_env env, napi_callback_info /*info*/) {
     return obj;
 }
 
+// --- 6. Unified Cross-Platform CoreSession + HarmonyOS NDK OHAudio Bridge ---
+
+std::string get_prop_str(napi_env env, napi_value obj, const char* key, const std::string& def = "") {
+    napi_value v = nullptr;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok || !v) return def;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_string) return def;
+    return read_str(env, v);
+}
+
+int32_t get_prop_i32(napi_env env, napi_value obj, const char* key, int32_t def = 0) {
+    napi_value v = nullptr;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok || !v) return def;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    int32_t out = def;
+    napi_get_value_int32(env, v, &out);
+    return out;
+}
+
+int64_t get_prop_i64(napi_env env, napi_value obj, const char* key, int64_t def = 0) {
+    napi_value v = nullptr;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok || !v) return def;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    int64_t out = def;
+    napi_get_value_int64(env, v, &out);
+    return out;
+}
+
+double get_prop_f64(napi_env env, napi_value obj, const char* key, double def = 0.0) {
+    napi_value v = nullptr;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok || !v) return def;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    double out = def;
+    napi_get_value_double(env, v, &out);
+    return out;
+}
+
+bool get_prop_bool(napi_env env, napi_value obj, const char* key, bool def = false) {
+    napi_value v = nullptr;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok || !v) return def;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_boolean) return def;
+    bool out = def;
+    napi_get_value_bool(env, v, &out);
+    return out;
+}
+
+napi_value make_engine_status_js(napi_env env, const offline_ai::CoreEngineStatus& st) {
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    set_str(env, obj, "segmenterBackend", st.segmenter_backend);
+    set_str(env, obj, "asrBackend", st.asr_backend);
+    set_str(env, obj, "speakerBackend", st.speaker_backend);
+    set_str(env, obj, "translatorBackend", st.translator_backend);
+    set_str(env, obj, "ttsBackend", st.tts_backend);
+    set_bool(env, obj, "asrReady", st.asr_ready);
+    set_bool(env, obj, "translatorReady", st.translator_ready);
+    set_bool(env, obj, "speakerReady", st.speaker_ready);
+    set_bool(env, obj, "ttsReady", st.tts_ready);
+    return obj;
+}
+
+void call_js_session_event_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void* data) {
+    auto* ev = static_cast<offline_ai::SessionEvent*>(data);
+    if (env && js_cb && ev) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        napi_value argv[2] = {nullptr, nullptr};
+        napi_create_string_utf8(env, ev->type.c_str(), ev->type.size(), &argv[0]);
+        napi_create_string_utf8(env, ev->payload_json.c_str(), ev->payload_json.size(), &argv[1]);
+        napi_value ret = nullptr;
+        napi_call_function(env, undef, js_cb, 2, argv, &ret);
+    }
+    delete ev;
+}
+
+struct EnrollProgressPayload {
+    float progress = 0.0f;
+    float rms = 0.0f;
+};
+
+void call_js_enroll_progress_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void* data) {
+    auto* p = static_cast<EnrollProgressPayload*>(data);
+    if (env && js_cb && p) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        napi_value argv[2] = {nullptr, nullptr};
+        napi_create_double(env, p->progress, &argv[0]);
+        napi_create_double(env, p->rms, &argv[1]);
+        napi_value ret = nullptr;
+        napi_call_function(env, undef, js_cb, 2, argv, &ret);
+    }
+    delete p;
+}
+
+napi_value CoreSessionCreate(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    auto box = std::make_shared<CoreSessionBox>();
+    auto audio_in = std::make_shared<ohos_audio::OhosAudioInputAdapter>();
+    auto audio_out = std::make_shared<ohos_audio::OhosAudioOutputAdapter>();
+    box->session = std::make_shared<offline_ai::CoreSession>(audio_in, audio_out, &InferenceScheduler::instance());
+
+    if (argc >= 1 && args[0] != nullptr) {
+        napi_valuetype vt = napi_undefined;
+        if (napi_typeof(env, args[0], &vt) == napi_ok && vt == napi_function) {
+            napi_value res_name = nullptr;
+            napi_create_string_utf8(env, "CoreSessionEvent", NAPI_AUTO_LENGTH, &res_name);
+            napi_create_threadsafe_function(
+                env, args[0], nullptr, res_name, 0, 1,
+                nullptr, nullptr, nullptr, call_js_session_event_cb, &box->event_tsfn
+            );
+        }
+    }
+
+    std::weak_ptr<CoreSessionBox> weak_box = box;
+    box->session->set_event_callback([weak_box](const offline_ai::SessionEvent& ev) {
+        auto locked = weak_box.lock();
+        if (!locked) return;
+        std::lock_guard<std::mutex> lk(locked->tsfn_mu);
+        if (locked->released || !locked->event_tsfn) return;
+        auto* copy = new offline_ai::SessionEvent(ev);
+        if (napi_call_threadsafe_function(locked->event_tsfn, copy, napi_tsfn_nonblocking) != napi_ok) {
+            delete copy;
+        }
+    });
+
+    const int64_t id = g_sessions.insert(std::move(box));
+    napi_value out = nullptr;
+    napi_create_int64(env, id, &out);
+    return out;
+}
+
+napi_value CoreSessionInitCoreAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+
+    offline_ai::CoreModelConfig cfg;
+    if (argc >= 2 && args[1] != nullptr) {
+        cfg.vad_onnx_path = get_prop_str(env, args[1], "vadOnnxPath");
+        cfg.asr_encoder_onnx_path = get_prop_str(env, args[1], "asrEncoderOnnxPath");
+        cfg.asr_encoder_omc_path = get_prop_str(env, args[1], "asrEncoderOmcPath");
+        cfg.asr_encoder_cache_dir = get_prop_str(env, args[1], "asrEncoderCacheDir");
+        cfg.asr_llm_gguf_path = get_prop_str(env, args[1], "asrLlmGgufPath");
+        cfg.campp_omc_path = get_prop_str(env, args[1], "camppOmcPath");
+        cfg.campp_onnx_path = get_prop_str(env, args[1], "camppOnnxPath");
+        cfg.campp_cache_dir = get_prop_str(env, args[1], "camppCacheDir");
+        cfg.translator_gguf_path = get_prop_str(env, args[1], "translatorGgufPath");
+        cfg.asr_decode_threads = get_prop_i32(env, args[1], "asrDecodeThreads", 4);
+        cfg.asr_prefill_threads = get_prop_i32(env, args[1], "asrPrefillThreads", 4);
+        cfg.translator_decode_threads = get_prop_i32(env, args[1], "translatorDecodeThreads", 4);
+        cfg.translator_prefill_threads = get_prop_i32(env, args[1], "translatorPrefillThreads", 4);
+        cfg.translator_ctx_len = get_prop_i32(env, args[1], "translatorCtxLen", 768);
+    }
+
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<offline_ai::CoreEngineStatus>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Normal, "CoreInitModels", nullptr,
+        [box, cfg](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> offline_ai::CoreEngineStatus {
+            if (!box || !box->session) return {};
+            return box->session->init_core_models(cfg);
+        },
+        make_engine_status_js
+    );
+}
+
+napi_value CoreSessionInitTtsAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+
+    offline_ai::TtsModelConfig cfg;
+    if (argc >= 2 && args[1] != nullptr) {
+        cfg.talker_gguf_path = get_prop_str(env, args[1], "talkerGgufPath");
+        cfg.cp_gguf_path = get_prop_str(env, args[1], "cpGgufPath");
+        cfg.tables_bin_path = get_prop_str(env, args[1], "tablesBinPath");
+        cfg.decoder_onnx_path = get_prop_str(env, args[1], "decoderOnnxPath");
+        cfg.decoder_omc_path = get_prop_str(env, args[1], "decoderOmcPath");
+        cfg.vocab_json_path = get_prop_str(env, args[1], "vocabJsonPath");
+        cfg.merges_txt_path = get_prop_str(env, args[1], "mergesTxtPath");
+        cfg.decode_threads = get_prop_i32(env, args[1], "decodeThreads", 3);
+        cfg.prefill_threads = get_prop_i32(env, args[1], "prefillThreads", 4);
+        cfg.decoder_threads = get_prop_i32(env, args[1], "decoderThreads", 4);
+    }
+
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<offline_ai::CoreEngineStatus>(
+        env, InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::Normal, "CoreInitTts", nullptr,
+        [box, cfg](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> offline_ai::CoreEngineStatus {
+            if (!box || !box->session) return {};
+            return box->session->init_tts_model(cfg);
+        },
+        make_engine_status_js
+    );
+}
+
+napi_value CoreSessionUpdateConfig(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session && argc >= 2 && args[1] != nullptr) {
+            offline_ai::SessionConfig cfg;
+            cfg.target_lang_code = get_prop_str(env, args[1], "targetLangCode", "zh");
+            cfg.locked_source_lang = get_prop_str(env, args[1], "lockedSourceLang", "auto");
+            cfg.hotwords_csv = get_prop_str(env, args[1], "hotwordsCsv", "");
+            cfg.vad_preset_id = get_prop_str(env, args[1], "vadPresetId", "BALANCED");
+            cfg.sensitivity_id = get_prop_str(env, args[1], "sensitivityId", "STANDARD");
+            cfg.speech_speed_rate = static_cast<float>(get_prop_f64(env, args[1], "speechSpeedRate", 1.05));
+            cfg.tts_speaker_key = get_prop_str(env, args[1], "ttsSpeakerKey", "vivian");
+            cfg.muted = get_prop_bool(env, args[1], "muted", false);
+            cfg.voiceprint_enabled = get_prop_bool(env, args[1], "voiceprintEnabled", true);
+            cfg.multi_speaker_enabled = get_prop_bool(env, args[1], "multiSpeakerEnabled", true);
+            cfg.thermal_tier = get_prop_str(env, args[1], "thermalTier", "NORMAL");
+            cfg.ui_preview_suppressed = get_prop_bool(env, args[1], "uiPreviewSuppressed", false);
+            box->session->update_config(cfg);
+        }
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionSetSelfVoiceprints(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session && argc >= 2 && args[1] != nullptr) {
+            std::vector<std::vector<float>> anchors;
+            bool is_arr = false;
+            if (napi_is_array(env, args[1], &is_arr) == napi_ok && is_arr) {
+                uint32_t len = 0;
+                napi_get_array_length(env, args[1], &len);
+                for (uint32_t i = 0; i < len; ++i) {
+                    napi_value elem = nullptr;
+                    if (napi_get_element(env, args[1], i, &elem) == napi_ok && elem) {
+                        std::vector<float> vec;
+                        if (read_typedarray<float>(env, elem, napi_float32_array, vec)) {
+                            anchors.push_back(std::move(vec));
+                        }
+                    }
+                }
+            }
+            box->session->set_self_voiceprints(anchors);
+        }
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionSetUiPreviewSuppressed(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    bool suppressed = false;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_bool(env, args[1], &suppressed);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->set_ui_preview_suppressed(suppressed);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionSetThermalTier(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string tier = "NORMAL";
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) tier = read_str(env, args[1]);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->set_thermal_tier(tier);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionHandleMemoryPressure(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    bool severe = false;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_bool(env, args[1], &severe);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->handle_memory_pressure(severe);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionQueryRouteInfo(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    offline_ai::AudioRouteStatus r;
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) r = box->session->query_route_info();
+    }
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    set_str(env, obj, "builtInMicName", r.built_in_mic_name);
+    set_bool(env, obj, "isBuiltInMicAvailable", r.is_built_in_mic_available);
+    set_bool(env, obj, "isMicLocked", r.is_mic_locked);
+    return obj;
+}
+
+napi_value CoreSessionStartMicAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string session_id;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) session_id = read_str(env, args[1]);
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::High, "CoreStartMic", nullptr,
+        [box, session_id](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            return (box && box->session) ? box->session->start_mic(session_id) : false;
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value out = nullptr;
+            napi_get_boolean(e, ok, &out);
+            return out;
+        }
+    );
+}
+
+napi_value CoreSessionSetPausedAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    bool paused = false;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_bool(env, args[1], &paused);
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::High, "CoreSetPaused", nullptr,
+        [box, paused](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            return (box && box->session) ? box->session->set_paused(paused) : false;
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value out = nullptr;
+            napi_get_boolean(e, ok, &out);
+            return out;
+        }
+    );
+}
+
+napi_value CoreSessionStopAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Critical, "CoreStopMic", nullptr,
+        [box](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            return (box && box->session) ? box->session->stop() : true;
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value out = nullptr;
+            napi_get_boolean(e, ok, &out);
+            return out;
+        }
+    );
+}
+
+napi_value CoreSessionCancelPendingCapture(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->cancel_pending_capture();
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionWaitIdleAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Normal, "CoreWaitIdle", nullptr,
+        [box](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            if (box && box->session) box->session->wait_for_inference_idle();
+            return true;
+        },
+        [](napi_env e, const bool&) -> napi_value {
+            napi_value u = nullptr;
+            napi_get_undefined(e, &u);
+            return u;
+        }
+    );
+}
+
+napi_value CoreSessionReplayTextAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string text;
+    std::string target_lang = "zh";
+    int64_t record_id = -1;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) text = read_str(env, args[1]);
+    if (argc >= 3) target_lang = read_str(env, args[2]);
+    if (argc >= 4) napi_get_value_int64(env, args[3], &record_id);
+    auto box = g_sessions.get(handle);
+    if (box && box->session) box->session->cancel_playback();
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::High, "CoreReplayText", nullptr,
+        [box, text, target_lang, record_id](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            return (box && box->session) ? box->session->replay_text(text, target_lang, record_id) : false;
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value out = nullptr;
+            napi_get_boolean(e, ok, &out);
+            return out;
+        }
+    );
+}
+
+napi_value CoreSessionPreviewVoiceAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string speaker_key;
+    std::string sample_lang;
+    std::string sample_text;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) speaker_key = read_str(env, args[1]);
+    if (argc >= 3) sample_lang = read_str(env, args[2]);
+    if (argc >= 4) sample_text = read_str(env, args[3]);
+    auto box = g_sessions.get(handle);
+    if (box && box->session) box->session->cancel_playback();
+    return submit_scheduled<bool>(
+        env, InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::High, "CorePreviewVoice", nullptr,
+        [box, speaker_key, sample_lang, sample_text](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> bool {
+            return (box && box->session) ? box->session->preview_voice(speaker_key, sample_lang, sample_text) : false;
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value out = nullptr;
+            napi_get_boolean(e, ok, &out);
+            return out;
+        }
+    );
+}
+
+napi_value CoreSessionCancelPlayback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->cancel_playback();
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionEnrollVoiceprintAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    int32_t duration_ms = 7000;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_int32(env, args[1], &duration_ms);
+
+    napi_threadsafe_function prog_tsfn = nullptr;
+    if (argc >= 3 && args[2] != nullptr) {
+        napi_valuetype vt = napi_undefined;
+        if (napi_typeof(env, args[2], &vt) == napi_ok && vt == napi_function) {
+            napi_value res_name = nullptr;
+            napi_create_string_utf8(env, "CoreEnrollProgress", NAPI_AUTO_LENGTH, &res_name);
+            napi_create_threadsafe_function(
+                env, args[2], nullptr, res_name, 0, 1,
+                nullptr, nullptr, nullptr, call_js_enroll_progress_cb, &prog_tsfn
+            );
+        }
+    }
+
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<offline_ai::EnrollResult>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::High, "CoreEnrollVp", prog_tsfn,
+        [box, duration_ms](const InferenceScheduler::TaskContext&, napi_threadsafe_function tsfn) -> offline_ai::EnrollResult {
+            if (!box || !box->session) {
+                return {false, "会话未初始化", {}};
+            }
+            return box->session->enroll_self_voiceprint(duration_ms, [tsfn](float progress, float rms) {
+                if (!tsfn) return;
+                auto* payload = new EnrollProgressPayload{progress, rms};
+                if (napi_call_threadsafe_function(tsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+                    delete payload;
+                }
+            });
+        },
+        [](napi_env e, const offline_ai::EnrollResult& r) -> napi_value {
+            napi_value obj = nullptr;
+            napi_create_object(e, &obj);
+            set_bool(e, obj, "ok", r.ok);
+            set_str(e, obj, "errorMessage", r.error_message);
+            napi_value arr = nullptr;
+            napi_create_array_with_length(e, r.anchors.size(), &arr);
+            for (size_t i = 0; i < r.anchors.size(); ++i) {
+                napi_set_element(e, arr, static_cast<uint32_t>(i), make_f32_array(e, r.anchors[i]));
+            }
+            napi_set_named_property(e, obj, "anchors", arr);
+            return obj;
+        }
+    );
+}
+
+napi_value CoreSessionRenameSpeaker(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string spk_id;
+    std::string new_name;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) spk_id = read_str(env, args[1]);
+    if (argc >= 3) new_name = read_str(env, args[2]);
+    bool ok = false;
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) ok = box->session->rename_speaker(spk_id, new_name);
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
+napi_value CoreSessionMergeSpeakers(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string from_id;
+    std::string into_id;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) from_id = read_str(env, args[1]);
+    if (argc >= 3) into_id = read_str(env, args[2]);
+    bool ok = false;
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) ok = box->session->merge_speakers(from_id, into_id);
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
+napi_value CoreSessionLoadRecords(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) {
+            std::vector<offline_ai::SubtitleCard> records;
+            if (argc >= 2 && args[1] != nullptr) {
+                bool is_arr = false;
+                if (napi_is_array(env, args[1], &is_arr) == napi_ok && is_arr) {
+                    uint32_t len = 0;
+                    napi_get_array_length(env, args[1], &len);
+                    for (uint32_t i = 0; i < len; ++i) {
+                        napi_value it = nullptr;
+                        if (napi_get_element(env, args[1], i, &it) != napi_ok || !it) continue;
+                        offline_ai::SubtitleCard c;
+                        c.id = get_prop_i64(env, it, "id", static_cast<int64_t>(i) + 1);
+                        c.role = (get_prop_str(env, it, "role", "OTHER") == "SELF")
+                                     ? offline_ai::SpeakerRole::Self
+                                     : offline_ai::SpeakerRole::Other;
+                        c.detected_lang = get_prop_str(env, it, "detectedLang", "und");
+                        c.original_text = get_prop_str(env, it, "originalText");
+                        napi_value tr_val = nullptr;
+                        if (napi_get_named_property(env, it, "translatedText", &tr_val) == napi_ok && tr_val) {
+                            napi_valuetype tt = napi_undefined;
+                            if (napi_typeof(env, tr_val, &tt) == napi_ok && tt == napi_string) {
+                                c.translated_text = read_str(env, tr_val);
+                            }
+                        }
+                        c.speaker_id = get_prop_str(env, it, "speakerId");
+                        c.timestamp_ms = get_prop_i64(env, it, "timestampMs", 0);
+
+                        napi_value sents_val = nullptr;
+                        if (napi_get_named_property(env, it, "sentences", &sents_val) == napi_ok && sents_val) {
+                            bool s_arr = false;
+                            if (napi_is_array(env, sents_val, &s_arr) == napi_ok && s_arr) {
+                                uint32_t slen = 0;
+                                napi_get_array_length(env, sents_val, &slen);
+                                for (uint32_t j = 0; j < slen; ++j) {
+                                    napi_value sv = nullptr;
+                                    if (napi_get_element(env, sents_val, j, &sv) != napi_ok || !sv) continue;
+                                    offline_ai::SubtitleSentence s;
+                                    s.idx = get_prop_i32(env, sv, "idx", static_cast<int>(j));
+                                    s.source = get_prop_str(env, sv, "source");
+                                    s.translation = get_prop_str(env, sv, "translation");
+                                    s.state = get_prop_str(env, sv, "state", "done");
+                                    s.speaker_id = get_prop_str(env, sv, "speakerId");
+                                    s.start_sec = get_prop_f64(env, sv, "startSec", 0.0);
+                                    s.end_sec = get_prop_f64(env, sv, "endSec", 0.0);
+                                    s.utterance_id = get_prop_i64(env, sv, "utteranceId", 0);
+                                    c.sentences.push_back(std::move(s));
+                                }
+                            }
+                        }
+                        records.push_back(std::move(c));
+                    }
+                }
+            }
+            std::vector<offline_ai::SpeakerProfile> speakers;
+            if (argc >= 3 && args[2] != nullptr) {
+                bool is_arr = false;
+                if (napi_is_array(env, args[2], &is_arr) == napi_ok && is_arr) {
+                    uint32_t len = 0;
+                    napi_get_array_length(env, args[2], &len);
+                    for (uint32_t i = 0; i < len; ++i) {
+                        napi_value it = nullptr;
+                        if (napi_get_element(env, args[2], i, &it) != napi_ok || !it) continue;
+                        offline_ai::SpeakerProfile p;
+                        p.id = get_prop_str(env, it, "id");
+                        p.default_label = get_prop_str(env, it, "defaultLabel");
+                        p.custom_name = get_prop_str(env, it, "customName");
+                        p.color_index = get_prop_i32(env, it, "colorIndex", 0);
+                        p.sample_count = get_prop_i32(env, it, "sampleCount", 0);
+                        if (!p.id.empty()) speakers.push_back(std::move(p));
+                    }
+                }
+            }
+            box->session->load_session_records(records, speakers);
+        }
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionClearWithUndo(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    bool cleared = false;
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) cleared = !box->session->clear_subtitles_with_undo().empty();
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, cleared, &out);
+    return out;
+}
+
+napi_value CoreSessionUndoClear(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    bool ok = false;
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) ok = box->session->undo_clear_subtitles();
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
+napi_value CoreSessionDiscardUndo(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_sessions.get(handle)) {
+        if (box->session) box->session->discard_undo_snapshot();
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value CoreSessionRunReplayAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string file_path;
+    std::string file_name;
+    std::string target_lang = "zh";
+    bool real_time = true;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) file_path = read_str(env, args[1]);
+    if (argc >= 3) file_name = read_str(env, args[2]);
+    if (argc >= 4) target_lang = read_str(env, args[3]);
+    if (argc >= 5) napi_get_value_bool(env, args[4], &real_time);
+
+    auto box = g_sessions.get(handle);
+    return submit_scheduled<offline_ai::ReplayRunResult>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Normal, "CoreRunReplay", nullptr,
+        [box, file_path, file_name, target_lang, real_time](
+            const InferenceScheduler::TaskContext&, napi_threadsafe_function
+        ) -> offline_ai::ReplayRunResult {
+            if (!box || !box->session) {
+                offline_ai::ReplayRunResult r;
+                r.error_message = "CoreSession handle invalid";
+                return r;
+            }
+            return box->session->run_replay_file(file_path, file_name, target_lang, real_time);
+        },
+        [](napi_env e, const offline_ai::ReplayRunResult& r) -> napi_value {
+            napi_value obj = nullptr;
+            napi_create_object(e, &obj);
+            set_bool(e, obj, "ok", r.ok);
+            set_str(e, obj, "errorMessage", r.error_message);
+            set_str(e, obj, "metricsJson", r.metrics_json);
+            set_i64(e, obj, "turnCount", r.turn_count);
+            set_i64(e, obj, "speakerCount", r.speaker_count);
+            set_i64(e, obj, "promptLeakCount", r.prompt_leak_count);
+            set_i64(e, obj, "p50LatencyMs", r.p50_latency_ms);
+            set_i64(e, obj, "p90LatencyMs", r.p90_latency_ms);
+            set_i64(e, obj, "maxPartialGapMs", r.max_partial_gap_ms);
+            set_f64(e, obj, "avgCachedTokens", r.avg_cached_tokens);
+            set_i64(e, obj, "procCpuMs", r.proc_cpu_ms);
+            set_i64(e, obj, "rssEndMb", r.rss_end_mb);
+            return obj;
+        }
+    );
+}
+
+napi_value CoreSessionRelease(napi_env env, napi_callback_info info) {
+    return release_handle_impl(env, info, [](int64_t id) {
+        if (auto box = g_sessions.get(id)) {
+            box->close();
+        }
+        g_sessions.erase(id);
+    });
+}
+
 napi_value InitModule(napi_env env, napi_value exports) {
     offline_ai::register_ohos_platform_hooks();
     napi_property_descriptor desc[] = {
@@ -1264,6 +2073,32 @@ napi_value InitModule(napi_env env, napi_value exports) {
         {"setQwen3TtsThreads", nullptr, SetQwen3TtsThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseQwen3Tts", nullptr, ReleaseQwen3Tts, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPerfSnapshot", nullptr, GetPerfSnapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionCreate", nullptr, CoreSessionCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionInitCoreAsync", nullptr, CoreSessionInitCoreAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionInitTtsAsync", nullptr, CoreSessionInitTtsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionUpdateConfig", nullptr, CoreSessionUpdateConfig, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionSetSelfVoiceprints", nullptr, CoreSessionSetSelfVoiceprints, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionSetUiPreviewSuppressed", nullptr, CoreSessionSetUiPreviewSuppressed, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionSetThermalTier", nullptr, CoreSessionSetThermalTier, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionHandleMemoryPressure", nullptr, CoreSessionHandleMemoryPressure, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionQueryRouteInfo", nullptr, CoreSessionQueryRouteInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionStartMicAsync", nullptr, CoreSessionStartMicAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionSetPausedAsync", nullptr, CoreSessionSetPausedAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionStopAsync", nullptr, CoreSessionStopAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionCancelPendingCapture", nullptr, CoreSessionCancelPendingCapture, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionWaitIdleAsync", nullptr, CoreSessionWaitIdleAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionReplayTextAsync", nullptr, CoreSessionReplayTextAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionPreviewVoiceAsync", nullptr, CoreSessionPreviewVoiceAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionCancelPlayback", nullptr, CoreSessionCancelPlayback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionEnrollVoiceprintAsync", nullptr, CoreSessionEnrollVoiceprintAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionRenameSpeaker", nullptr, CoreSessionRenameSpeaker, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionMergeSpeakers", nullptr, CoreSessionMergeSpeakers, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionLoadRecords", nullptr, CoreSessionLoadRecords, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionClearWithUndo", nullptr, CoreSessionClearWithUndo, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionUndoClear", nullptr, CoreSessionUndoClear, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionDiscardUndo", nullptr, CoreSessionDiscardUndo, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionRunReplayAsync", nullptr, CoreSessionRunReplayAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"coreSessionRelease", nullptr, CoreSessionRelease, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

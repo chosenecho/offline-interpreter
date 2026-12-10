@@ -2,11 +2,11 @@ import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import nativeAi, {
   NativePerfSnapshot,
+  NativeQwen3AsrInitResult,
+  NativeQwen3AsrResult,
   NativeQwen3TtsInitResult,
   NativeQwen3TtsResult,
 } from 'liboffline_ai_napi.so';
-import { AsrLayer } from '../layers/asr/AsrLayer';
-import { SpeechSegment, Transcript } from '../contracts/PipelineTypes';
 
 const DOMAIN: number = 0x3212;
 const TAG: string = 'Qwen3TtsBench';
@@ -58,6 +58,14 @@ function readRssMb(): number {
     return Math.round(snap.rssKb / 1024);
   } catch (_e) {
     return 0;
+  }
+}
+
+function fileExists(path: string): boolean {
+  try {
+    return fileIo.accessSync(path) && fileIo.statSync(path).size > 0;
+  } catch (_e) {
+    return false;
   }
 }
 
@@ -142,10 +150,10 @@ interface BenchVariantSpec {
 
 export async function runQwen3TtsBenchSuite(
   appFilesDir: string,
-  asrLayer: AsrLayer,
   mode: string
 ): Promise<TtsBenchReport> {
   const ttsDir: string = `${appFilesDir}/models/qwen3-tts-0.6b`;
+  const asrDir: string = `${appFilesDir}/models/qwen3-asr-0.6b`;
   const replayDir: string = `${appFilesDir}/replay`;
   try {
     if (!fileIo.accessSync(replayDir)) {
@@ -156,6 +164,22 @@ export async function runQwen3TtsBenchSuite(
       fileIo.mkdirSync(replayDir, true);
     } catch (_e2) {
       // ignore if exists
+    }
+  }
+
+  let asrHandle: number = 0;
+  const asrEncPath: string = `${asrDir}/qwen3_asr_encoder.int8.onnx`;
+  const asrLlmPath: string = `${asrDir}/qwen3-asr-0.6b-q8_0.gguf`;
+  if (fileExists(asrEncPath) && fileExists(asrLlmPath)) {
+    try {
+      const asrInit: NativeQwen3AsrInitResult = await nativeAi.initQwen3AsrAsync(
+        asrEncPath, asrLlmPath, 4, 4, '', `${asrDir}/omc_cache`
+      );
+      if (asrInit.handle > 0) {
+        asrHandle = asrInit.handle;
+      }
+    } catch (_e) {
+      asrHandle = 0;
     }
   }
 
@@ -194,152 +218,140 @@ export async function runQwen3TtsBenchSuite(
     variants: [],
   };
 
-  for (let vi = 0; vi < variants.length; vi++) {
-    const vSpec: BenchVariantSpec = variants[vi];
-    const rssBeforeMb: number = readRssMb();
-    const tInit0: number = Date.now();
-    const omcArg: string = vSpec.omcFile.length > 0 && vSpec.omcFile !== 'NO_OMC'
-      ? `${ttsDir}/${vSpec.omcFile}`
-      : (vSpec.omcFile === 'NO_OMC' ? '/nonexistent_disable_omc' : '');
+  try {
+    for (let vi = 0; vi < variants.length; vi++) {
+      const vSpec: BenchVariantSpec = variants[vi];
+      const rssBeforeMb: number = readRssMb();
+      const tInit0: number = Date.now();
+      const omcArg: string = vSpec.omcFile.length > 0 && vSpec.omcFile !== 'NO_OMC'
+        ? `${ttsDir}/${vSpec.omcFile}`
+        : (vSpec.omcFile === 'NO_OMC' ? '/nonexistent_disable_omc' : '');
 
-    hilog.info(DOMAIN, TAG, '[TtsBench] Init variant=%{public}s rssBefore=%{public}dMB', vSpec.variant, rssBeforeMb);
-    const initRes: NativeQwen3TtsInitResult = await nativeAi.initQwen3TtsAsync(
-      `${ttsDir}/${vSpec.talkerFile}`,
-      `${ttsDir}/${vSpec.cpFile}`,
-      `${ttsDir}/qwen3_tts_tables.bin`,
-      `${ttsDir}/${vSpec.decoderFile}`,
-      `${ttsDir}/vocab.json`,
-      `${ttsDir}/merges.txt`,
-      vSpec.decodeThreads,
-      vSpec.prefillThreads,
-      vSpec.decoderThreads,
-      omcArg
-    );
-    const initMs: number = Date.now() - tInit0;
-    const rssAfterInitMb: number = readRssMb();
-    const vOut: TtsBenchVariantResult = {
-      variant: vSpec.variant,
-      initMs: initMs,
-      backend: initRes.backend,
-      rssBeforeMb: rssBeforeMb,
-      rssAfterInitMb: rssAfterInitMb,
-      errorMessage: initRes.errorMessage,
-      cases: [],
-    };
-    hilog.info(
-      DOMAIN,
-      TAG,
-      '[TtsBench] Variant=%{public}s handle=%{public}d backend=%{public}s initMs=%{public}d rss=%{public}d->%{public}dMB err=%{public}s',
-      vSpec.variant,
-      initRes.handle,
-      initRes.backend,
-      initMs,
-      rssBeforeMb,
-      rssAfterInitMb,
-      initRes.errorMessage
-    );
+      hilog.info(DOMAIN, TAG, '[TtsBench] Init variant=%{public}s rssBefore=%{public}dMB', vSpec.variant, rssBeforeMb);
+      const initRes: NativeQwen3TtsInitResult = await nativeAi.initQwen3TtsAsync(
+        `${ttsDir}/${vSpec.talkerFile}`,
+        `${ttsDir}/${vSpec.cpFile}`,
+        `${ttsDir}/qwen3_tts_tables.bin`,
+        `${ttsDir}/${vSpec.decoderFile}`,
+        `${ttsDir}/vocab.json`,
+        `${ttsDir}/merges.txt`,
+        vSpec.decodeThreads,
+        vSpec.prefillThreads,
+        vSpec.decoderThreads,
+        omcArg
+      );
+      const initMs: number = Date.now() - tInit0;
+      const rssAfterInitMb: number = readRssMb();
+      const vOut: TtsBenchVariantResult = {
+        variant: vSpec.variant,
+        initMs: initMs,
+        backend: initRes.backend,
+        rssBeforeMb: rssBeforeMb,
+        rssAfterInitMb: rssAfterInitMb,
+        errorMessage: initRes.errorMessage,
+        cases: [],
+      };
+      hilog.info(
+        DOMAIN,
+        TAG,
+        '[TtsBench] Variant=%{public}s handle=%{public}d backend=%{public}s initMs=%{public}d rss=%{public}d->%{public}dMB err=%{public}s',
+        vSpec.variant,
+        initRes.handle,
+        initRes.backend,
+        initMs,
+        rssBeforeMb,
+        rssAfterInitMb,
+        initRes.errorMessage
+      );
 
-    if (initRes.handle > 0) {
-      try {
-        for (let ci = 0; ci < cases.length; ci++) {
-          const cSpec: BenchCaseSpec = cases[ci];
-          const chunks: ArrayBuffer[] = [];
-          const res: NativeQwen3TtsResult = await nativeAi.synthesizeQwen3TtsStreamAsync(
-            initRes.handle,
-            cSpec.text,
-            cSpec.language,
-            cSpec.speaker,
-            cSpec.greedy,
-            (buf: ArrayBuffer, _cidx: number, _isFinal: boolean): void => {
-              if (buf.byteLength > 0) {
-                chunks.push(buf);
+      if (initRes.handle > 0) {
+        try {
+          for (let ci = 0; ci < cases.length; ci++) {
+            const cSpec: BenchCaseSpec = cases[ci];
+            const chunks: ArrayBuffer[] = [];
+            const res: NativeQwen3TtsResult = await nativeAi.synthesizeQwen3TtsStreamAsync(
+              initRes.handle,
+              cSpec.text,
+              cSpec.language,
+              cSpec.speaker,
+              cSpec.greedy,
+              (buf: ArrayBuffer, _cidx: number, _isFinal: boolean): void => {
+                if (buf.byteLength > 0) {
+                  chunks.push(buf);
+                }
+              }
+            );
+            const wavPath: string = `${replayDir}/tts_bench_${vSpec.variant}_${cSpec.name}.wav`;
+            let asrText: string = '';
+            let asrMs: number = 0;
+            if (chunks.length > 0 && res.errorMessage.length === 0) {
+              const pcm24: Int16Array = writeWav24k(wavPath, chunks);
+              if (asrHandle > 0) {
+                const pcm16: Float32Array = downsample24kTo16kF32(pcm24);
+                const asrRes: NativeQwen3AsrResult = await nativeAi.recognizeQwen3AsrStreamAsync(
+                  asrHandle, pcm16, '', ''
+                );
+                asrText = asrRes.text.trim();
+                asrMs = asrRes.latencyMs;
               }
             }
-          );
-          const wavPath: string = `${replayDir}/tts_bench_${vSpec.variant}_${cSpec.name}.wav`;
-          let asrText: string = '';
-          let asrMs: number = 0;
-          if (chunks.length > 0 && res.errorMessage.length === 0) {
-            const pcm24: Int16Array = writeWav24k(wavPath, chunks);
-            if (asrLayer.isReady()) {
-              const pcm16: Float32Array = downsample24kTo16kF32(pcm24);
-              const durMs: number = Math.round((pcm16.length * 1000) / 16000);
-              const seg: SpeechSegment = {
-                segmentId: 9000 + vi * 10 + ci,
-                stamp: {
-                  run: { sessionId: 'tts_bench', epoch: 1 },
-                  records: 0,
-                  capture: 0,
-                  playback: 0,
-                },
-                startMs: 0,
-                endMs: durMs,
-                capturedAtMs: Date.now(),
-                samples: pcm16,
-                cleanMask: new Uint8Array(Math.ceil(pcm16.length / 160)).fill(1),
-                frameHopSamples: 160,
-                cleanDurationSec: pcm16.length / 16000,
-                overlapRatio: 0,
-                cause: 'silence',
-                pauseTail: false,
-              };
-              const tr: Transcript = await asrLayer.transcribe(seg, 'auto', '');
-              asrText = tr.text;
-              asrMs = tr.asrMs;
-            }
+            const audioSec: number = res.numSamples > 0 ? Math.round((res.numSamples * 100) / 24000) / 100 : 0;
+            const rtf: number = audioSec > 0 ? Math.round(((res.totalMs / 1000.0) / audioSec) * 100) / 100 : 0;
+            const rssAfterMb: number = readRssMb();
+            vOut.cases.push({
+              name: cSpec.name,
+              text: cSpec.text,
+              language: cSpec.language,
+              speaker: cSpec.speaker,
+              greedy: cSpec.greedy,
+              backend: res.backend,
+              textTokens: res.textTokens,
+              numFrames: res.numFrames,
+              numSamples: res.numSamples,
+              audioSec: audioSec,
+              ttfaMs: res.firstChunkMs,
+              prefillMs: res.prefillMs,
+              talkerMs: res.talkerMs,
+              codePredictorMs: res.codePredictorMs,
+              decoderMs: res.decoderMs,
+              totalMs: res.totalMs,
+              rtf: rtf,
+              chunkCount: chunks.length,
+              roundtripAsrText: asrText,
+              roundtripAsrMs: asrMs,
+              rssAfterMb: rssAfterMb,
+              wavPath: wavPath,
+              errorMessage: res.errorMessage,
+            });
+            hilog.info(
+              DOMAIN,
+              TAG,
+              '[TtsBench] %{public}s/%{public}s frames=%{public}d audio=%{public}ss ttfa=%{public}dms pf=%{public}dms talker=%{public}dms cp=%{public}dms dec=%{public}dms total=%{public}dms rtf=%{public}sx rss=%{public}dMB asr="%{public}s"',
+              vSpec.variant,
+              cSpec.name,
+              res.numFrames,
+              audioSec.toFixed(2),
+              res.firstChunkMs,
+              res.prefillMs,
+              res.talkerMs,
+              res.codePredictorMs,
+              res.decoderMs,
+              res.totalMs,
+              rtf.toFixed(2),
+              rssAfterMb,
+              asrText
+            );
           }
-          const audioSec: number = res.numSamples > 0 ? Math.round((res.numSamples * 100) / 24000) / 100 : 0;
-          const rtf: number = audioSec > 0 ? Math.round(((res.totalMs / 1000.0) / audioSec) * 100) / 100 : 0;
-          const rssAfterMb: number = readRssMb();
-          vOut.cases.push({
-            name: cSpec.name,
-            text: cSpec.text,
-            language: cSpec.language,
-            speaker: cSpec.speaker,
-            greedy: cSpec.greedy,
-            backend: res.backend,
-            textTokens: res.textTokens,
-            numFrames: res.numFrames,
-            numSamples: res.numSamples,
-            audioSec: audioSec,
-            ttfaMs: res.firstChunkMs,
-            prefillMs: res.prefillMs,
-            talkerMs: res.talkerMs,
-            codePredictorMs: res.codePredictorMs,
-            decoderMs: res.decoderMs,
-            totalMs: res.totalMs,
-            rtf: rtf,
-            chunkCount: chunks.length,
-            roundtripAsrText: asrText,
-            roundtripAsrMs: asrMs,
-            rssAfterMb: rssAfterMb,
-            wavPath: wavPath,
-            errorMessage: res.errorMessage,
-          });
-          hilog.info(
-            DOMAIN,
-            TAG,
-            '[TtsBench] %{public}s/%{public}s frames=%{public}d audio=%{public}ss ttfa=%{public}dms pf=%{public}dms talker=%{public}dms cp=%{public}dms dec=%{public}dms total=%{public}dms rtf=%{public}sx rss=%{public}dMB asr="%{public}s"',
-            vSpec.variant,
-            cSpec.name,
-            res.numFrames,
-            audioSec.toFixed(2),
-            res.firstChunkMs,
-            res.prefillMs,
-            res.talkerMs,
-            res.codePredictorMs,
-            res.decoderMs,
-            res.totalMs,
-            rtf.toFixed(2),
-            rssAfterMb,
-            asrText
-          );
+        } finally {
+          nativeAi.releaseQwen3Tts(initRes.handle);
         }
-      } finally {
-        nativeAi.releaseQwen3Tts(initRes.handle);
       }
+      report.variants.push(vOut);
     }
-    report.variants.push(vOut);
+  } finally {
+    if (asrHandle > 0) {
+      nativeAi.releaseQwen3Asr(asrHandle);
+    }
   }
 
   const reportPath: string = `${replayDir}/tts_bench_report.json`;

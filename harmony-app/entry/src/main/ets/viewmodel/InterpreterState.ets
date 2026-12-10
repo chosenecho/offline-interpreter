@@ -4,13 +4,8 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
-import { SessionClearSnapshot } from '../ai/contracts/PipelineTypes';
-import { AsrLayer } from '../ai/layers/asr/AsrLayer';
-import { SegmentationLayer } from '../ai/layers/segmentation/SegmentationLayer';
-import { SpeakerLayer } from '../ai/layers/speaker/SpeakerLayer';
-import { TranslationLayer } from '../ai/layers/translation/TranslationLayer';
-import { TtsLayer } from '../ai/layers/tts/TtsLayer';
-import { PipelineCoordinator } from '../ai/orchestration/PipelineCoordinator';
+import { NativeCoreEngineStatus, NativeEnrollResult } from 'liboffline_ai_napi.so';
+import { NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
 import { runQwen3TtsBenchSuite } from '../ai/orchestration/Qwen3TtsBenchRunner';
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
@@ -43,7 +38,6 @@ import {
   VadSegmentationConfig,
   VadSegmentationPresetId,
 } from '../model/InterpreterModels';
-import { AudioRouteController } from '../system/AudioRouteController';
 import { BackgroundSessionController } from '../system/BackgroundSessionController';
 import {
   buildExportFilename,
@@ -133,23 +127,16 @@ export class InterpreterAppStore {
   public readonly modelManager: OfflineModelManager = new OfflineModelManager();
   private readonly storage: VoiceprintStorage = new VoiceprintStorage();
   private readonly sessionStorage: SessionStorage = new SessionStorage();
-  private readonly routeCtrl: AudioRouteController = new AudioRouteController();
   private readonly bgCtrl: BackgroundSessionController = new BackgroundSessionController();
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
-
-  private readonly segmentationLayer: SegmentationLayer = new SegmentationLayer();
-  private readonly asrLayer: AsrLayer = new AsrLayer();
-  private readonly speakerLayer: SpeakerLayer = new SpeakerLayer();
-  private readonly translationLayer: TranslationLayer = new TranslationLayer();
-  private readonly ttsLayer: TtsLayer = new TtsLayer(this.routeCtrl);
+  private readonly core: NativeCoreSessionBridge;
 
   private context: common.UIAbilityContext | null = null;
   private appFilesDir: string = '';
   private pendingAutoReplayFilter: string = '';
   private pendingAutoReplayTargetLang: string = '';
   private pendingAutoTtsBenchMode: string = '';
-  private pipeline: PipelineCoordinator | null = null;
-  private lastClearSnapshot: SessionClearSnapshot | null = null;
+  private pendingAutoPreviewVoiceId: string = '';
   private undoTimerId: number = -1;
   private elapsedTimerId: number = -1;
   private noticeTimerId: number = -1;
@@ -157,6 +144,9 @@ export class InterpreterAppStore {
   private currentSessionCreatedAtMs: number = Date.now();
   private hasCustomSessionTitle: boolean = false;
   private suppressPersist: boolean = false;
+  private skipSubtitlesPersistCount: number = 0;
+  private skipSpeakersPersistCount: number = 0;
+  private uiPreviewSuppressed: boolean = false;
   private persistGeneration: number = 0;
   private playbackNoticeTimer: number = -1;
   private playbackNoticeGeneration: number = 0;
@@ -175,8 +165,46 @@ export class InterpreterAppStore {
   private deleting: Set<string> = new Set<string>();
 
   constructor() {
-    this.ttsLayer.setOnPlaybackModelPending((): void => {
-      this.showPlaybackModelPending();
+    this.core = new NativeCoreSessionBridge({
+      onSubtitlesChanged: (items: SubtitleRecord[]): void => {
+        this.subtitles = items;
+        if (this.skipSubtitlesPersistCount > 0) {
+          this.skipSubtitlesPersistCount--;
+          return;
+        }
+        this.scheduleSessionPersist();
+      },
+      onSpeakersChanged: (profiles: SessionSpeakerItem[]): void => {
+        this.speakerProfiles = profiles;
+        if (this.skipSpeakersPersistCount > 0) {
+          this.skipSpeakersPersistCount--;
+          return;
+        }
+        this.scheduleSessionPersist();
+      },
+      onEngineStatusChanged: (st: NativeCoreEngineStatus): void => {
+        this.applyEngineStatus(st);
+      },
+      onAudioLevelChanged: (level: number): void => {
+        this.liveAudioLevel = level;
+      },
+      onPlayingSubtitleChanged: (itemId: number | null): void => {
+        this.playingSubtitleId = itemId;
+      },
+      onBackpressureChanged: (warning: boolean): void => {
+        this.backpressureWarning = warning;
+        if (warning) {
+          this.showTransientNotice('发言密集，已自动跳过积压以保持实时', 'warn');
+        }
+      },
+      onNotice: (message: string): void => {
+        if (this.transientNotice !== message) {
+          this.showTransientNotice(message, 'warn');
+        }
+      },
+      onPlaybackModelPending: (): void => {
+        this.showPlaybackModelPending();
+      },
     });
   }
 
@@ -185,6 +213,28 @@ export class InterpreterAppStore {
     // A failed operation cannot poison subsequent stop/delete/retry commands.
     this.lifecycle = next.then((): void => {}, (): void => {});
     return next;
+  }
+
+  private pushConfigToCore(): void {
+    this.core.updateConfig({
+      targetLangCode: this.targetLang.code,
+      lockedSourceLang: this.lockedSourceLang,
+      hotwordsCsv: this.asrHotwords,
+      vadPresetId: this.vadSegmentation.id,
+      sensitivityId: this.sensitivity.id,
+      speechSpeedRate: this.speechSpeed.rate,
+      ttsSpeakerKey: this.ttsVoice.speakerKey,
+      muted: this.isMuted,
+      voiceprintEnabled: this.voiceprintEnabled,
+      multiSpeakerEnabled: this.multiSpeakerEnabled,
+      thermalTier: this.thermalTier,
+      uiPreviewSuppressed: this.uiPreviewSuppressed,
+    });
+  }
+
+  private applyEngineStatus(st: NativeCoreEngineStatus): void {
+    this.engineStatus = toEngineStatusSummary(st);
+    this.enginesReady = st.asrReady && st.translatorReady;
   }
 
   private clearPlaybackNotice(): void {
@@ -245,61 +295,19 @@ export class InterpreterAppStore {
     this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId);
     this.ttsVoice = findTtsVoice(saved.ttsVoiceId);
-    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled;
     this.targetLang = findLanguageOption(saved.targetLangCode);
     this.lockedSourceLang = normalizeSourceLangLock(saved.lockedSourceLang);
     this.asrHotwords = saved.asrHotwords;
     this.vadSegmentation = findVadSegmentationConfig(saved.vadSegmentationId);
-    this.segmentationLayer.setPreset(this.vadSegmentation);
     this.sensitivity = findSensitivityConfig(saved.sensitivityId);
     this.voiceprintEnabled = saved.voiceprintEnabled;
     this.hasVoiceprint = this.storage.hasVoiceprint();
-    this.routeInfo = this.routeCtrl.getRouteInfo();
 
-    this.pipeline = new PipelineCoordinator(
-      this.routeCtrl,
-      this.segmentationLayer,
-      this.asrLayer,
-      this.speakerLayer,
-      this.translationLayer,
-      this.ttsLayer,
-      this.targetLang,
-      this.sensitivity,
-      this.speechSpeed,
-      {
-        onSubtitlesChanged: (items: SubtitleRecord[]): void => {
-          this.subtitles = items;
-          this.scheduleSessionPersist();
-        },
-        onSpeakersChanged: (profiles: SessionSpeakerItem[]): void => {
-          this.speakerProfiles = profiles;
-          this.scheduleSessionPersist();
-        },
-        onRecognitionError: (message: string): void => {
-          if (this.transientNotice !== message) {
-            this.showTransientNotice(message, 'warn');
-          }
-        },
-        onBackpressureChanged: (warning: boolean): void => {
-          this.backpressureWarning = warning;
-          if (warning) {
-            this.showTransientNotice('发言密集，已自动跳过积压以保持实时', 'warn');
-          }
-        },
-        onAudioLevelChanged: (level: number): void => {
-          this.liveAudioLevel = level;
-        },
-        onPlayingSubtitleChanged: (itemId: number | null): void => {
-          this.playingSubtitleId = itemId;
-        },
-      }
-    );
-    this.pipeline.setSelfVoiceprints(this.storage.loadVoiceprints());
-    this.pipeline.setVoiceprintEnabled(this.voiceprintEnabled);
-    this.pipeline.setMultiSpeakerEnabled(this.multiSpeakerEnabled);
-    this.pipeline.setLockedSourceLang(this.lockedSourceLang);
-    this.pipeline.setHotwordsCsv(this.asrHotwords);
+    this.core.ensureCreated();
+    this.pushConfigToCore();
+    this.core.setSelfVoiceprints(this.storage.loadVoiceprints());
+    this.routeInfo = this.core.queryRouteInfo();
 
     // 冷启动自动恢复上次打开的历史会话（本地无记录时保持空白新会话）
     this.restoreLastSessionOnColdStart(saved.lastSessionId);
@@ -315,7 +323,7 @@ export class InterpreterAppStore {
     this.thermalMon.start((tier: ThermalTier) => {
       const prev: ThermalTier = this.thermalTier;
       this.thermalTier = tier;
-      this.pipeline?.setThermalTier(tier);
+      this.core.setThermalTier(tier);
       if (this.initialized && prev !== tier && tier === 'HOT') {
         this.showTransientNotice('机身偏热，已自动切为仅字幕保护', 'warn');
       }
@@ -337,12 +345,27 @@ export class InterpreterAppStore {
       const benchMode: string = this.pendingAutoTtsBenchMode;
       this.pendingAutoTtsBenchMode = '';
       void this.runQwen3TtsBenchmark(benchMode);
+    } else if (this.pendingAutoPreviewVoiceId.length > 0 && epoch === this.abilityEpoch) {
+      const voiceId: string = this.pendingAutoPreviewVoiceId;
+      this.pendingAutoPreviewVoiceId = '';
+      void this.runLaunchPreviewVoice(voiceId);
     }
   }
 
   handleLaunchWant(want: Want): void {
     const params: Record<string, Object> | undefined = want.parameters;
     if (params === undefined) {
+      return;
+    }
+    const rawPreviewVoice: Object | undefined = params['previewVoice'];
+    if (typeof rawPreviewVoice === 'string' && rawPreviewVoice.trim().length > 0) {
+      const voiceId: string = rawPreviewVoice.trim();
+      hilog.info(DOMAIN, TAG, 'Received launch previewVoice=%{public}s (init=%{public}s)', voiceId, String(this.initialized));
+      if (this.initialized) {
+        void this.runLaunchPreviewVoice(voiceId);
+      } else {
+        this.pendingAutoPreviewVoiceId = voiceId;
+      }
       return;
     }
     const rawTtsBench: Object | undefined = params['ttsBench'];
@@ -384,7 +407,7 @@ export class InterpreterAppStore {
   }
 
   refreshRouteInfo(): void {
-    this.routeInfo = this.routeCtrl.getRouteInfo();
+    this.routeInfo = this.core.queryRouteInfo();
   }
 
   private syncModelProgress(): void {
@@ -441,14 +464,7 @@ export class InterpreterAppStore {
     }
   }
 
-  private updateEngineStatus(): void {
-    this.engineStatus = {
-      segmenterBackend: this.segmentationLayer.getBackendLabel(),
-      asrBackend: this.asrLayer.getBackendLabel(),
-      speakerBackend: this.speakerLayer.getBackendLabel(),
-      translatorBackend: this.translationLayer.getBackendLabel(),
-      ttsBackend: this.ttsLayer.getBackendLabel(),
-    };
+  private logEngineStatus(): void {
     hilog.info(
       DOMAIN,
       TAG,
@@ -466,23 +482,22 @@ export class InterpreterAppStore {
       return;
     }
     const ttsModelReady: boolean = this.modelManager.isKindReady('QWEN3_TTS_0_6B');
-    if (this.ttsLayer.isReady() && ttsModelReady) {
+    if (this.core.getEngineStatus().ttsReady && ttsModelReady) {
       return;
     }
     if (!ttsModelReady) {
       return;
     }
     // Do not put heavy native TTS init on the microphone startup path.
-    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
-    this.ttsFlight = this.ttsLayer.initialize(this.modelManager).then((): void => {
-      this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
-      if (this.ttsLayer.isReady()) {
+    this.ttsFlight = this.core.initTts(this.modelManager).then((st: NativeCoreEngineStatus): void => {
+      this.applyEngineStatus(st);
+      if (st.ttsReady) {
         this.clearPlaybackNotice();
       }
     }).catch((): void => {
       hilog.warn(DOMAIN, TAG, 'Optional TTS initialization failed');
     }).finally((): void => {
-      this.updateEngineStatus();
+      this.logEngineStatus();
       this.ttsFlight = null;
     });
   }
@@ -513,21 +528,15 @@ export class InterpreterAppStore {
 
   private async prepareCoreEngines(): Promise<void> {
     try {
-      // Old callbacks may have been invalidated while their native tasks are still executing.
-      if (this.pipeline !== null) {
-        await this.pipeline.waitForInferenceIdle();
-      }
-      await this.segmentationLayer.init(this.modelManager);
-      await this.asrLayer.init(this.modelManager);
-      await this.speakerLayer.init(this.modelManager);
-      await this.translationLayer.init(this.modelManager);
-      this.enginesReady = this.asrLayer.isReady() && this.translationLayer.isReady();
+      await this.core.waitIdle();
+      const st: NativeCoreEngineStatus = await this.core.initCore(this.modelManager);
+      this.applyEngineStatus(st);
     } catch (err) {
       this.enginesReady = false;
       hilog.warn(DOMAIN, TAG, 'Interpretation engine initialization failed: %{public}s', JSON.stringify(err));
     } finally {
-      this.updateEngineStatus();
-      this.routeInfo = this.routeCtrl.getRouteInfo();
+      this.logEngineStatus();
+      this.routeInfo = this.core.queryRouteInfo();
     }
   }
 
@@ -567,8 +576,7 @@ export class InterpreterAppStore {
   }
 
   private async startOwned(intent: number): Promise<boolean> {
-    if (intent !== this.controlEpoch || !this.initialized || this.pipeline === null ||
-      this.deleting.has(this.currentSessionId)) {
+    if (intent !== this.controlEpoch || !this.initialized || this.deleting.has(this.currentSessionId)) {
       return false;
     }
     if (this.captureStopPending) {
@@ -588,13 +596,14 @@ export class InterpreterAppStore {
     if (intent !== this.controlEpoch) {
       return false;
     }
-    if (!this.enginesReady || !this.asrLayer.isReady() || !this.translationLayer.isReady()) {
+    const st: NativeCoreEngineStatus = this.core.getEngineStatus();
+    if (!this.enginesReady || !st.asrReady || !st.translatorReady) {
       const missing: string[] = [];
-      if (!this.asrLayer.isReady()) {
-        missing.push(`听写：${this.asrLayer.getBackendLabel()}`);
+      if (!st.asrReady) {
+        missing.push(`听写：${st.asrBackend}`);
       }
-      if (!this.translationLayer.isReady()) {
-        missing.push(`翻译：${this.translationLayer.getBackendLabel()}`);
+      if (!st.translatorReady) {
+        missing.push(`翻译：${st.translatorBackend}`);
       }
       const reason: string = missing.length > 0 ? missing.join('；') : '听译引擎初始化失败';
       this.showTransientNotice(reason, 'warn', 5000);
@@ -614,7 +623,8 @@ export class InterpreterAppStore {
         return false;
       }
       const sessionId: string = this.currentSessionId;
-      const ok: boolean = await this.pipeline.start(sessionId);
+      this.pushConfigToCore();
+      const ok: boolean = await this.core.startMic(sessionId);
       if (intent !== this.controlEpoch) {
         await this.stopOwned(false);
         return false;
@@ -623,6 +633,7 @@ export class InterpreterAppStore {
         this.showTransientNotice('麦克风启动失败，请检查权限', 'warn');
         return false;
       }
+      this.routeInfo = this.core.queryRouteInfo();
       this.isRunning = true;
       this.isPaused = false;
       this.startElapsedTimer();
@@ -649,9 +660,8 @@ export class InterpreterAppStore {
 
   private revokeControlIntent(): void {
     this.controlEpoch++;
-    // A native create can settle while a stop/switch is still queued behind Start.
-    // Revoke the unfinished lease now; active capture/tail teardown stays serialized.
-    this.routeCtrl.cancelPendingCapture();
+    // Revoke unfinished capture startup lease; active capture teardown stays serialized.
+    this.core.cancelPendingCapture();
   }
 
   stopInterpreting(): Promise<boolean> {
@@ -672,20 +682,22 @@ export class InterpreterAppStore {
     this.stopElapsedTimer();
     const retrying: boolean = this.captureStopPending;
     const hadSession: boolean = this.isRunning || retrying;
-    if (this.pipeline !== null) {
-      try {
-        // Invalidate callbacks even on a failed hardware close; a second stop retries the lease.
-        await this.pipeline.stop();
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'Microphone stop not confirmed: %{public}s', JSON.stringify(err));
+    try {
+      const ok: boolean = await this.core.stop();
+      if (!ok) {
         this.markCaptureStopPending();
         return false;
       }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Microphone stop not confirmed: %{public}s', JSON.stringify(err));
+      this.markCaptureStopPending();
+      return false;
     }
     this.captureStopPending = false;
     this.isRunning = false;
     this.isPaused = false;
     this.liveAudioLevel = 0;
+    this.routeInfo = this.core.queryRouteInfo();
     if (hadSession) {
       await this.bgCtrl.stopSession();
     }
@@ -704,13 +716,12 @@ export class InterpreterAppStore {
   setPaused(paused: boolean): Promise<void> {
     const intent: number = this.controlEpoch;
     return this.sequence(async (): Promise<void> => {
-      if (intent !== this.controlEpoch || !this.isRunning || this.captureStopPending ||
-        this.pipeline === null || this.isPaused === paused) {
+      if (intent !== this.controlEpoch || !this.isRunning || this.captureStopPending || this.isPaused === paused) {
         return;
       }
       let ok: boolean = false;
       try {
-        ok = await this.pipeline.setPaused(paused);
+        ok = await this.core.setPaused(paused);
       } catch (err) {
         hilog.warn(DOMAIN, TAG, 'Capture state unresolved: %{public}s', JSON.stringify(err));
         this.markCaptureStopPending();
@@ -724,6 +735,7 @@ export class InterpreterAppStore {
         return;
       }
       this.isPaused = paused;
+      this.routeInfo = this.core.queryRouteInfo();
       await this.bgCtrl.setKeepScreenOn(!paused);
       if (paused) {
         this.persistCurrentSessionNow();
@@ -734,7 +746,7 @@ export class InterpreterAppStore {
 
   toggleMute(): void {
     this.isMuted = !this.isMuted;
-    this.pipeline?.setMuted(this.isMuted);
+    this.pushConfigToCore();
     this.showTransientNotice(this.isMuted ? '已静音（仅展示字幕）' : '已恢复语音播报', 'info', 1600);
   }
 
@@ -756,7 +768,7 @@ export class InterpreterAppStore {
 
   async selectTargetLang(code: TargetLangCode): Promise<void> {
     this.targetLang = findLanguageOption(code);
-    this.pipeline?.setTargetLang(this.targetLang);
+    this.pushConfigToCore();
     await this.storage.saveString('targetLangCode', code);
     if (this.subtitles.length > 0) {
       this.scheduleSessionPersist();
@@ -765,51 +777,69 @@ export class InterpreterAppStore {
 
   async selectLockedSourceLang(code: SourceLangLockCode): Promise<void> {
     this.lockedSourceLang = normalizeSourceLangLock(code);
-    this.pipeline?.setLockedSourceLang(this.lockedSourceLang);
+    this.pushConfigToCore();
     await this.storage.saveString('lockedSourceLang', this.lockedSourceLang);
   }
 
   async setAsrHotwords(csv: string): Promise<void> {
     this.asrHotwords = csv.trim();
-    this.pipeline?.setHotwordsCsv(this.asrHotwords);
+    this.pushConfigToCore();
     await this.storage.saveString('asrHotwords', this.asrHotwords);
   }
 
   async selectVadSegmentation(presetId: VadSegmentationPresetId): Promise<void> {
     this.vadSegmentation = findVadSegmentationConfig(presetId);
-    this.segmentationLayer.setPreset(this.vadSegmentation);
+    this.pushConfigToCore();
     await this.storage.saveString('vadSegmentationId', presetId);
   }
 
   async selectSensitivity(id: 'LOOSE' | 'STANDARD' | 'STRICT'): Promise<void> {
     this.sensitivity = findSensitivityConfig(id);
-    this.pipeline?.setSensitivity(this.sensitivity);
+    this.pushConfigToCore();
     await this.storage.saveString('sensitivityId', id);
   }
 
   async selectSpeechSpeed(id: 'SLOW' | 'NORMAL' | 'FAST'): Promise<void> {
     this.speechSpeed = findSpeechSpeedConfig(id);
-    this.pipeline?.setSpeechSpeed(this.speechSpeed);
+    this.pushConfigToCore();
     await this.storage.saveString('speechSpeedId', id);
   }
 
   async selectTtsVoice(id: string): Promise<void> {
     this.ttsVoice = findTtsVoice(id);
-    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
+    this.pushConfigToCore();
     await this.storage.saveString('ttsVoiceId', this.ttsVoice.id);
+  }
+
+  private async runLaunchPreviewVoice(voiceId: string): Promise<void> {
+    if (this.ttsFlight !== null) {
+      await this.ttsFlight;
+    }
+    const voice: TtsVoiceOption = findTtsVoice(voiceId);
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'RouteInfo: mic=%{public}s avail=%{public}s locked=%{public}s | previewVoice=%{public}s',
+      this.routeInfo.builtInMicName ?? 'none',
+      String(this.routeInfo.isBuiltInMicAvailable),
+      String(this.routeInfo.isMicLocked),
+      voice.id
+    );
+    await this.previewVoice(voice);
   }
 
   async previewVoice(voice: TtsVoiceOption): Promise<void> {
     const generation: number = ++this.previewGeneration;
-    const ready: boolean = this.ttsLayer.isReady();
+    const ready: boolean = this.core.getEngineStatus().ttsReady;
     this.previewingVoiceId = voice.id;
     try {
-      // The shared TTS entry notifies all three UI paths only on actual supported playback.
-      const ok: boolean = await this.ttsLayer.previewVoice(voice, this.speechSpeed.rate);
-      if (!ok && ready && this.previewGeneration === generation && this.ttsLayer.isReady()) {
+      const ok: boolean = await this.core.previewVoice(voice.speakerKey, voice.sampleLang, voice.sampleText);
+      if (!ok && ready && this.previewGeneration === generation && this.core.getEngineStatus().ttsReady) {
         hilog.info(DOMAIN, TAG, 'Voice preview cancelled or failed');
       }
     } finally {
+      // Restore selected speaker key if user only previewed another voice.
+      this.pushConfigToCore();
       if (this.previewGeneration === generation) {
         this.previewingVoiceId = '';
       }
@@ -827,7 +857,7 @@ export class InterpreterAppStore {
   }
 
   async runOfflineReplayBenchmark(filterName: string = 'all', targetLangOverride: string = ''): Promise<void> {
-    if (this.isReplayingBenchmark || this.pipeline === null || this.appFilesDir.length === 0) {
+    if (this.isReplayingBenchmark || this.appFilesDir.length === 0) {
       return;
     }
     if (!this.enginesReady) {
@@ -845,9 +875,7 @@ export class InterpreterAppStore {
 
     this.isReplayingBenchmark = true;
     this.replayStatusText = '准备离线回放环境…';
-    const prevMuted: boolean = this.isMuted;
     const prevSuppress: boolean = this.suppressPersist;
-    const prevTargetLang: LanguageOption = this.targetLang;
     const effectiveTargetOpt: LanguageOption = targetLangOverride.trim().length > 0
       ? findLanguageOption(targetLangOverride.trim() as TargetLangCode)
       : this.targetLang;
@@ -856,11 +884,6 @@ export class InterpreterAppStore {
         await this.stopInterpreting();
       }
       this.suppressPersist = true;
-      // 回放评测期间静音 TTS，避免扬声器外放干扰日志与耗时
-      this.pipeline.setMuted(true);
-      if (effectiveTargetOpt.code !== prevTargetLang.code) {
-        this.pipeline.setTargetLang(effectiveTargetOpt);
-      }
 
       const runner: ReplayRunner = new ReplayRunner(this.appFilesDir);
       const files: string[] = runner.listAudioFiles(filterName);
@@ -870,7 +893,7 @@ export class InterpreterAppStore {
         return;
       }
       const summary: ReplaySuiteSummary = await runner.runSuite(
-        this.pipeline,
+        this.core,
         effectiveTargetOpt.code,
         filterName,
         (status: string): void => {
@@ -894,10 +917,7 @@ export class InterpreterAppStore {
       this.replayStatusText = `回放失败：${err instanceof Error ? err.message : String(err)}`;
       this.showTransientNotice(this.replayStatusText, 'warn', 3000);
     } finally {
-      if (effectiveTargetOpt.code !== prevTargetLang.code) {
-        this.pipeline?.setTargetLang(prevTargetLang);
-      }
-      this.pipeline?.setMuted(prevMuted);
+      this.pushConfigToCore();
       this.suppressPersist = prevSuppress;
       this.isReplayingBenchmark = false;
     }
@@ -909,7 +929,7 @@ export class InterpreterAppStore {
     }
     this.isReplayingBenchmark = true;
     try {
-      await runQwen3TtsBenchSuite(this.appFilesDir, this.asrLayer, mode);
+      await runQwen3TtsBenchSuite(this.appFilesDir, mode);
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Qwen3-TTS bench failed: %{public}s', JSON.stringify(err));
     } finally {
@@ -919,18 +939,18 @@ export class InterpreterAppStore {
 
   async setVoiceprintEnabled(enabled: boolean): Promise<void> {
     this.voiceprintEnabled = enabled;
-    this.pipeline?.setVoiceprintEnabled(enabled);
+    this.pushConfigToCore();
     await this.storage.saveBool('voiceprintEnabled', enabled);
   }
 
   async setMultiSpeakerEnabled(enabled: boolean): Promise<void> {
     this.multiSpeakerEnabled = enabled;
-    this.pipeline?.setMultiSpeakerEnabled(enabled);
+    this.pushConfigToCore();
     await this.storage.saveBool('multiSpeakerEnabled', enabled);
   }
 
   /**
-   * 7 秒双语本人声纹录入：前后两段分别提取 L2 声纹锚点，防止单 3s 窗丢弃另一语种。
+   * 7 秒双语本人声纹录入：C++ OHAudio 采集 + CAM++ 双锚点提取，录音不落盘。
    */
   enrollSelfVoiceprint(): Promise<boolean> {
     if (this.enrolling || !this.initialized) {
@@ -938,7 +958,6 @@ export class InterpreterAppStore {
     }
     this.enrolling = true;
     const epoch: number = this.abilityEpoch;
-    // An open interpreter start must not race the enrollment microphone, including while permission is pending.
     this.revokeControlIntent();
     return this.sequence(async (): Promise<boolean> => {
       try {
@@ -973,40 +992,23 @@ export class InterpreterAppStore {
     this.enrollStatus = '正在采集 7 秒双语朗读，请保持正常音量...';
 
     try {
-      const clip: Float32Array = await this.routeCtrl.recordClip(7000, (prog: number, rms: number) => {
-        this.enrollProgress = prog;
-        this.enrollLevel = Math.min(1.0, rms * 10.0);
-      });
+      const res: NativeEnrollResult = await this.core.enrollVoiceprint(
+        7000,
+        (prog: number, rms: number): void => {
+          this.enrollProgress = prog;
+          this.enrollLevel = Math.min(1.0, rms * 10.0);
+        }
+      );
       if (epoch !== this.abilityEpoch) {
         return false;
       }
-      if (clip.length < 16000) {
+      if (!res.ok || res.anchors.length === 0) {
         this.enrollError = true;
-        this.enrollStatus = '录音过短或麦克风不可用，请重试';
+        this.enrollStatus = res.errorMessage.length > 0 ? res.errorMessage : '声纹提取失败，请检查 CAM++ 模型文件';
         return false;
       }
-      let sumSq: number = 0;
-      for (let i = 0; i < clip.length; i++) {
-        sumSq += clip[i] * clip[i];
-      }
-      const rms: number = Math.sqrt(sumSq / clip.length);
-      if (rms < 0.005) {
-        this.enrollError = true;
-        this.enrollStatus = '环境过安静未检测到人声，请重试';
-        return false;
-      }
-
-      const anchors: Float32Array[] = await this.speakerLayer.extractBilingualAnchors(clip);
-      if (epoch !== this.abilityEpoch) {
-        return false;
-      }
-      if (anchors.length === 0) {
-        this.enrollError = true;
-        this.enrollStatus = '声纹提取失败，请检查 CAM++ 模型文件';
-        return false;
-      }
-      this.storage.saveVoiceprints(anchors);
-      this.pipeline?.setSelfVoiceprints(anchors);
+      this.storage.saveVoiceprints(res.anchors);
+      this.core.setSelfVoiceprints(res.anchors);
       this.hasVoiceprint = true;
       this.enrollProgress = 1.0;
       this.enrollStatus = '已记住你的声音（录音已销毁，不会保存）';
@@ -1022,61 +1024,78 @@ export class InterpreterAppStore {
 
   deleteSelfVoiceprint(): void {
     this.storage.deleteVoiceprint();
-    this.pipeline?.setSelfVoiceprints([]);
+    this.core.setSelfVoiceprints([]);
     this.hasVoiceprint = false;
     this.enrollStatus = '已删除你的声音记录';
   }
 
   clearSubtitlesWithUndo(): void {
-    if (this.pipeline === null || this.subtitles.length === 0) {
+    if (this.subtitles.length === 0) {
       return;
     }
-    this.lastClearSnapshot = this.pipeline.clearSubtitles();
+    if (!this.core.clearWithUndo()) {
+      return;
+    }
     this.canUndoClear = true;
     if (this.undoTimerId >= 0) {
       clearTimeout(this.undoTimerId);
     }
     this.undoTimerId = setTimeout(() => {
       this.canUndoClear = false;
-      this.lastClearSnapshot = null;
+      this.core.discardUndo();
       this.undoTimerId = -1;
     }, 3500);
   }
 
   undoClearSubtitles(): void {
-    if (this.pipeline !== null && this.lastClearSnapshot !== null) {
-      this.pipeline.restoreClearedSession(this.lastClearSnapshot);
+    if (this.canUndoClear) {
+      this.core.undoClear();
     }
     if (this.undoTimerId >= 0) {
       clearTimeout(this.undoTimerId);
       this.undoTimerId = -1;
     }
     this.canUndoClear = false;
-    this.lastClearSnapshot = null;
   }
 
   renameSpeaker(speakerId: string, newName: string): void {
-    this.pipeline?.renameSpeaker(speakerId, newName);
-    this.persistCurrentSessionNow();
+    if (this.core.renameSpeaker(speakerId, newName)) {
+      const trimmed: string = newName.trim();
+      const updated: SessionSpeakerItem[] = this.speakerProfiles.map((p: SessionSpeakerItem): SessionSpeakerItem => {
+        if (p.id !== speakerId) {
+          return p;
+        }
+        return {
+          id: p.id,
+          defaultLabel: p.defaultLabel,
+          customName: trimmed.length > 0 ? trimmed : null,
+          colorIndex: p.colorIndex,
+          sampleCount: p.sampleCount,
+        };
+      });
+      this.speakerProfiles = updated;
+      this.persistCurrentSessionNow();
+    }
   }
 
   mergeSpeakers(fromId: string, intoId: string): void {
-    this.pipeline?.mergeSpeakers(fromId, intoId);
-    this.persistCurrentSessionNow();
+    if (this.core.mergeSpeakers(fromId, intoId)) {
+      this.scheduleSessionPersist();
+    }
   }
 
   async replaySubtitle(record: SubtitleRecord): Promise<boolean> {
-    if (this.pipeline === null || record.translatedText === null) {
+    if (record.translatedText === null || record.translatedText.trim().length === 0) {
       return false;
     }
-    return this.pipeline.replayText(record.translatedText, this.targetLang, record.id);
+    return this.core.replayText(record.translatedText, this.targetLang.code, record.id);
   }
 
   async replaySentenceText(recordId: number, text: string): Promise<boolean> {
-    if (this.pipeline === null || text.trim().length === 0) {
+    if (text.trim().length === 0) {
       return false;
     }
-    return this.pipeline.replayText(text.trim(), this.targetLang, recordId);
+    return this.core.replayText(text.trim(), this.targetLang.code, recordId);
   }
 
   async downloadAllRequired(): Promise<void> {
@@ -1093,7 +1112,7 @@ export class InterpreterAppStore {
 
   deleteSingleModel(spec: OfflineModelCatalogItem): void {
     this.modelManager.deleteModel(spec);
-    this.reloadEngines();
+    void this.reloadEngines();
   }
 
   triggerHaptic(durationMs: number = 30): void {
@@ -1113,7 +1132,7 @@ export class InterpreterAppStore {
       this.undoTimerId = -1;
     }
     this.canUndoClear = false;
-    this.lastClearSnapshot = null;
+    this.core.discardUndo();
   }
 
   private startFreshSessionMeta(): void {
@@ -1153,7 +1172,7 @@ export class InterpreterAppStore {
     this.sessionElapsedSec = Math.max(0, Math.floor(loaded.meta.durationSec));
 
     this.targetLang = findLanguageOption(loaded.meta.targetLangCode);
-    this.pipeline?.setTargetLang(this.targetLang);
+    this.pushConfigToCore();
     if (persistLangPref) {
       void this.storage.saveString('targetLangCode', this.targetLang.code);
     }
@@ -1204,12 +1223,11 @@ export class InterpreterAppStore {
       }
       restored.push(rec);
     }
-    this.suppressPersist = true;
-    try {
-      this.pipeline?.loadSessionRecords(restored, loaded.speakers);
-    } finally {
-      this.suppressPersist = false;
-    }
+    this.subtitles = restored;
+    this.speakerProfiles = loaded.speakers.slice();
+    this.skipSubtitlesPersistCount++;
+    this.skipSpeakersPersistCount++;
+    this.core.loadRecords(restored, loaded.speakers);
   }
 
   private deriveSessionTitle(): string {
@@ -1272,12 +1290,11 @@ export class InterpreterAppStore {
   private applyEmptySession(): void {
     this.startFreshSessionMeta();
     this.sessionElapsedSec = 0;
-    this.suppressPersist = true;
-    try {
-      this.pipeline?.loadSessionRecords([], []);
-    } finally {
-      this.suppressPersist = false;
-    }
+    this.subtitles = [];
+    this.speakerProfiles = [];
+    this.skipSubtitlesPersistCount++;
+    this.skipSpeakersPersistCount++;
+    this.core.loadRecords([], []);
     void this.storage.saveString('lastSessionId', '');
   }
 
@@ -1494,17 +1511,19 @@ export class InterpreterAppStore {
   }
 
   onAppForeground(): void {
-    this.pipeline?.setUiPreviewSuppressed(false);
+    this.uiPreviewSuppressed = false;
+    this.core.setUiPreviewSuppressed(false);
   }
 
   onAppBackground(): void {
-    this.pipeline?.setUiPreviewSuppressed(true);
+    this.uiPreviewSuppressed = true;
+    this.core.setUiPreviewSuppressed(true);
   }
 
   handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     const severe: boolean = level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW;
     hilog.warn(DOMAIN, TAG, 'System memory pressure level=%{public}d severe=%{public}s', level, String(severe));
-    this.pipeline?.handleMemoryPressure(severe);
+    this.core.handleMemoryPressure(severe);
     if (severe && this.isRunning && !this.isMuted) {
       this.showTransientNotice('系统内存紧张，已暂停当前播报以保障实时识别', 'warn', 3200);
     }
@@ -1528,26 +1547,18 @@ export class InterpreterAppStore {
     return this.sequence(async (): Promise<void> => {
       await this.stopOwned(true);
       if (this.captureStopPending && !(await this.stopOwned(true))) {
-        // Keep the actual pipeline/lease for a later explicit stop, disposal or re-initialization.
+        // Keep the actual native handle for a later explicit stop, disposal or re-initialization.
         return;
       }
       if (this.coreFlight !== null) {
         await this.coreFlight;
       }
-      if (this.pipeline !== null) {
-        // Invalidating work does not cancel a native call that already borrowed a handle.
-        await this.pipeline.waitForInferenceIdle();
-      }
+      await this.core.waitIdle();
       if (this.ttsFlight !== null) {
         await this.ttsFlight;
       }
-      this.segmentationLayer.release();
-      this.asrLayer.release();
-      this.speakerLayer.release();
-      this.translationLayer.release();
-      this.ttsLayer.release();
+      this.core.release();
       this.enginesReady = false;
-      this.pipeline = null;
       this.context = null;
     });
   }

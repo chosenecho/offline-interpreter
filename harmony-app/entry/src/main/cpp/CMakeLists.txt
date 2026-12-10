@@ -67,6 +67,7 @@ target_include_directories(offline_ai_napi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 target_link_libraries(offline_ai_napi PRIVATE
     offline_ai_core
     ace_napi.z
+    ohaudio
     dl
 )
 

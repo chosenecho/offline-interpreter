@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +34,7 @@ public:
     using QosSetter = std::function<void(ThreadQosClass)>;
     using TraceStartFn = std::function<void(const char*)>;
     using TraceFinishFn = std::function<void()>;
+    using LogFn = std::function<void(int level, const char* tag, const char* msg)>;
 
     static PlatformHooks& instance() {
         static PlatformHooks hooks;
@@ -48,6 +50,22 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         trace_start_ = std::move(start_fn);
         trace_finish_ = std::move(finish_fn);
+    }
+
+    void set_log_hook(LogFn fn) {
+        std::lock_guard<std::mutex> lock(mu_);
+        log_fn_ = std::move(fn);
+    }
+
+    void log_message(int level, const char* tag, const char* msg) const {
+        LogFn fn;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            fn = log_fn_;
+        }
+        if (fn) {
+            fn(level, tag ? tag : "OfflineAI", msg ? msg : "");
+        }
     }
 
     void apply_thread_qos(ThreadQosClass qos) const {
@@ -82,7 +100,35 @@ private:
     QosSetter qos_setter_;
     TraceStartFn trace_start_;
     TraceFinishFn trace_finish_;
+    LogFn log_fn_;
 };
+
+inline void log_vfmt(int level, const char* tag, const char* fmt, va_list args) {
+    char buf[1024];
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    PlatformHooks::instance().log_message(level, tag, buf);
+}
+
+inline void log_info(const char* tag, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_vfmt(0, tag, fmt, args);
+    va_end(args);
+}
+
+inline void log_warn(const char* tag, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_vfmt(1, tag, fmt, args);
+    va_end(args);
+}
+
+inline void log_error(const char* tag, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_vfmt(2, tag, fmt, args);
+    va_end(args);
+}
 
 class ScopedTrace {
 public:
