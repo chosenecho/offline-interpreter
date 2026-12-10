@@ -15,6 +15,7 @@ import { TranslationBackendLike, TranslationLayer } from '../main/ets/ai/layers/
 import { ClauseSplitter } from '../main/ets/ai/layers/tts/ClauseSplitter';
 import { TtsSynthesisBackend } from '../main/ets/ai/layers/tts/TtsEngine';
 import { TtsLayer } from '../main/ets/ai/layers/tts/TtsLayer';
+import { TtsTextNormalizer } from '../main/ets/ai/layers/tts/TtsTextNormalizer';
 import { RoutingPolicy } from '../main/ets/ai/orchestration/RoutingPolicy';
 import { RunContext } from '../main/ets/ai/orchestration/RunContext';
 import { BufferAudioSource, decodePcm16LeToFloat32 } from '../main/ets/ai/orchestration/AudioSource';
@@ -352,6 +353,20 @@ export default function coreLogicTest(): void {
       expect(ClauseSplitter.splitForStreaming('苹果、香蕉、橘子，还有西瓜、葡萄。').length).assertEqual(1);
       expect(ClauseSplitter.findReadyClauseEnd('苹果、香蕉、橘子，很好吃', 0, 'zh')).assertEqual(-1);
       expect(ClauseSplitter.findReadyClauseEnd('你好世界，今天天气不错。', 0, 'zh') > 0).assertTrue();
+
+      // 小数点 / 千分位不得当作句末切分，流式停在 "1." 时必须等待小数位
+      expect(ClauseSplitter.splitForStreaming('英伟达这个季度营收增长了1.6亿美元，超出预期。').length).assertEqual(1);
+      expect(ClauseSplitter.splitForStreaming('Revenue grew by 1.6 billion dollars this quarter.').length).assertEqual(1);
+      expect(ClauseSplitter.findReadyClauseEnd('英伟达这个季度营收增长了1.', 0, 'zh')).assertEqual(-1);
+      expect(ClauseSplitter.findReadyClauseEnd('英伟达这个季度营收增长了1.6亿', 0, 'zh')).assertEqual(-1);
+      expect(TtsTextNormalizer.normalize('营收增长了1.6亿美元。', 'zh')).assertEqual('营收增长了一点六亿美元。');
+      expect(TtsTextNormalizer.normalize('增长3.5%，共计1,600万。', 'zh')).assertEqual('增长百分之三点五，共计1600万。');
+      expect(TtsTextNormalizer.normalize('提升到12.05倍', 'zh')).assertEqual('提升到十二点零五倍');
+      expect(TtsTextNormalizer.readIntegerZh('10005')).assertEqual('一万零五');
+      expect(TtsTextNormalizer.readIntegerZh('1005')).assertEqual('一千零五');
+      expect(TtsTextNormalizer.readIntegerZh('100000000')).assertEqual('一亿');
+      expect(TtsTextNormalizer.readNumberZh('0.75')).assertEqual('零点七五');
+      expect(TtsTextNormalizer.normalize('Revenue was $1,600,000.', 'en')).assertEqual('Revenue was $1600000.');
     });
 
     it('sessionSmartTitleGroupingAndExportWorkCorrectly', 0, () => {

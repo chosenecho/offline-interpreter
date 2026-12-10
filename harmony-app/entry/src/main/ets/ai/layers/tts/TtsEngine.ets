@@ -12,6 +12,7 @@ import {
 import { OfflineModelManager } from '../../../download/OfflineModelManager';
 import { isSupertonicSupportedLang, LanguageOption, TtsVoiceOption } from '../../../model/InterpreterModels';
 import { AudioRouteController, StreamingAudioSession } from '../../../system/AudioRouteController';
+import { TtsTextNormalizer } from './TtsTextNormalizer';
 
 const DOMAIN: number = 0x3210;
 const TAG: string = 'TtsEngine';
@@ -250,7 +251,7 @@ export class TtsEngine implements TtsSynthesisBackend {
     onFirstAudioByte?: () => void,
     manual: boolean = false
   ): Promise<boolean> {
-    const clean: string = text.trim();
+    const clean: string = TtsTextNormalizer.normalize(text.trim(), targetLang.code);
     if (!targetLang.supportsTts || clean.length === 0 || routeCtrl === null) {
       return false;
     }

@@ -6,6 +6,27 @@
 export class ClauseSplitter {
   private static readonly CJK_RE: RegExp = /[\u3400-\u9fff]/;
 
+  private static isDigit(ch: string): boolean {
+    return ch.length === 1 && ch >= '0' && ch <= '9';
+  }
+
+  /**
+   * 半角句点不是句末的情形：小数点（1.6）、缩写/域名（U.S. / e.g / a.b）。
+   * 千分位逗号（1,600）同理不能当作逗号切分点。
+   */
+  private static isNonTerminalMark(text: string, i: number): boolean {
+    const ch: string = text.charAt(i);
+    if (ch !== '.' && ch !== ',') {
+      return false;
+    }
+    const prev: string = i > 0 ? text.charAt(i - 1) : '';
+    const next: string = i + 1 < text.length ? text.charAt(i + 1) : '';
+    if (ClauseSplitter.isDigit(prev) && ClauseSplitter.isDigit(next)) {
+      return true;
+    }
+    return ch === '.' && next.length > 0 && /[A-Za-z]/.test(next) && /[A-Za-z]/.test(prev);
+  }
+
   private static splitLongSentenceByComma(sentence: string): string[] {
     const trimmed: string = sentence.trim();
     if (trimmed.length === 0) {
@@ -22,7 +43,7 @@ export class ClauseSplitter {
     let start: number = 0;
     for (let i = 0; i < trimmed.length; i++) {
       const ch: string = trimmed.charAt(i);
-      if (commaSet.indexOf(ch) >= 0 && (i + 1 - start) >= minSubChunk && (trimmed.length - (i + 1)) >= minSubChunk) {
+      if (commaSet.indexOf(ch) >= 0 && !ClauseSplitter.isNonTerminalMark(trimmed, i) && (i + 1 - start) >= minSubChunk && (trimmed.length - (i + 1)) >= minSubChunk) {
         const part: string = trimmed.slice(start, i + 1).trim();
         if (part.length > 0) {
           pieces.push(part);
@@ -48,7 +69,7 @@ export class ClauseSplitter {
     for (let i = 0; i < trimmed.length; i++) {
       const ch: string = trimmed.charAt(i);
       current += ch;
-      if (strongPunctSet.indexOf(ch) >= 0) {
+      if (strongPunctSet.indexOf(ch) >= 0 && !ClauseSplitter.isNonTerminalMark(trimmed, i)) {
         const piece: string = current.trim();
         if (piece.length > 0) {
           const subPieces: string[] = ClauseSplitter.splitLongSentenceByComma(piece);
@@ -95,9 +116,18 @@ export class ClauseSplitter {
     }
     const strongPunctSet: string = '。！？；.!?;,\n'.replace(',', '');
     for (let i = minStrongLen - 1; i < slice.length; i++) {
-      if (strongPunctSet.indexOf(slice.charAt(i)) >= 0) {
-        return fromIdx + i + 1;
+      const ch: string = slice.charAt(i);
+      if (strongPunctSet.indexOf(ch) < 0) {
+        continue;
       }
+      // 流式译文停在 "1." 时下一个 token 可能是小数位，等更多文本再判定
+      if (ch === '.' && i === slice.length - 1 && i > 0 && ClauseSplitter.isDigit(slice.charAt(i - 1))) {
+        return -1;
+      }
+      if (ClauseSplitter.isNonTerminalMark(slice, i)) {
+        continue;
+      }
+      return fromIdx + i + 1;
     }
     const commaThreshold: number = isCjk ? 18 : 48;
     if (slice.length < commaThreshold) {
@@ -105,7 +135,8 @@ export class ClauseSplitter {
     }
     const commaSet: string = '，,';
     for (let i = commaThreshold - 1; i < slice.length; i++) {
-      if (commaSet.indexOf(slice.charAt(i)) >= 0) {
+      if (commaSet.indexOf(slice.charAt(i)) >= 0 && !ClauseSplitter.isNonTerminalMark(slice, i) &&
+        !(i === slice.length - 1 && i > 0 && ClauseSplitter.isDigit(slice.charAt(i - 1)))) {
         return fromIdx + i + 1;
       }
     }
