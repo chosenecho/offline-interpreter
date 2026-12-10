@@ -1,11 +1,11 @@
-#include "segmenter_engine.h"
+#include "offline_ai/segmenter_engine.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 
-#include "llama_shared.h"
+#include "offline_ai/llama_shared.h"
 
 namespace offline_ai {
 

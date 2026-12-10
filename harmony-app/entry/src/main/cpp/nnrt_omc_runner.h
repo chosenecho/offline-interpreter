@@ -12,21 +12,19 @@
 
 #include <neural_network_runtime/neural_network_core.h>
 
+#include "offline_ai/npu_backend.h"
+
 namespace offline_ai {
 
 // Dynamic dlopen runner for Huawei CANN Kit (.omc) on Kirin 9030 NPU via NNRt C API
 // (libneural_network_core.so + optional libhiai_foundation.so for dynamic_dims caching).
 // Loads cleanly on both Kirin 9030 Pro (arm64-v8a) and x86_64 emulator without link-time failure.
-class NnrtOmcRunner {
+class NnrtOmcRunner : public NpuRunnerInterface {
 public:
-    struct DeviceReport {
-        bool available = false;
-        size_t device_id = 0;
-        std::string device_name;
-    };
+    using DeviceReport = NpuDeviceReport;
 
     NnrtOmcRunner() = default;
-    ~NnrtOmcRunner() { release(); }
+    ~NnrtOmcRunner() override { release(); }
 
     NnrtOmcRunner(const NnrtOmcRunner&) = delete;
     NnrtOmcRunner& operator=(const NnrtOmcRunner&) = delete;
@@ -48,7 +46,7 @@ public:
         int perf_mode,
         bool enable_dynamic_shape,
         std::string& err
-    ) {
+    ) override {
         std::lock_guard<std::mutex> lock(nnrt_global_mutex());
         release_locked();
         const auto& fns = api();
@@ -156,8 +154,8 @@ public:
         return true;
     }
 
-    const std::string& device_name() const { return device_name_; }
-    bool is_ready() const { return executor_ != nullptr; }
+    const std::string& device_name() const override { return device_name_; }
+    bool is_ready() const override { return executor_ != nullptr; }
 
     bool run_encoder_adaptor(
         const float* padded_lfr,
@@ -248,7 +246,7 @@ public:
         int valid_tokens,
         std::vector<float>& out_embd,
         std::string& err
-    ) const {
+    ) const override {
         std::lock_guard<std::mutex> lock(nnrt_global_mutex());
         const auto& fns = api();
         if (!executor_ || !fns.ready || !mel_128x200 || !attn_mask_26 || valid_tokens <= 0 || valid_tokens > 26) {
@@ -356,7 +354,7 @@ public:
         const float* fbank_298x80,
         std::vector<float>& out_embd,
         std::string& err
-    ) const {
+    ) const override {
         std::lock_guard<std::mutex> lock(nnrt_global_mutex());
         const auto& fns = api();
         if (!executor_ || !fns.ready || !fbank_298x80) {
@@ -437,7 +435,7 @@ public:
         return rc == OH_NN_SUCCESS;
     }
 
-    void release() {
+    void release() override {
         std::lock_guard<std::mutex> lock(nnrt_global_mutex());
         release_locked();
     }

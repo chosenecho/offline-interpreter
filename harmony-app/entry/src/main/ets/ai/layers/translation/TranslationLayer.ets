@@ -7,13 +7,15 @@ import { HyMtPromptBuilder } from './HyMtPromptBuilder';
 
 const DOMAIN: number = 0x3211;
 const TAG: string = 'TranslationLayer';
-const MAX_TRANSLATION_QUEUE: number = 8;
+const WARN_TRANSLATION_QUEUE_DEPTH: number = 8;
 
 export interface TranslationBackendLike {
   isReady(): boolean;
   getBackendLabel(): string;
   init(modelManager: OfflineModelManager): Promise<void>;
   translatePrompt(prompt: string, onPiece: (piece: string) => void): Promise<NativeTranslateResult>;
+  setThreads?(decodeThreads: number, prefillThreads: number): void;
+  clearCache?(): void;
   release(): void;
 }
 
@@ -44,7 +46,7 @@ class NativeHyMtBackend implements TranslationBackendLike {
       return;
     }
     try {
-      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 6, 768);
+      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 4, 768);
       if (res.handle > 0) {
         this.handle = res.handle;
         this.backendLabel = `Hy-MT3-1.8B Q4_K_M (${res.backend})`;
@@ -72,6 +74,26 @@ class NativeHyMtBackend implements TranslationBackendLike {
       };
     }
     return nativeAi.translateStreamAsync(this.handle, prompt, 0.35, 192, onPiece);
+  }
+
+  setThreads(decodeThreads: number, prefillThreads: number): void {
+    if (this.handle > 0) {
+      try {
+        nativeAi.setTranslatorThreads(this.handle, decodeThreads, prefillThreads);
+      } catch (_e) {
+        // ignore
+      }
+    }
+  }
+
+  clearCache(): void {
+    if (this.handle > 0) {
+      try {
+        nativeAi.clearTranslatorCache(this.handle);
+      } catch (_e) {
+        // ignore
+      }
+    }
   }
 
   release(): void {
@@ -150,8 +172,9 @@ export class TranslationLayer {
     onChunk: (chunk: TranslationChunk) => void,
     onError: (utterance: Utterance, err: Error) => void
   ): void {
-    if (this.queue.length >= MAX_TRANSLATION_QUEUE) {
-      this.queue.shift();
+    // 已提交句子的翻译永不丢弃（确保历史卡片与导出字幕 100% 完整），积压过深仅记录观测日志
+    if (this.queue.length >= WARN_TRANSLATION_QUEUE_DEPTH) {
+      hilog.warn(DOMAIN, TAG, 'Translation queue depth high (lossless): %{public}d', this.queue.length + 1);
     }
     this.queue.push({
       utterance: utterance,
@@ -265,6 +288,18 @@ export class TranslationLayer {
       backend: res.backend,
     };
     return translated;
+  }
+
+  setThreads(decodeThreads: number, prefillThreads: number): void {
+    if (this.backend.setThreads !== undefined) {
+      this.backend.setThreads(decodeThreads, prefillThreads);
+    }
+  }
+
+  clearCache(): void {
+    if (this.backend.clearCache !== undefined) {
+      this.backend.clearCache();
+    }
   }
 
   release(): void {

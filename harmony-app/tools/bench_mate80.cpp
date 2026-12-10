@@ -1,8 +1,9 @@
 // Exercise the *same* engines (and prompt/cache implementation) as the HAP, not a second inference stack.
 // --probe | --qwen3asr encoder.onnx decoder.gguf sample.wav [...] | --qwen3asr-stream ... | --mt model.gguf | --campp model.onnx sample.wav
-#include "qwen3asr_engine.h"
-#include "translator_engine.h"
-#include "campp_engine.h"
+#include "offline_ai/qwen3asr_engine.h"
+#include "offline_ai/translator_engine.h"
+#include "offline_ai/campp_engine.h"
+#include "ohos_platform_hooks.h"
 
 #include <cstdint>
 #include <cstring>
@@ -67,6 +68,7 @@ static std::vector<float> read_pcm(const std::string& path) {
 
 int main(int argc, char** argv) {
     try {
+        offline_ai::register_ohos_platform_hooks();
         require(argc >= 2, "expected --probe, --qwen3asr, --qwen3asr-stream, --mt or --campp");
         const std::string mode(argv[1]);
         std::string error;

@@ -45,8 +45,11 @@ export class SegmentationLayer {
   }
 
   async init(modelManager: OfflineModelManager): Promise<void> {
-    this.watchdog.init(modelManager);
-    await this.segmenter.init(modelManager);
+    await this.watchdog.init(modelManager);
+    // 流式端点模式已由 Silero-VAD + CAM++ 声纹切分主导，跳过废弃的 Reverb 模型加载以节省内存与 ORT 线程。
+    if (!this.streamingEndpointMode) {
+      await this.segmenter.init(modelManager);
+    }
   }
 
   setPreset(preset: VadSegmentationConfig): void {
@@ -91,6 +94,7 @@ export class SegmentationLayer {
 
   release(): void {
     this.reset(true);
+    this.watchdog.release();
     this.segmenter.release();
   }
 

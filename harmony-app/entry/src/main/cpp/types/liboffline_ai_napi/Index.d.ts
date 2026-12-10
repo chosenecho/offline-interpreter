@@ -1,3 +1,22 @@
+export interface NativeVadInitResult {
+  handle: number;
+  backend: string;
+  errorMessage: string;
+}
+
+export interface NativePerfSnapshot {
+  wallMs: number;
+  procCpuMs: number;
+  rssKb: number;
+  schedSubmitted: number;
+  schedCompleted: number;
+  schedCancelled: number;
+  schedMaxWaitMs: number;
+  schedAsrDepth: number;
+  schedTranslateDepth: number;
+  schedNpuDepth: number;
+}
+
 export interface NativeSegmenterInitResult {
   handle: number;
   backend: string;
@@ -33,6 +52,7 @@ export interface NativeQwen3AsrResult {
   text: string;
   encoderMs: number;
   lockWaitMs?: number;
+  queueWaitMs?: number;
   prefillMs: number;
   decodeMs: number;
   genTokens: number;
@@ -46,12 +66,17 @@ export interface NativeQwen3StreamStepResult {
   stepIndex: number;
   skippedBusy: boolean;
   audioSec: number;
+  melFrames?: number;
+  audioTokens?: number;
+  cachedAudioTokens?: number;
+  cachedKvTokens?: number;
   language: string;
   stableText: string;
   unstableText: string;
   fullText: string;
   encoderMs: number;
   lockWaitMs?: number;
+  queueWaitMs?: number;
   prefillMs: number;
   decodeMs: number;
   totalMs: number;
@@ -71,6 +96,7 @@ export interface NativeSpeakerEmbeddingResult {
   cleanDurationSec: number;
   lowQuality: boolean;
   latencyMs: number;
+  queueWaitMs?: number;
   backend: string;
   errorMessage: string;
 }
@@ -89,9 +115,34 @@ export interface NativeTranslateResult {
   cachedTokens: number;
   genTokens: number;
   totalMs: number;
+  queueWaitMs?: number;
+  cacheHit?: boolean;
   backend: string;
   errorMessage: string;
 }
+
+export const initVadAsync: (
+  onnxPath: string,
+  threshold: number,
+  minSpeechSec: number,
+  minSilenceSec: number
+) => Promise<NativeVadInitResult>;
+
+export const vadAcceptFrame: (
+  handle: number,
+  samples: Float32Array
+) => boolean;
+
+export const vadConfigure: (
+  handle: number,
+  threshold: number,
+  minSpeechSec: number,
+  minSilenceSec: number
+) => void;
+
+export const vadReset: (handle: number) => void;
+
+export const releaseVad: (handle: number) => void;
 
 export const initSegmenterAsync: (
   onnxPath: string,
@@ -149,6 +200,12 @@ export const asrStreamResetAsync: (
   streamId: number
 ) => Promise<void>;
 
+export const setAsrThreads: (
+  handle: number,
+  decodeThreads: number,
+  prefillThreads: number
+) => void;
+
 export const releaseQwen3Asr: (handle: number) => void;
 
 export const initSpeakerAsync: (
@@ -183,4 +240,14 @@ export const translateStreamAsync: (
   onToken?: (piece: string) => void
 ) => Promise<NativeTranslateResult>;
 
+export const setTranslatorThreads: (
+  handle: number,
+  decodeThreads: number,
+  prefillThreads: number
+) => void;
+
+export const clearTranslatorCache: (handle: number) => void;
+
 export const releaseTranslator: (handle: number) => void;
+
+export const getPerfSnapshot: () => NativePerfSnapshot;

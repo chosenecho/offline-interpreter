@@ -1,11 +1,5 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import {
-  SileroVadConfig,
-  SpeechSegment as VadSpeechSegment,
-  TenVadConfig,
-  Vad,
-  VadConfig,
-} from 'sherpa_onnx';
+import nativeAi, { NativeVadInitResult } from 'liboffline_ai_napi.so';
 import { OfflineModelManager } from '../../../download/OfflineModelManager';
 import { findVadSegmentationConfig, VadSegmentationConfig } from '../../../model/InterpreterModels';
 import { SegmentCause } from '../../contracts/PipelineTypes';
@@ -15,6 +9,8 @@ const TAG: string = 'VadWatchdog';
 const SAMPLE_RATE: number = 16000;
 const MAX_RING_SAMPLES: number = 160000;       // 10.0 s @ 16 kHz (legacy neural window)
 const MAX_ENDPOINT_SAMPLES: number = 448000;   // 28.0 s @ 16 kHz (invisible safety fuse below Qwen3-ASR 30s ceiling)
+const WATCHDOG_MIN_SPEECH_SEC: number = 0.10;
+const WATCHDOG_MIN_SILENCE_SEC: number = 0.12;
 
 export interface WatchdogTickResult {
   flushAudio: Float32Array | null;
@@ -39,13 +35,12 @@ export interface FallbackVadSegment {
 }
 
 /**
- * 轻量看门狗 VAD + 10s 滚动缓冲触发器：
- * - 当神经分割器就绪时：维护最长 10s 活跃音频缓冲，尾静音/满 10s 停顿谷底切/3.5s+ 周期抢检返回待分割缓冲；
- * - 当神经分割器未下载时：退化为 Silero-VAD v5 整句弹出（未下载模型时再回退能量检测）。
+ * 单实例 C++ Silero-VAD v5 看门狗 + 端点触发器：
+ * - 通过 native-core 单会话 ORT Silero-VAD v5（替代原双 sherpa_onnx 会话）做 40ms 零拷贝检测；
+ * - 未下载模型或纯单测环境自动回退 RMS 能量检测。
  */
 export class VadWatchdog {
-  private vad: Vad | null = null;
-  private watchdogVad: Vad | null = null;
+  private vadHandle: number = 0;
   private modelManager: OfflineModelManager | null = null;
   private preset: VadSegmentationConfig = findVadSegmentationConfig('BALANCED');
   private backendLabel: string = '能量检测兜底';
@@ -74,81 +69,57 @@ export class VadWatchdog {
 
   setPreset(preset: VadSegmentationConfig): void {
     this.preset = preset;
-    if (this.modelManager !== null) {
-      this.init(this.modelManager);
+    if (this.vadHandle > 0) {
+      try {
+        nativeAi.vadConfigure(this.vadHandle, this.preset.threshold, WATCHDOG_MIN_SPEECH_SEC, WATCHDOG_MIN_SILENCE_SEC);
+      } catch (_e) {
+        // ignore native configure error
+      }
+      this.backendLabel = `Silero-VAD v5 C++ (${Math.round(this.preset.minSilenceSec * 1000)}ms)`;
+    } else if (this.modelManager !== null) {
+      void this.init(this.modelManager);
     }
   }
 
-  init(modelManager: OfflineModelManager): void {
+  async init(modelManager: OfflineModelManager): Promise<void> {
     this.modelManager = modelManager;
-    this.vad = null;
-    this.watchdogVad = null;
+    this.release();
     if (modelManager.isKindReady('SILERO_VAD')) {
       try {
         const modelPath: string = modelManager.filePath('silero-vad-v5/silero_vad.onnx');
-        const silero: SileroVadConfig = new SileroVadConfig(
+        const res: NativeVadInitResult = await nativeAi.initVadAsync(
           modelPath,
           this.preset.threshold,
-          this.preset.minSpeechSec,
-          this.preset.minSilenceSec,
-          512,
-          this.preset.maxSpeechSec
+          WATCHDOG_MIN_SPEECH_SEC,
+          WATCHDOG_MIN_SILENCE_SEC
         );
-        const ten: TenVadConfig = new TenVadConfig(
-          '',
-          0.5,
-          this.preset.minSpeechSec,
-          this.preset.minSilenceSec,
-          256,
-          this.preset.maxSpeechSec
-        );
-        const cfg: VadConfig = new VadConfig(silero, ten, SAMPLE_RATE, false, 1, 'cpu');
-        this.vad = new Vad(cfg, 60);
-
-        const wdSilero: SileroVadConfig = new SileroVadConfig(
-          modelPath,
-          this.preset.threshold,
-          0.10,
-          0.12,
-          512,
-          this.preset.maxSpeechSec
-        );
-        const wdTen: TenVadConfig = new TenVadConfig(
-          '',
-          0.5,
-          0.10,
-          0.12,
-          256,
-          this.preset.maxSpeechSec
-        );
-        const wdCfg: VadConfig = new VadConfig(wdSilero, wdTen, SAMPLE_RATE, false, 1, 'cpu');
-        this.watchdogVad = new Vad(wdCfg, 60);
-        this.backendLabel = `Silero-VAD v5 (${Math.round(this.preset.minSilenceSec * 1000)}ms)`;
-        return;
+        if (res.handle > 0) {
+          this.vadHandle = res.handle;
+          this.backendLabel = `Silero-VAD v5 C++ (${Math.round(this.preset.minSilenceSec * 1000)}ms)`;
+          hilog.info(DOMAIN, TAG, 'Native C++ Silero-VAD v5 initialized: %{public}s', res.backend);
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'Native C++ Silero-VAD v5 init failed: %{public}s', res.errorMessage);
       } catch (err) {
-        this.vad = null;
-        this.watchdogVad = null;
-        hilog.warn(DOMAIN, TAG, 'Silero-VAD init failed: %{public}s', JSON.stringify(err));
+        hilog.warn(DOMAIN, TAG, 'Native C++ Silero-VAD v5 init exception: %{public}s', JSON.stringify(err));
       }
     }
     this.backendLabel = '能量检测兜底';
   }
 
+  release(): void {
+    if (this.vadHandle > 0) {
+      try {
+        nativeAi.releaseVad(this.vadHandle);
+      } catch (_e) {
+        // ignore
+      }
+      this.vadHandle = 0;
+    }
+  }
+
   popFallbackVadSegments(frame: Float32Array): FallbackVadSegment[] {
     const out: FallbackVadSegment[] = [];
-    if (this.vad !== null) {
-      this.vad.acceptWaveform(frame);
-      while (!this.vad.isEmpty()) {
-        const seg: VadSpeechSegment = this.vad.front(false);
-        this.vad.pop();
-        if (seg.samples.length > 0) {
-          const copy: Float32Array = new Float32Array(seg.samples.length);
-          copy.set(seg.samples);
-          out.push({ audio: copy, cause: 'silence' });
-        }
-      }
-      return out;
-    }
     const tick: WatchdogTickResult = this.acceptWatchdogFrame(frame, false);
     if (tick.flushAudio !== null) {
       out.push({ audio: tick.flushAudio, cause: tick.flushCause ?? 'silence' });
@@ -186,7 +157,6 @@ export class VadWatchdog {
     } else {
       this.silenceSamples += frame.length;
     }
-    this.sinceLastProbeSamples += frame.length;
     this.sinceLastProbeSamples += frame.length;
 
     if (this.silenceSamples >= minSilenceSamples) {
@@ -228,7 +198,7 @@ export class VadWatchdog {
   }
 
   /**
-   * P2 句内流式端点状态机（Silero-VAD v5 + 28s 安全阀 + 可选句中轻量 CAM++ 换人探针）：
+   * P2 句内流式端点状态机（单实例 C++ Silero-VAD v5 + 28s 安全阀 + 可选句中轻量 CAM++ 换人探针）：
    * - 句首触发 started + preRollAudio（300ms）；
    * - 句中每帧透出 liveFrame 供 StreamingAsrLayer 按 hop 增量解码，达 4.5s+ 每 2.0s 触发轻量探针；
    * - 静音或达 28s 安全阀停顿谷底时触发 ended + 完整 endAudio，若有谷底余段同步返回 remainderStart。
@@ -367,19 +337,10 @@ export class VadWatchdog {
     this.silenceSamples = 0;
   }
 
-  drainPauseTail(neural: boolean): Float32Array[] {
+  drainPauseTail(_neural: boolean): Float32Array[] {
     const tails: Float32Array[] = [];
     try {
-      if (!neural && this.vad !== null) {
-        this.vad.flush();
-        while (!this.vad.isEmpty()) {
-          const seg: VadSpeechSegment = this.vad.front(false);
-          if (seg.samples.length > 0) {
-            tails.push(new Float32Array(seg.samples));
-          }
-          this.vad.pop();
-        }
-      } else if (this.inSpeech && this.ringSamples >= Math.round(this.preset.minSpeechSec * SAMPLE_RATE)) {
+      if (this.inSpeech && this.ringSamples >= Math.round(this.preset.minSpeechSec * SAMPLE_RATE)) {
         tails.push(this.flattenRing());
       }
     } finally {
@@ -389,18 +350,9 @@ export class VadWatchdog {
   }
 
   reset(): void {
-    if (this.vad !== null) {
+    if (this.vadHandle > 0) {
       try {
-        this.vad.reset();
-        this.vad.clear();
-      } catch (_e) {
-        // ignore
-      }
-    }
-    if (this.watchdogVad !== null) {
-      try {
-        this.watchdogVad.reset();
-        this.watchdogVad.clear();
+        nativeAi.vadReset(this.vadHandle);
       } catch (_e) {
         // ignore
       }
@@ -459,14 +411,9 @@ export class VadWatchdog {
   }
 
   private detectFrameSpeech(frame: Float32Array): boolean {
-    if (this.watchdogVad !== null) {
+    if (this.vadHandle > 0) {
       try {
-        this.watchdogVad.acceptWaveform(frame);
-        const detected: boolean = this.watchdogVad.isDetected();
-        while (!this.watchdogVad.isEmpty()) {
-          this.watchdogVad.pop();
-        }
-        return detected;
+        return nativeAi.vadAcceptFrame(this.vadHandle, frame);
       } catch (_e) {
         // fall through to RMS energy
       }

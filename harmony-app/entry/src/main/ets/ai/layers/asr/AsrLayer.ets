@@ -120,6 +120,11 @@ export interface StreamingAsrStepOutput {
   skippedBusy: boolean;
   audioSec: number;
   lockWaitMs: number;
+  queueWaitMs?: number;
+  encoderMs?: number;
+  prefillMs?: number;
+  decodeMs?: number;
+  cachedKvTokens?: number;
   stableText: string;
   unstableText: string;
   fullText: string;
@@ -150,6 +155,7 @@ export interface AsrLayerLike {
   ): Promise<StreamingAsrStepOutput>;
   commitStreamPrefix?(streamId: number, committedText: string): Promise<boolean>;
   resetStream?(streamId: number): Promise<void>;
+  setThreads?(decodeThreads: number, prefillThreads: number): void;
   release(): void;
 }
 
@@ -184,7 +190,7 @@ export class AsrLayer implements AsrLayerLike {
         encPath !== null ? encPath : '',
         llmPath,
         4,
-        6,
+        4,
         omcPath !== null ? omcPath : '',
         cacheDir
       );
@@ -395,6 +401,11 @@ export class AsrLayer implements AsrLayerLike {
       skippedBusy: res.skippedBusy,
       audioSec: res.audioSec,
       lockWaitMs: lockWaitMs,
+      queueWaitMs: res.queueWaitMs !== undefined ? res.queueWaitMs : 0,
+      encoderMs: res.encoderMs,
+      prefillMs: res.prefillMs,
+      decodeMs: res.decodeMs,
+      cachedKvTokens: res.cachedKvTokens !== undefined ? res.cachedKvTokens : 0,
       stableText: res.stableText,
       unstableText: res.unstableText,
       fullText: fullClean,
@@ -403,6 +414,16 @@ export class AsrLayer implements AsrLayerLike {
       backend: res.backend,
       asrMs: elapsedMs,
     };
+  }
+
+  setThreads(decodeThreads: number, prefillThreads: number): void {
+    if (this.handle > 0) {
+      try {
+        nativeAi.setAsrThreads(this.handle, decodeThreads, prefillThreads);
+      } catch (_e) {
+        // ignore
+      }
+    }
   }
 
   async commitStreamPrefix(streamId: number, committedText: string): Promise<boolean> {

@@ -299,10 +299,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     )
 
     filter_name = args.filter or "all"
-    print(f"[run] Launching on-device replay (filter={filter_name}) on {serial}...")
+    target_lang = args.target_lang or "zh"
+    print(f"[run] Launching on-device replay (filter={filter_name}, targetLang={target_lang}) on {serial}...")
     run_cmd([
         hdc, "-t", serial, "shell",
-        f"aa start -a EntryAbility -b {APP_BUNDLE} --ps replayFile {filter_name}",
+        f"aa start -a EntryAbility -b {APP_BUNDLE} --ps replayFile {filter_name} --ps replayTargetLang {target_lang}",
     ])
 
     timeout_sec = args.timeout
@@ -327,6 +328,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         fixtures_dir=str(FIXTURES_DIR),
         baseline=args.baseline,
         save_baseline=args.save_baseline,
+        gate=args.gate,
+        gate_max_wer=args.gate_max_wer,
+        gate_max_der=args.gate_max_der,
+        gate_max_p90_ms=args.gate_max_p90_ms,
     )
     cmd_score(score_args)
 
@@ -390,9 +395,12 @@ def score_single_file(metrics: dict[str, Any], ref: dict[str, Any] | None) -> di
     regex_leaks = sum(1 for txt in all_trans if LEAK_RE.search(txt or ""))
     prompt_leaks = max(int(metrics.get("promptLeakCount", 0)), regex_leaks)
 
+    translated_turn_count = sum(1 for t in turns if (t.get("translation") or "").strip())
     result: dict[str, Any] = {
         "fileName": metrics.get("fileName", ""),
+        "targetLang": metrics.get("targetLang", ""),
         "turnCount": int(metrics.get("turnCount", len(turns))),
+        "translatedTurnCount": translated_turn_count,
         "speakerCount": int(metrics.get("speakerCount", 0)),
         "expectedSpeakers": ref.get("expectedSpeakers", 0) if ref else 0,
         "promptLeaks": prompt_leaks,
@@ -401,6 +409,9 @@ def score_single_file(metrics: dict[str, Any], ref: dict[str, Any] | None) -> di
         "maxPartialGapMs": int(metrics.get("maxPartialGapMs", 0)),
         "skippedBusyPartials": int(metrics.get("skippedBusyPartialCount", 0)),
         "avgCachedTokens": float(metrics.get("avgCachedTokens", 0.0)),
+        "audioDurationMs": int(metrics.get("audioDurationMs", 0)),
+        "wallElapsedMs": int(metrics.get("wallElapsedMs", 0)),
+        "perf": metrics.get("perf") or None,
         "wer": None,
         "der": None,
         "refSentenceP50LatencyMs": None,
@@ -512,6 +523,7 @@ def cmd_score(args: argparse.Namespace) -> None:
     )
     print(header)
     print("-" * len(header))
+    gate_failures: list[str] = []
     for r in rows:
         wer_s = f"{r['wer'] * 100:.1f}%" if r["wer"] is not None else "n/a"
         der_s = f"{r['der'] * 100:.1f}%" if r["der"] is not None else "n/a"
@@ -522,6 +534,17 @@ def cmd_score(args: argparse.Namespace) -> None:
             f"{r['fileName']:<26} | {r['turnCount']:>5} | {spk_s:>5} | {wer_s:>6} | {der_s:>6} | "
             f"{p50_s:>8} | {p90_s:>8} | {r['maxPartialGapMs']:>5}ms | {r['promptLeaks']:>5} | {r['avgCachedTokens']:>7.1f}"
         )
+        perf = r.get("perf")
+        if isinstance(perf, dict):
+            print(
+                f"  perf: cpu={perf.get('procCpuMs', 0)}ms (rtf={perf.get('cpuRtf', 0):.2f}x) | "
+                f"asrEnc={perf.get('asrEncoderMsTotal', 0)}ms asrPf={perf.get('asrPrefillMsTotal', 0)}ms "
+                f"asrDec={perf.get('asrDecodeMsTotal', 0)}ms wait={perf.get('asrLockWaitMsTotal', 0)}ms "
+                f"qMax={perf.get('schedMaxWaitMs', 0)}ms | rss={perf.get('rssStartMb', 0)}->{perf.get('rssEndMb', 0)}MB | "
+                f"batt={perf.get('batteryStartSoc', -1)}->{perf.get('batteryEndSoc', -1)}% "
+                f"temp={perf.get('batteryTempStartC', -1)}->{perf.get('batteryTempEndC', -1)}C "
+                f"therm={perf.get('thermalStartLevel', -1)}->{perf.get('thermalEndLevel', -1)}"
+            )
         base = baseline_map.get(r["fileName"])
         if base:
             d_p50 = (r["refSentenceP50LatencyMs"] or 0) - (base.get("refSentenceP50LatencyMs") or 0)
@@ -533,6 +556,21 @@ def cmd_score(args: argparse.Namespace) -> None:
                 f"  delta vs baseline: WER {d_wer:+.1f}pp | DER {d_der:+.1f}pp | "
                 f"SentP50 {d_p50 / 1000:+.2f}s | SentP90 {d_p90 / 1000:+.2f}s | MaxGap {d_gap:+d}ms"
             )
+        if getattr(args, "gate", False):
+            max_wer = float(getattr(args, "gate_max_wer", 0.05))
+            max_der = float(getattr(args, "gate_max_der", 0.05))
+            max_p90 = int(getattr(args, "gate_max_p90_ms", 5500))
+            if r["promptLeaks"] > 0:
+                gate_failures.append(f"{r['fileName']}: promptLeaks={r['promptLeaks']} > 0")
+            if r["turnCount"] > 0 and r.get("translatedTurnCount", 0) == 0:
+                gate_failures.append(f"{r['fileName']}: translatedTurnCount=0 (targetLang={r.get('targetLang', '')})")
+            if r["wer"] is not None and r["wer"] > max_wer:
+                gate_failures.append(f"{r['fileName']}: WER={r['wer']*100:.1f}% > {max_wer*100:.1f}%")
+            if r["der"] is not None and r["der"] > max_der:
+                gate_failures.append(f"{r['fileName']}: DER={r['der']*100:.1f}% > {max_der*100:.1f}%")
+            eff_p90 = r["refSentenceP90LatencyMs"] if r["refSentenceP90LatencyMs"] is not None else r["turnP90LatencyMs"]
+            if eff_p90 > max_p90:
+                gate_failures.append(f"{r['fileName']}: SentP90={eff_p90}ms > {max_p90}ms")
 
     if args.save_baseline:
         out_path = Path(args.save_baseline)
@@ -540,6 +578,14 @@ def cmd_score(args: argparse.Namespace) -> None:
         payload = {"savedAtMs": int(time.time() * 1000), "results": rows}
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"\n[score] Saved baseline snapshot -> {out_path}")
+
+    if gate_failures:
+        print("\n[GATE FAILED]")
+        for f in gate_failures:
+            print(f"  - {f}")
+        sys.exit(2)
+    elif getattr(args, "gate", False):
+        print("\n[GATE PASSED]")
 
 
 def main() -> None:
@@ -556,16 +602,25 @@ def main() -> None:
 
     p_run = sub.add_parser("run", help="Trigger on-device replay, pull metrics, and score")
     p_run.add_argument("--filter", default="all", help="Filename/stem filter or 'all'")
+    p_run.add_argument("--target-lang", default="zh", help="Replay target language override (default: zh)")
     p_run.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_run.add_argument("--metrics-dir", default=None)
     p_run.add_argument("--baseline", default=None)
     p_run.add_argument("--save-baseline", default=None)
+    p_run.add_argument("--gate", action="store_true", help="Fail non-zero if regression gates fail")
+    p_run.add_argument("--gate-max-wer", type=float, default=0.05)
+    p_run.add_argument("--gate-max-der", type=float, default=0.05)
+    p_run.add_argument("--gate-max-p90-ms", type=int, default=5500)
 
     p_score = sub.add_parser("score", help="Score local *.metrics.json against *.ref.json")
     p_score.add_argument("--metrics-dir", default=None)
     p_score.add_argument("--fixtures-dir", default=None)
     p_score.add_argument("--baseline", default=None)
     p_score.add_argument("--save-baseline", default=None)
+    p_score.add_argument("--gate", action="store_true", help="Fail non-zero if regression gates fail")
+    p_score.add_argument("--gate-max-wer", type=float, default=0.05)
+    p_score.add_argument("--gate-max-der", type=float, default=0.05)
+    p_score.add_argument("--gate-max-p90-ms", type=int, default=5500)
 
     args = parser.parse_args()
     if args.cmd == "generate":

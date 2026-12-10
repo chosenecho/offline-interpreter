@@ -12,8 +12,8 @@
 
 namespace offline_ai {
 
-// Dynamic dlopen wrapper around sherpa_onnx HAR's bundled libonnxruntime.so (v1.16.3, API v16).
-// Zero extra .so size in HAP; runs 100% asynchronously off ArkTS main thread.
+// Dynamic dlopen wrapper around libonnxruntime.so (API v16).
+// Platform-agnostic across HarmonyOS, Android, and Linux host.
 class OrtDynRunner {
 public:
     OrtDynRunner() = default;
@@ -106,6 +106,93 @@ public:
             output_names_.emplace_back(name);
             (void)api_->AllocatorFree(alloc, name);
         }
+        return true;
+    }
+
+    // Run Silero-VAD v5 ONNX:
+    //   inputs:  input [1, input_len] (f32, 576 @ 16kHz), state [2, 1, 128] (f32), sr [] (i64)
+    //   outputs: output [1, 1] (f32 speech prob), stateN [2, 1, 128] (f32 updated in-place)
+    bool run_silero_vad_v5(
+        const float* input_buf,
+        int input_len,
+        float* state_2x1x128,
+        size_t state_elems,
+        int64_t sample_rate,
+        float& out_prob,
+        std::string& err
+    ) const {
+        if (!api_ || !session_ || !mem_info_ || !input_buf || !state_2x1x128 ||
+            input_len <= 0 || state_elems < 256 || input_names_.size() < 3 || output_names_.size() < 2) {
+            err = "ORT Silero-VAD v5 not initialized or schema mismatch";
+            return false;
+        }
+
+        const int64_t in_shape[2] = {1, static_cast<int64_t>(input_len)};
+        const int64_t state_shape[3] = {2, 1, 128};
+        int64_t sr_val = sample_rate;
+
+        OrtValue* in_vals[3] = {nullptr, nullptr, nullptr};
+        OrtStatus* st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, const_cast<float*>(input_buf),
+            static_cast<size_t>(input_len) * sizeof(float),
+            in_shape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals[0]
+        );
+        if (!check_status(st, err)) return false;
+
+        st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, state_2x1x128,
+            256u * sizeof(float),
+            state_shape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals[1]
+        );
+        if (!check_status(st, err)) {
+            api_->ReleaseValue(in_vals[0]);
+            return false;
+        }
+
+        st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, &sr_val,
+            sizeof(int64_t),
+            nullptr, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_vals[2]
+        );
+        if (!check_status(st, err)) {
+            api_->ReleaseValue(in_vals[0]);
+            api_->ReleaseValue(in_vals[1]);
+            return false;
+        }
+
+        const char* in_names[3] = {input_names_[0].c_str(), input_names_[1].c_str(), input_names_[2].c_str()};
+        const char* out_names[2] = {output_names_[0].c_str(), output_names_[1].c_str()};
+        OrtValue* out_vals[2] = {nullptr, nullptr};
+
+        st = api_->Run(session_, nullptr, in_names, in_vals, 3, out_names, 2, out_vals);
+        api_->ReleaseValue(in_vals[0]);
+        api_->ReleaseValue(in_vals[1]);
+        api_->ReleaseValue(in_vals[2]);
+        if (!check_status(st, err) || !out_vals[0] || !out_vals[1]) {
+            if (out_vals[0]) api_->ReleaseValue(out_vals[0]);
+            if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
+            return false;
+        }
+
+        float* prob_ptr = nullptr;
+        float* next_state_ptr = nullptr;
+        st = api_->GetTensorMutableData(out_vals[0], reinterpret_cast<void**>(&prob_ptr));
+        if (!check_status(st, err) || !prob_ptr) {
+            api_->ReleaseValue(out_vals[0]);
+            api_->ReleaseValue(out_vals[1]);
+            return false;
+        }
+        st = api_->GetTensorMutableData(out_vals[1], reinterpret_cast<void**>(&next_state_ptr));
+        if (!check_status(st, err) || !next_state_ptr) {
+            api_->ReleaseValue(out_vals[0]);
+            api_->ReleaseValue(out_vals[1]);
+            return false;
+        }
+
+        out_prob = prob_ptr[0];
+        std::memcpy(state_2x1x128, next_state_ptr, 256u * sizeof(float));
+        api_->ReleaseValue(out_vals[0]);
+        api_->ReleaseValue(out_vals[1]);
         return true;
     }
 
@@ -243,8 +330,8 @@ public:
     }
 
     // Run pyannote-segmentation-3.0 / reverb-diarization-v1 ONNX:
-    //   input:  [1, 1, num_samples] (f32, typically 160000 = 10.0s @ 16kHz)
-    //   output: [1, T, C] (f32, T=589, C=7 Powerset classes for 10s input)
+    //   input:  [1, 1, num_samples] (f32)
+    //   output: [1, T, C] (f32)
     bool run_segmentation(
         const float* pcm,
         size_t num_samples,

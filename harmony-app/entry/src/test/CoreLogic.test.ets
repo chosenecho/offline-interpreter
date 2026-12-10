@@ -165,6 +165,19 @@ class FakeTtsBackend implements TtsSynthesisBackend {
   release(): void {}
 }
 
+class InitTrackingSegmenter implements NeuralSegmenterLike {
+  public initCalled: boolean = false;
+  isReady(): boolean { return false; }
+  getBackendLabel(): string { return 'unused'; }
+  async init(_m: OfflineModelManager): Promise<void> {
+    this.initCalled = true;
+  }
+  async segment(_samples: Float32Array, _streamingProbe: boolean): Promise<SegmenterOutput | null> {
+    return null;
+  }
+  release(): void {}
+}
+
 class FakeTranslationBackend implements TranslationBackendLike {
   public seenPrompts: string[] = [];
   private callCount: number = 0;
@@ -1263,6 +1276,49 @@ export default function coreLogicTest(): void {
       ctx.setThermalTier('HOT');
       expect(ctx.isThermalWarm()).assertFalse();
       expect(ctx.isThermalHot()).assertTrue();
+    });
+
+    it('slice1LosslessTranslationQueueAndStreamingSkipsReverbInit', 0, async () => {
+      // 1. Committed sentences > 8 must NEVER be dropped from TranslationLayer queue (lossless transcript guarantee)
+      const backend: FakeTranslationBackend = new FakeTranslationBackend();
+      const mt: TranslationLayer = new TranslationLayer(backend);
+      const completedIds: number[] = [];
+      const zhLang: LanguageOption = findLanguageOption('zh');
+      const stamp: RunStamp = makeTestStamp(1);
+      for (let i = 1; i <= 12; i++) {
+        mt.enqueue(
+          {
+            utteranceId: i,
+            recordId: i,
+            sentenceIdx: 0,
+            stamp: stamp,
+            text: `Sentence number ${i}.`,
+            sourceLang: 'en',
+            targetLang: zhLang,
+            capturedAtMs: 1000 + i * 100,
+            asrMs: 50,
+            speakerMs: 40,
+            basePrevTranslation: '',
+          },
+          (): boolean => true,
+          (chunk: TranslationChunk): void => {
+            if (chunk.final) {
+              completedIds.push(chunk.utteranceId);
+            }
+          },
+          (): void => {}
+        );
+      }
+      await mt.waitIdle();
+      expect(completedIds.length).assertEqual(12);
+      expect(completedIds[0]).assertEqual(1);
+      expect(completedIds[11]).assertEqual(12);
+
+      // 2. Streaming mode must skip dead Reverb NeuralSegmenter init
+      const probeSeg: InitTrackingSegmenter = new InitTrackingSegmenter();
+      const streamingSegLayer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), probeSeg, true);
+      await streamingSegLayer.init(new OfflineModelManager());
+      expect(probeSeg.initCalled).assertFalse();
     });
   });
 }

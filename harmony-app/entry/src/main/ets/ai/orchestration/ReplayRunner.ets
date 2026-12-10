@@ -1,6 +1,8 @@
+import { batteryInfo, thermal } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import nativeAi, { NativePerfSnapshot } from 'liboffline_ai_napi.so';
 import { SessionSpeakerItem, SubtitleRecord } from '../../model/InterpreterModels';
 import {
   PipelineCommitTelemetry,
@@ -40,6 +42,26 @@ export interface ReplayTurnMetric {
   echoedPrompt: boolean;
 }
 
+export interface ReplayPerfSummary {
+  procCpuMs: number;
+  cpuRtf: number;
+  rssStartMb: number;
+  rssEndMb: number;
+  asrEncoderMsTotal: number;
+  asrPrefillMsTotal: number;
+  asrDecodeMsTotal: number;
+  asrLockWaitMsTotal: number;
+  asrQueueWaitMsTotal: number;
+  asrAvgCachedKvTokens: number;
+  schedMaxWaitMs: number;
+  batteryStartSoc: number;
+  batteryEndSoc: number;
+  batteryTempStartC: number;
+  batteryTempEndC: number;
+  thermalStartLevel: number;
+  thermalEndLevel: number;
+}
+
 export interface ReplayFileMetrics {
   schemaVersion: number;
   fileName: string;
@@ -56,6 +78,7 @@ export interface ReplayFileMetrics {
   p90LatencyMs: number;
   avgLatencyMs: number;
   avgCachedTokens: number;
+  perf?: ReplayPerfSummary;
   turns: ReplayTurnMetric[];
   speakers: SessionSpeakerItem[];
   subtitles: ReplaySubtitleSnapshot[];
@@ -95,6 +118,13 @@ class ReplayTelemetryCollector implements PipelineTelemetrySink {
   public partialStepCount: number = 0;
   public skippedBusyPartialCount: number = 0;
   public maxPartialGapMs: number = 0;
+  public asrEncoderMsTotal: number = 0;
+  public asrPrefillMsTotal: number = 0;
+  public asrDecodeMsTotal: number = 0;
+  public asrLockWaitMsTotal: number = 0;
+  public asrQueueWaitMsTotal: number = 0;
+  public asrCachedKvSum: number = 0;
+  public asrCachedKvCount: number = 0;
 
   constructor(replayStartWallMs: number) {
     this.replayStartWallMs = replayStartWallMs;
@@ -102,6 +132,25 @@ class ReplayTelemetryCollector implements PipelineTelemetrySink {
 
   onPartialStep(ev: PipelinePartialTelemetry): void {
     this.partialStepCount++;
+    if (ev.encoderMs !== undefined && ev.encoderMs > 0) {
+      this.asrEncoderMsTotal += ev.encoderMs;
+    }
+    if (ev.prefillMs !== undefined && ev.prefillMs > 0) {
+      this.asrPrefillMsTotal += ev.prefillMs;
+    }
+    if (ev.decodeMs !== undefined && ev.decodeMs > 0) {
+      this.asrDecodeMsTotal += ev.decodeMs;
+    }
+    if (ev.lockWaitMs !== undefined && ev.lockWaitMs > 0) {
+      this.asrLockWaitMsTotal += ev.lockWaitMs;
+    }
+    if (ev.queueWaitMs !== undefined && ev.queueWaitMs > 0) {
+      this.asrQueueWaitMsTotal += ev.queueWaitMs;
+    }
+    if (ev.cachedKvTokens !== undefined && ev.cachedKvTokens > 0) {
+      this.asrCachedKvSum += ev.cachedKvTokens;
+      this.asrCachedKvCount++;
+    }
     if (ev.skippedBusy) {
       this.skippedBusyPartialCount++;
       return;
@@ -240,7 +289,7 @@ export class ReplayRunner {
       hilog.info(
         DOMAIN,
         TAG,
-        '[ReplayMetrics] file=%{public}s turns=%{public}d spk=%{public}d leaks=%{public}d p50=%{public}dms p90=%{public}dms maxGap=%{public}dms cachedTok=%{public}s',
+        '[ReplayMetrics] file=%{public}s turns=%{public}d spk=%{public}d leaks=%{public}d p50=%{public}dms p90=%{public}dms maxGap=%{public}dms cachedTok=%{public}s cpuMs=%{public}d rssMb=%{public}d',
         fileName,
         metrics.turnCount,
         metrics.speakerCount,
@@ -248,7 +297,9 @@ export class ReplayRunner {
         metrics.p50LatencyMs,
         metrics.p90LatencyMs,
         metrics.maxPartialGapMs,
-        metrics.avgCachedTokens.toFixed(1)
+        metrics.avgCachedTokens.toFixed(1),
+        metrics.perf !== undefined ? metrics.perf.procCpuMs : 0,
+        metrics.perf !== undefined ? metrics.perf.rssEndMb : 0
       );
     }
 
@@ -283,6 +334,10 @@ export class ReplayRunner {
     );
 
     const startWallMs: number = Date.now();
+    const perfStart: NativePerfSnapshot | null = this.readNativePerfSafe();
+    const battStartSoc: number = this.readBatterySocSafe();
+    const battStartTempC: number = this.readBatteryTempCSafe();
+    const thermStartLevel: number = this.readThermalLevelSafe();
     const collector: ReplayTelemetryCollector = new ReplayTelemetryCollector(startWallMs);
     pipeline.setAudioSource(source);
     pipeline.setTelemetrySink(collector);
@@ -309,16 +364,75 @@ export class ReplayRunner {
       pipeline.setTelemetrySink(null);
       pipeline.setAudioSource(null);
     }
+    const perfEnd: NativePerfSnapshot | null = this.readNativePerfSafe();
+    const audioDurMs: number = source.getAudioDurationMs();
+    const procCpuMs: number = (perfStart !== null && perfEnd !== null)
+      ? Math.max(0, perfEnd.procCpuMs - perfStart.procCpuMs)
+      : 0;
+    const perfSummary: ReplayPerfSummary = {
+      procCpuMs: procCpuMs,
+      cpuRtf: audioDurMs > 0 ? Math.round((procCpuMs * 100) / audioDurMs) / 100 : 0,
+      rssStartMb: perfStart !== null ? Math.round(perfStart.rssKb / 1024) : 0,
+      rssEndMb: perfEnd !== null ? Math.round(perfEnd.rssKb / 1024) : 0,
+      asrEncoderMsTotal: collector.asrEncoderMsTotal,
+      asrPrefillMsTotal: collector.asrPrefillMsTotal,
+      asrDecodeMsTotal: collector.asrDecodeMsTotal,
+      asrLockWaitMsTotal: collector.asrLockWaitMsTotal,
+      asrQueueWaitMsTotal: collector.asrQueueWaitMsTotal,
+      asrAvgCachedKvTokens: collector.asrCachedKvCount > 0
+        ? Math.round((collector.asrCachedKvSum * 10) / collector.asrCachedKvCount) / 10
+        : 0,
+      schedMaxWaitMs: perfEnd !== null ? perfEnd.schedMaxWaitMs : 0,
+      batteryStartSoc: battStartSoc,
+      batteryEndSoc: this.readBatterySocSafe(),
+      batteryTempStartC: battStartTempC,
+      batteryTempEndC: this.readBatteryTempCSafe(),
+      thermalStartLevel: thermStartLevel,
+      thermalEndLevel: this.readThermalLevelSafe(),
+    };
     return this.buildFileMetrics(
       fileName,
       targetLangCode,
-      source.getAudioDurationMs(),
+      audioDurMs,
       source.getStartWallMs() > 0 ? source.getStartWallMs() : startWallMs,
       Date.now() - startWallMs,
       collector,
       subtitles,
-      speakers
+      speakers,
+      perfSummary
     );
+  }
+
+  private readNativePerfSafe(): NativePerfSnapshot | null {
+    try {
+      return nativeAi.getPerfSnapshot();
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  private readBatterySocSafe(): number {
+    try {
+      return batteryInfo.batterySOC;
+    } catch (_e) {
+      return -1;
+    }
+  }
+
+  private readBatteryTempCSafe(): number {
+    try {
+      return Math.round(batteryInfo.batteryTemperature) / 10.0;
+    } catch (_e) {
+      return -1;
+    }
+  }
+
+  private readThermalLevelSafe(): number {
+    try {
+      return thermal.getLevel();
+    } catch (_e) {
+      return -1;
+    }
   }
 
   private buildFileMetrics(
@@ -329,7 +443,8 @@ export class ReplayRunner {
     wallElapsedMs: number,
     collector: ReplayTelemetryCollector,
     subtitles: SubtitleRecord[],
-    speakers: SessionSpeakerItem[]
+    speakers: SessionSpeakerItem[],
+    perfSummary?: ReplayPerfSummary
   ): ReplayFileMetrics {
     const transByUtt: Map<number, PipelineTranslationTelemetry> = new Map<number, PipelineTranslationTelemetry>();
     const transByRecord: Map<number, PipelineTranslationTelemetry[]> = new Map<number, PipelineTranslationTelemetry[]>();
@@ -449,7 +564,7 @@ export class ReplayRunner {
     }));
 
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       fileName: fileName,
       targetLang: targetLangCode,
       audioDurationMs: audioDurationMs,
@@ -464,6 +579,7 @@ export class ReplayRunner {
       p90LatencyMs: percentile(latencies, 0.9),
       avgLatencyMs: latencies.length > 0 ? Math.round(latSum / latencies.length) : 0,
       avgCachedTokens: cachedCount > 0 ? Math.round((cachedSum * 10) / cachedCount) / 10 : 0,
+      perf: perfSummary,
       turns: turns,
       speakers: speakers,
       subtitles: subSnapshots,

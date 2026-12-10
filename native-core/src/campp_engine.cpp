@@ -1,9 +1,10 @@
-#include "campp_engine.h"
+#include "offline_ai/campp_engine.h"
 
 #include <algorithm>
 #include <chrono>
 
-#include "llama_shared.h"
+#include "offline_ai/llama_shared.h"
+#include "offline_ai/platform_hooks.h"
 
 namespace offline_ai {
 
@@ -13,7 +14,10 @@ CamppEngine::~CamppEngine() {
 
 void CamppEngine::release() {
     std::lock_guard<std::mutex> lock(mu_);
-    omc_.release();
+    if (npu_) {
+        npu_->release();
+        npu_.reset();
+    }
     ort_.release();
     initialized_ = false;
     is_npu_ = false;
@@ -36,14 +40,20 @@ bool CamppEngine::init(
     }
 
     if (use_npu) {
+        auto runner = NpuBackendRegistry::instance().create_runner();
+        if (!runner) {
+            err = "No NPU backend registered";
+            return false;
+        }
         ensure_dir_exists(cache_dir);
-        if (!omc_.init_omc(model_path, cache_dir, 3 /* PERFORMANCE_HIGH */, false, err)) {
+        if (!runner->init_omc(model_path, cache_dir, 3 /* PERFORMANCE_HIGH */, false, err)) {
             return false;
         }
         is_npu_ = true;
         initialized_ = true;
         backend_ = "campp-omc-npu";
-        device_name_ = omc_.device_name();
+        device_name_ = runner->device_name();
+        npu_ = std::move(runner);
         return true;
     }
 
@@ -65,8 +75,10 @@ bool CamppEngine::run_fixed_3s(const std::vector<float>& win_48k, std::vector<fl
         return false;
     }
     if (is_npu_) {
-        if (!omc_.run_campp_fixed3s(feats.data(), out_emb, err)) return false;
+        ScopedTrace tr("CamppNpu");
+        if (!npu_ || !npu_->run_campp_fixed3s(feats.data(), out_emb, err)) return false;
     } else {
+        ScopedTrace tr("CamppCpu");
         if (!ort_.run_campp(feats.data(), num_frames, out_emb, err)) return false;
     }
     l2_normalize_inplace(out_emb);
@@ -96,10 +108,8 @@ SpeakerExtractResult CamppEngine::extract_masked(
     res.backend = backend_;
     const int sr = sample_rate > 0 ? sample_rate : 16000;
 
-    // 1. Extract non-overlapping clean speech frames (with 5ms Hann crossfade)
     std::vector<float> clean_raw = extract_masked_clean_speech(samples, count, clean_mask, mask_len, frame_hop_samples);
     if (clean_raw.size() < 400) {
-        // Entire segment overlapped or silent: fall back to raw slice but flag as low quality
         clean_raw.assign(samples, samples + count);
         res.clean_duration_sec = 0.0;
         res.low_quality = true;
@@ -108,12 +118,10 @@ SpeakerExtractResult CamppEngine::extract_masked(
         res.low_quality = (res.clean_duration_sec < 0.90);
     }
 
-    // 2. Utterance AGC + soft limiter
     std::vector<float> agc = preprocess_utterance_audio(clean_raw.data(), clean_raw.size());
 
     std::vector<float> accum;
     if (is_npu_) {
-        // 3. Single or dual (>5s) fixed 3.0s window(s) with symmetric reflect padding for NPU .omc
         const std::vector<std::vector<float>> windows = fit_speaker_windows_3s(agc.data(), agc.size());
         if (windows.empty()) {
             res.error = "Empty CAM++ window";
@@ -133,7 +141,6 @@ SpeakerExtractResult CamppEngine::extract_masked(
             }
         }
     } else {
-        // 3. Dynamic-length CPU ORT inference without reverse reflect padding (cap at highest-energy 8.0s)
         constexpr size_t kMaxCamppSamples = 128000;  // 8.0 s @ 16 kHz
         const float* slice_ptr = agc.data();
         size_t slice_len = agc.size();
@@ -161,6 +168,7 @@ SpeakerExtractResult CamppEngine::extract_masked(
             res.error = "Audio too short for CAM++ Fbank";
             return res;
         }
+        ScopedTrace tr("CamppCpu");
         if (!ort_.run_campp(feats.data(), num_frames, accum, res.error)) {
             return res;
         }

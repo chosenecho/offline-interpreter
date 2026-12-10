@@ -120,6 +120,13 @@ export interface PipelinePartialTelemetry {
   skippedBusy: boolean;
   stableLen: number;
   unstableLen: number;
+  encoderMs?: number;
+  lockWaitMs?: number;
+  queueWaitMs?: number;
+  prefillMs?: number;
+  decodeMs?: number;
+  cachedKvTokens?: number;
+  asrTotalMs?: number;
 }
 
 export interface PipelineCommitTelemetry {
@@ -150,6 +157,8 @@ export interface PipelineTranslationTelemetry {
   cachedTokens: number;
   genTokens: number;
   wallMs: number;
+  queueWaitMs?: number;
+  cacheHit?: boolean;
 }
 
 export interface PipelineTelemetrySink {

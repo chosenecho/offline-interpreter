@@ -46,11 +46,13 @@ try {
     $dirty = & git -C $llama status --porcelain --untracked-files=all
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw "Modified/unreadable pinned llama.cpp checkout: $llama" }
 
-    # Mirror the layout, including the reviewed sources and all headers, never a stale list of files.
+    # Mirror the layout, including native-core and reviewed HarmonyOS adapter sources.
     $src = Join-Path $work 'entry/src/main/cpp'
+    $coreDst = Join-Path $work 'native-core'
     $tools = Join-Path $work 'tools'
-    New-Item -ItemType Directory -Force $src,$tools | Out-Null
+    New-Item -ItemType Directory -Force $src,$coreDst,$tools | Out-Null
     Copy-Item (Join-Path $PSScriptRoot 'entry/src/main/cpp/*') $src -Recurse
+    Copy-Item (Join-Path $PSScriptRoot '..\native-core\*') $coreDst -Recurse
     Copy-Item (Join-Path $PSScriptRoot 'tools/llama-revision.txt') $tools
     Copy-Item (Join-Path $PSScriptRoot 'tools/bench_mate80.cpp') $tools
     $outputs = @()

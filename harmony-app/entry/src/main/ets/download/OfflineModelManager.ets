@@ -41,20 +41,6 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'SPEAKER_SEGMENTATION',
-      id: 'speaker_segmentation',
-      name: '多人抢话增强',
-      description: '多人连续发言或插话时，更准确区分谁说了哪句',
-      sizeMb: 6,
-      required: true,
-      files: [
-        {
-          url: `${MS_BASE}/pengzhendong/sherpa-onnx-reverb-diarization-v1/resolve/master/model.onnx`,
-          relativePath: 'speaker-segmentation/reverb_diarization_v1.onnx',
-        },
-      ],
-    },
-    {
       kind: 'QWEN3_ASR_0_6B',
       id: 'qwen3_asr_0_6b',
       name: '多语种听写（Qwen3-ASR）',

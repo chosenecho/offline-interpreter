@@ -711,4 +711,36 @@ private:
     std::vector<std::vector<std::pair<int, float>>> mel_filters_;
 };
 
+// Locate the lowest-RMS energy valley inside [min_sample, max_sample) using a 40ms sliding window
+// (10ms hop @ 16kHz). Used for word-safe soft-reset & max-length utterance boundary cuts.
+inline size_t find_lowest_energy_valley(
+    const float* samples,
+    size_t count,
+    size_t min_sample,
+    size_t max_sample,
+    size_t win_samples = 640,
+    size_t hop_samples = 160
+) {
+    if (!samples || count == 0) return 0;
+    const size_t lo = std::min(min_sample, count);
+    const size_t hi = std::min(max_sample, count);
+    if (hi <= lo + win_samples) {
+        return lo + (hi > lo ? (hi - lo) / 2 : 0);
+    }
+    double best_e = 1e30;
+    size_t best_center = lo + (hi - lo) / 2;
+    for (size_t s = lo; s + win_samples <= hi; s += hop_samples) {
+        double e = 0.0;
+        for (size_t i = 0; i < win_samples; ++i) {
+            const double v = static_cast<double>(samples[s + i]);
+            e += v * v;
+        }
+        if (e < best_e) {
+            best_e = e;
+            best_center = s + win_samples / 2;
+        }
+    }
+    return best_center;
+}
+
 }  // namespace offline_ai

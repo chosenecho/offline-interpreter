@@ -1,4 +1,5 @@
-#include "qwen3asr_engine.h"
+#include "offline_ai/qwen3asr_engine.h"
+#include "offline_ai/platform_hooks.h"
 
 #include <algorithm>
 #include <cctype>
@@ -156,9 +157,26 @@ Qwen3AsrEngine::~Qwen3AsrEngine() {
     release();
 }
 
+void Qwen3AsrEngine::set_threads(int decode_threads, int prefill_threads) {
+    std::lock_guard<std::mutex> lock(mu_);
+#ifdef ENABLE_LLAMA_CPP
+    if (llm_ctx_) {
+        const int dec_t = std::max(1, std::min(8, decode_threads));
+        const int pf_t = std::max(1, std::min(8, prefill_threads));
+        llama_set_n_threads(llm_ctx_, dec_t, pf_t);
+    }
+#else
+    (void)decode_threads;
+    (void)prefill_threads;
+#endif
+}
+
 void Qwen3AsrEngine::release() {
     std::lock_guard<std::mutex> lock(mu_);
-    npu_encoder_.release();
+    if (npu_encoder_) {
+        npu_encoder_->release();
+        npu_encoder_.reset();
+    }
     use_npu_encoder_ = false;
     ort_encoder_.release();
 #ifdef ENABLE_LLAMA_CPP
@@ -212,12 +230,16 @@ bool Qwen3AsrEngine::init(
     // Prefer Kirin 9030 NPU (.omc) static 2s AudioEncoder when present; fall back cleanly to ORT INT8 CPU.
     std::string npu_err;
     if (!encoder_omc_path.empty() && file_exists(encoder_omc_path)) {
-        if (!encoder_cache_dir.empty()) {
-            ensure_dir_exists(encoder_cache_dir);
-        }
-        if (npu_encoder_.init_omc(encoder_omc_path, encoder_cache_dir, 3 /* PERFORMANCE_HIGH */, false, npu_err)) {
-            use_npu_encoder_ = true;
-            encoder_backend_ = "qwen3-npu-omc (" + npu_encoder_.device_name() + ")";
+        auto runner = NpuBackendRegistry::instance().create_runner();
+        if (runner) {
+            if (!encoder_cache_dir.empty()) {
+                ensure_dir_exists(encoder_cache_dir);
+            }
+            if (runner->init_omc(encoder_omc_path, encoder_cache_dir, 3 /* PERFORMANCE_HIGH */, false, npu_err)) {
+                use_npu_encoder_ = true;
+                encoder_backend_ = "qwen3-npu-omc (" + runner->device_name() + ")";
+                npu_encoder_ = std::move(runner);
+            }
         }
     }
 
@@ -239,7 +261,7 @@ bool Qwen3AsrEngine::init(
     mparams.n_gpu_layers = 0;
     llm_model_ = llama_model_load_from_file(llm_gguf_path.c_str(), mparams);
     if (!llm_model_) {
-        npu_encoder_.release();
+        if (npu_encoder_) { npu_encoder_->release(); npu_encoder_.reset(); }
         use_npu_encoder_ = false;
         ort_encoder_.release();
         err = "Failed to load Qwen3-ASR GGUF: " + llm_gguf_path;
@@ -257,7 +279,7 @@ bool Qwen3AsrEngine::init(
     if (!llm_ctx_) {
         llama_model_free(llm_model_);
         llm_model_ = nullptr;
-        npu_encoder_.release();
+        if (npu_encoder_) { npu_encoder_->release(); npu_encoder_.reset(); }
         use_npu_encoder_ = false;
         ort_encoder_.release();
         err = "Failed to create Qwen3-ASR llama_context";
@@ -330,6 +352,7 @@ bool Qwen3AsrEngine::encode_mel_block(
         return false;
     }
     if (use_npu_encoder_) {
+        ScopedTrace tr("AsrEncNpu");
         constexpr int kNpuBucketFrames = 200;
         out_embd.clear();
         out_tokens = 0;
@@ -347,7 +370,7 @@ bool Qwen3AsrEngine::encode_mel_block(
                 attn_mask[i] = (i < valid_toks) ? 0.0f : -10000.0f;
             }
             std::vector<float> chunk_embd;
-            if (!npu_encoder_.run_qwen3_encoder_2s(mel_200.data(), attn_mask, valid_toks, chunk_embd, err)) {
+            if (!npu_encoder_ || !npu_encoder_->run_qwen3_encoder_2s(mel_200.data(), attn_mask, valid_toks, chunk_embd, err)) {
                 return false;
             }
             out_embd.insert(out_embd.end(), chunk_embd.begin(), chunk_embd.end());
@@ -359,6 +382,7 @@ bool Qwen3AsrEngine::encode_mel_block(
         }
         return true;
     }
+    ScopedTrace tr("AsrEncCpu");
     int embd_dim = 0;
     if (start_frame == 0 && end_frame == total_frames) {
         if (!ort_encoder_.run_qwen3_encoder(full_mel, total_frames, out_embd, out_tokens, embd_dim, err)) {

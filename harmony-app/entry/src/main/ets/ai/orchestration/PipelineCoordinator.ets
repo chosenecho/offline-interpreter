@@ -120,6 +120,7 @@ export class PipelineCoordinator {
   private lastLevelEmitMs: number = 0;
   private lastRecognitionNotice: string = '';
   private hotwordRevision: number = 0;
+  private uiPreviewSuppressed: boolean = false;
   private startTask: Promise<boolean> | null = null;
   private resumeTask: Promise<boolean> | null = null;
   private captureStopTask: Promise<void> | null = null;
@@ -228,6 +229,23 @@ export class PipelineCoordinator {
 
   setTelemetrySink(sink: PipelineTelemetrySink | null): void {
     this.telemetrySink = sink;
+  }
+
+  setUiPreviewSuppressed(suppressed: boolean): void {
+    if (this.uiPreviewSuppressed === suppressed) {
+      return;
+    }
+    this.uiPreviewSuppressed = suppressed;
+    if (!suppressed) {
+      this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles().slice());
+    }
+  }
+
+  handleMemoryPressure(severe: boolean): void {
+    this.translationLayer.clearCache();
+    if (severe) {
+      this.cancelPlayback();
+    }
   }
 
   flushHeldForReplay(): void {
@@ -1011,7 +1029,9 @@ export class PipelineCoordinator {
           }
           const tail: string = live.committer.extractLivePreviewTail(`${stableText}${unstableText}`);
           if (tail.length > 0 && this.assembler.upsertLiveTail(live.itemId, tail, defaultLang, Date.now(), false)) {
-            this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles().slice());
+            if (!this.uiPreviewSuppressed) {
+              this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles().slice());
+            }
           }
         }
       );
@@ -1026,6 +1046,13 @@ export class PipelineCoordinator {
           skippedBusy: step.skippedBusy,
           stableLen: step.stableText.length,
           unstableLen: step.unstableText.length,
+          encoderMs: step.encoderMs,
+          lockWaitMs: step.lockWaitMs,
+          queueWaitMs: step.queueWaitMs,
+          prefillMs: step.prefillMs,
+          decodeMs: step.decodeMs,
+          cachedKvTokens: step.cachedKvTokens,
+          asrTotalMs: step.asrMs,
         });
       }
       if (!step.skippedBusy) {
@@ -1064,7 +1091,9 @@ export class PipelineCoordinator {
           }
         } else if (update.uncommittedText.trim().length > 0) {
           if (this.assembler.upsertLiveTail(live.itemId, update.uncommittedText, resolvedLang, Date.now(), true)) {
-            this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles().slice());
+            if (!this.uiPreviewSuppressed) {
+              this.callbacks.onSubtitlesChanged(this.assembler.getSubtitles().slice());
+            }
           }
         }
         await this.maybeSoftResetStream(live);

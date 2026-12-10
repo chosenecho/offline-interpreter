@@ -1,4 +1,4 @@
-import { abilityAccessCtrl, bundleManager, common, Permissions, Want } from '@kit.AbilityKit';
+import { abilityAccessCtrl, AbilityConstant, bundleManager, common, Permissions, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -126,7 +126,7 @@ export class InterpreterAppStore {
   };
 
   @Trace public requiredModelsReady: boolean = false;
-  @Trace public totalRequiredMb: number = 2492;
+  @Trace public totalRequiredMb: number = 2455;
   @Trace public completedRequiredMb: number = 0;
   @Trace public isDownloadingAny: boolean = false;
   @Trace public modelVersionTick: number = 0;
@@ -147,6 +147,7 @@ export class InterpreterAppStore {
   private context: common.UIAbilityContext | null = null;
   private appFilesDir: string = '';
   private pendingAutoReplayFilter: string = '';
+  private pendingAutoReplayTargetLang: string = '';
   private pipeline: PipelineCoordinator | null = null;
   private lastClearSnapshot: SessionClearSnapshot | null = null;
   private undoTimerId: number = -1;
@@ -329,8 +330,10 @@ export class InterpreterAppStore {
     await this.reloadEngines();
     if (this.pendingAutoReplayFilter.length > 0 && epoch === this.abilityEpoch) {
       const filter: string = this.pendingAutoReplayFilter;
+      const targetOverride: string = this.pendingAutoReplayTargetLang;
       this.pendingAutoReplayFilter = '';
-      void this.runOfflineReplayBenchmark(filter);
+      this.pendingAutoReplayTargetLang = '';
+      void this.runOfflineReplayBenchmark(filter, targetOverride);
     }
   }
 
@@ -344,11 +347,21 @@ export class InterpreterAppStore {
       return;
     }
     const filter: string = rawFilter.trim();
-    hilog.info(DOMAIN, TAG, 'Received launch replayFile=%{public}s (ready=%{public}s)', filter, String(this.enginesReady));
+    const rawTarget: Object | undefined = params['replayTargetLang'];
+    const targetOverride: string = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Received launch replayFile=%{public}s targetLang=%{public}s (ready=%{public}s)',
+      filter,
+      targetOverride.length > 0 ? targetOverride : this.targetLang.code,
+      String(this.enginesReady)
+    );
     if (this.initialized && this.enginesReady && !this.isReplayingBenchmark) {
-      void this.runOfflineReplayBenchmark(filter);
+      void this.runOfflineReplayBenchmark(filter, targetOverride);
     } else {
       this.pendingAutoReplayFilter = filter;
+      this.pendingAutoReplayTargetLang = targetOverride;
     }
   }
 
@@ -694,6 +707,7 @@ export class InterpreterAppStore {
         return;
       }
       this.isPaused = paused;
+      await this.bgCtrl.setKeepScreenOn(!paused);
       if (paused) {
         this.persistCurrentSessionNow();
       }
@@ -801,7 +815,7 @@ export class InterpreterAppStore {
     await this.storage.saveBool('showLatencyDebug', enabled);
   }
 
-  async runOfflineReplayBenchmark(filterName: string = 'all'): Promise<void> {
+  async runOfflineReplayBenchmark(filterName: string = 'all', targetLangOverride: string = ''): Promise<void> {
     if (this.isReplayingBenchmark || this.pipeline === null || this.appFilesDir.length === 0) {
       return;
     }
@@ -819,6 +833,10 @@ export class InterpreterAppStore {
     this.replayStatusText = '准备离线回放环境…';
     const prevMuted: boolean = this.isMuted;
     const prevSuppress: boolean = this.suppressPersist;
+    const prevTargetLang: LanguageOption = this.targetLang;
+    const effectiveTargetOpt: LanguageOption = targetLangOverride.trim().length > 0
+      ? findLanguageOption(targetLangOverride.trim() as TargetLangCode)
+      : this.targetLang;
     try {
       if (this.isRunning) {
         await this.stopInterpreting();
@@ -826,6 +844,9 @@ export class InterpreterAppStore {
       this.suppressPersist = true;
       // 回放评测期间静音 TTS，避免扬声器外放干扰日志与耗时
       this.pipeline.setMuted(true);
+      if (effectiveTargetOpt.code !== prevTargetLang.code) {
+        this.pipeline.setTargetLang(effectiveTargetOpt);
+      }
 
       const runner: ReplayRunner = new ReplayRunner(this.appFilesDir);
       const files: string[] = runner.listAudioFiles(filterName);
@@ -836,7 +857,7 @@ export class InterpreterAppStore {
       }
       const summary: ReplaySuiteSummary = await runner.runSuite(
         this.pipeline,
-        this.targetLang.code,
+        effectiveTargetOpt.code,
         filterName,
         (status: string): void => {
           this.replayStatusText = status;
@@ -859,6 +880,9 @@ export class InterpreterAppStore {
       this.replayStatusText = `回放失败：${err instanceof Error ? err.message : String(err)}`;
       this.showTransientNotice(this.replayStatusText, 'warn', 3000);
     } finally {
+      if (effectiveTargetOpt.code !== prevTargetLang.code) {
+        this.pipeline?.setTargetLang(prevTargetLang);
+      }
       this.pipeline?.setMuted(prevMuted);
       this.suppressPersist = prevSuppress;
       this.isReplayingBenchmark = false;
@@ -1438,6 +1462,23 @@ export class InterpreterAppStore {
       hilog.warn(DOMAIN, TAG, 'exportSessionToFile failed: %{public}s', JSON.stringify(err));
       this.showTransientNotice('导出取消或写入失败', 'warn', 1800);
       return false;
+    }
+  }
+
+  onAppForeground(): void {
+    this.pipeline?.setUiPreviewSuppressed(false);
+  }
+
+  onAppBackground(): void {
+    this.pipeline?.setUiPreviewSuppressed(true);
+  }
+
+  handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    const severe: boolean = level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW;
+    hilog.warn(DOMAIN, TAG, 'System memory pressure level=%{public}d severe=%{public}s', level, String(severe));
+    this.pipeline?.handleMemoryPressure(severe);
+    if (severe && this.isRunning && !this.isMuted) {
+      this.showTransientNotice('系统内存紧张，已暂停当前播报以保障实时识别', 'warn', 3200);
     }
   }
 

@@ -2,14 +2,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
-#include "audio_dsp.h"
-#include "llama_shared.h"
-#include "nnrt_omc_runner.h"
-#include "ort_dyn_runner.h"
+#include "offline_ai/audio_dsp.h"
+#include "offline_ai/llama_shared.h"
+#include "offline_ai/npu_backend.h"
+#include "offline_ai/ort_dyn_runner.h"
 
 namespace offline_ai {
 
@@ -23,6 +24,7 @@ struct Qwen3AsrResult {
     int64_t decode_ms = 0;
     int64_t gen_tokens = 0;
     int64_t latency_ms = 0;
+    int64_t queue_wait_ms = 0;
     std::string backend;
     std::string error;
 };
@@ -41,6 +43,7 @@ struct Qwen3StreamStepStats {
     int64_t prefill_ms = 0;
     int64_t decode_ms = 0;
     int64_t total_ms = 0;
+    int64_t queue_wait_ms = 0;
     std::string language;
     std::string stable_text;
     std::string unstable_text;
@@ -116,6 +119,7 @@ public:
         int unfixed_token_num = 5
     );
 
+    void set_threads(int decode_threads, int prefill_threads);
     void release();
 
     const std::string& encoder_backend() const { return encoder_backend_; }
@@ -134,7 +138,7 @@ private:
     std::string encoder_backend_ = "none";
     std::string llm_backend_ = "none";
     bool use_npu_encoder_ = false;
-    NnrtOmcRunner npu_encoder_;
+    std::unique_ptr<NpuRunnerInterface> npu_encoder_;
     OrtDynRunner ort_encoder_;
     WhisperMelExtractor mel_extractor_;
 

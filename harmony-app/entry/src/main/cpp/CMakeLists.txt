@@ -8,19 +8,21 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(ENABLE_LLAMA_CPP "Link llama.cpp statically into liboffline_ai_napi.so" ON)
 option(BUILD_MATE80_BENCH "Build the standalone benchmark from the same inference sources" OFF)
 set(LLAMA_CPP_DIR "" CACHE PATH "Path to llama.cpp source directory")
+set(NATIVE_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../native-core" CACHE PATH "Path to cross-platform native-core")
 
-add_library(offline_ai_napi SHARED
-    napi_bridge.cpp
-    segmenter_engine.cpp
-    qwen3asr_engine.cpp
-    campp_engine.cpp
-    translator_engine.cpp
-)
-target_include_directories(offline_ai_napi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(NOT EXISTS "${NATIVE_CORE_DIR}/CMakeLists.txt")
+    # Also check sibling layout when staged by build_native_ohos.ps1
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../native-core/CMakeLists.txt")
+        set(NATIVE_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../native-core")
+    else()
+        message(FATAL_ERROR "native-core not found at ${NATIVE_CORE_DIR}")
+    endif()
+endif()
 
 if(BUILD_MATE80_BENCH AND NOT ENABLE_LLAMA_CPP)
     message(FATAL_ERROR "BUILD_MATE80_BENCH requires ENABLE_LLAMA_CPP=ON")
 endif()
+
 if(ENABLE_LLAMA_CPP)
     if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt" OR NOT EXISTS "${LLAMA_CPP_DIR}/include/llama.h")
         message(FATAL_ERROR "ENABLE_LLAMA_CPP=ON requires a complete pinned llama.cpp checkout in LLAMA_CPP_DIR")
@@ -54,19 +56,22 @@ if(ENABLE_LLAMA_CPP)
     if(TARGET ggml-cpu)
         target_compile_options(ggml-cpu PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/ohos_compat.h")
     endif()
-    target_compile_definitions(offline_ai_napi PRIVATE ENABLE_LLAMA_CPP=1)
-    target_include_directories(offline_ai_napi PRIVATE "${LLAMA_CPP_DIR}/include")
-    target_link_libraries(offline_ai_napi PRIVATE llama)
-    if(BUILD_MATE80_BENCH)
-        add_executable(bench_mate80 ../../../../tools/bench_mate80.cpp
-            qwen3asr_engine.cpp translator_engine.cpp campp_engine.cpp)
-        target_include_directories(bench_mate80 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${LLAMA_CPP_DIR}/include")
-        target_compile_definitions(bench_mate80 PRIVATE ENABLE_LLAMA_CPP=1)
-        target_link_libraries(bench_mate80 PRIVATE llama dl)
-    endif()
 endif()
 
+add_subdirectory("${NATIVE_CORE_DIR}" native_core_build EXCLUDE_FROM_ALL)
+
+add_library(offline_ai_napi SHARED
+    napi_bridge.cpp
+)
+target_include_directories(offline_ai_napi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(offline_ai_napi PRIVATE
+    offline_ai_core
     ace_napi.z
     dl
 )
+
+if(ENABLE_LLAMA_CPP AND BUILD_MATE80_BENCH)
+    add_executable(bench_mate80 ../../../../tools/bench_mate80.cpp)
+    target_include_directories(bench_mate80 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(bench_mate80 PRIVATE offline_ai_core dl)
+endif()

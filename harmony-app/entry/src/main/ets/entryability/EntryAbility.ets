@@ -41,7 +41,16 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    interpreterStore.onAppForeground();
     interpreterStore.checkMicPermission();
     interpreterStore.refreshRouteInfo();
+  }
+
+  onBackground(): void {
+    interpreterStore.onAppBackground();
+  }
+
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    interpreterStore.handleMemoryLevel(level);
   }
 }

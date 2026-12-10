@@ -1,13 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
-#include "audio_dsp.h"
-#include "nnrt_omc_runner.h"
-#include "ort_dyn_runner.h"
+#include "offline_ai/audio_dsp.h"
+#include "offline_ai/npu_backend.h"
+#include "offline_ai/ort_dyn_runner.h"
 
 namespace offline_ai {
 
@@ -16,13 +17,13 @@ struct SpeakerExtractResult {
     double clean_duration_sec = 0.0;
     bool low_quality = false;
     int64_t latency_ms = 0;
+    int64_t queue_wait_ms = 0;
     std::string backend;
     std::string error;
 };
 
 // Deterministic single-backend CAM++ speaker embedding engine.
-// Caller explicitly selects NPU (.omc) or CPU (.onnx); C++ performs masked pure-speech stitching
-// (5ms Hann crossfade + symmetric reflect padding / dual-window average) + fixed 3.0s inference.
+// Uses platform-agnostic NpuRunnerInterface (Kirin NNRt on HarmonyOS, QNN on Android) or CPU ORT.
 class CamppEngine {
 public:
     ~CamppEngine();
@@ -46,6 +47,7 @@ public:
 
     void release();
 
+    bool is_npu() const { return is_npu_; }
     const std::string& backend() const { return backend_; }
     const std::string& device_name() const { return device_name_; }
 
@@ -57,7 +59,7 @@ private:
     bool initialized_ = false;
     std::string backend_ = "none";
     std::string device_name_ = "CPU";
-    NnrtOmcRunner omc_;
+    std::unique_ptr<NpuRunnerInterface> npu_;
     OrtDynRunner ort_;
     KaldiFbankExtractor fbank_{KaldiFbankExtractor::campp_config()};
 };
