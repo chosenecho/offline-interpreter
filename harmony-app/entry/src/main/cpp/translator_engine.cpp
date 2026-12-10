@@ -112,19 +112,22 @@ TranslateResult TranslatorEngine::translate(
     }
     res.backend = backend_;
 
-    std::lock_guard<std::mutex> llm_lock(llama_exec_mu());
+    std::unique_lock<std::mutex> llm_lock(llama_exec_mu());
+    llama_turn_cv().wait(llm_lock, []() {
+        return llama_asr_waiting().load(std::memory_order_acquire) == 0;
+    });
 
     const std::string formatted = apply_hymt3_chat_template(prompt);
     std::vector<llama_token> tokens(formatted.size() + 32);
     int32_t n_prompt = llama_tokenize(
         vocab_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
-        tokens.data(), static_cast<int32_t>(tokens.size()), true, true
+        tokens.data(), static_cast<int32_t>(tokens.size()), false, true
     );
     if (n_prompt < 0) {
         tokens.resize(static_cast<size_t>(-n_prompt) + 8);
         n_prompt = llama_tokenize(
             vocab_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
-            tokens.data(), static_cast<int32_t>(tokens.size()), true, true
+            tokens.data(), static_cast<int32_t>(tokens.size()), false, true
         );
     }
     if (n_prompt <= 0) {
@@ -168,11 +171,16 @@ TranslateResult TranslatorEngine::translate(
     }
 
     llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
     if (temperature <= 0.01f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vocab, 64, 1.05f, 0.0f, 0.0f));
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
     } else {
+        // Official Hy-MT3-1.8B GGUF sampling defaults: top_k=20, top_p=0.6, penalty_repeat=1.05
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.6f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vocab, 64, 1.05f, 0.0f, 0.0f));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));
     }
@@ -212,6 +220,11 @@ TranslateResult TranslatorEngine::translate(
     bool decode_ok = true;
 
     for (int i = 0; i < limit; ++i) {
+        if (llama_asr_waiting().load(std::memory_order_acquire) > 0) {
+            llama_turn_cv().wait(llm_lock, []() {
+                return llama_asr_waiting().load(std::memory_order_acquire) == 0;
+            });
+        }
         llama_token tok = llama_sampler_sample(smpl, ctx_, -1);
         if (llama_vocab_is_eog(vocab_, tok)) break;
         char piece[256];

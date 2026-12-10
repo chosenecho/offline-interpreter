@@ -16,7 +16,9 @@ export class RoutingPolicy {
     sensitivity: SensitivityConfig
   ): SpeakerDecisionResult {
     const languageTrusted: boolean =
-      transcript.langBasis === 'manual' || transcript.langBasis === 'script';
+      transcript.langBasis === 'manual' ||
+      transcript.langBasis === 'model' ||
+      transcript.langBasis === 'script';
     return RoutingPolicy.decideFromFields(
       transcript.lang,
       targetLangCode,

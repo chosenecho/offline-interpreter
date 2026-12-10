@@ -8,9 +8,10 @@ const TAG: string = 'ThermalMonitor';
 export type ThermalChangeCallback = (tier: ThermalTier) => void;
 
 /**
- * 单级核心机身温控保护（@kit.BasicServicesKit thermal）：
- * - NORMAL: 全速固定 4d/4p，开启神经分割周期抢切与 TTS 播报；
- * - HOT:    暂停 TTS 播报并关闭周期抢切，切入「高温仅字幕保护」，降温自动恢复。
+ * 三级机身温控保护（@kit.BasicServicesKit thermal）：
+ * - NORMAL: 常规流式步长（1.0s 空闲 / 1.5s 忙时），10s 软重置流；
+ * - WARM:   自动进入节能降耗（1.5s 空闲 / 2.0s 忙时，8s 软重置流），大幅降低持续 CPU 占空比；
+ * - HOT:    暂停 TTS 播报并关闭句中流式预览，切入「高温仅字幕保护」，降温自动恢复。
  */
 export class ThermalMonitor {
   private currentTier: ThermalTier = 'NORMAL';
@@ -18,12 +19,11 @@ export class ThermalMonitor {
   private callback: ThermalChangeCallback | null = null;
 
   static mapThermalLevel(level: thermal.ThermalLevel): ThermalTier {
-    if (
-      level === thermal.ThermalLevel.COOL ||
-      level === thermal.ThermalLevel.NORMAL ||
-      level === thermal.ThermalLevel.WARM
-    ) {
+    if (level === thermal.ThermalLevel.COOL || level === thermal.ThermalLevel.NORMAL) {
       return 'NORMAL';
+    }
+    if (level === thermal.ThermalLevel.WARM) {
+      return 'WARM';
     }
     return 'HOT';
   }

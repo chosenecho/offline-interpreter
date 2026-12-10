@@ -12,7 +12,7 @@ set(LLAMA_CPP_DIR "" CACHE PATH "Path to llama.cpp source directory")
 add_library(offline_ai_napi SHARED
     napi_bridge.cpp
     segmenter_engine.cpp
-    funasr_engine.cpp
+    qwen3asr_engine.cpp
     campp_engine.cpp
     translator_engine.cpp
 )
@@ -59,7 +59,7 @@ if(ENABLE_LLAMA_CPP)
     target_link_libraries(offline_ai_napi PRIVATE llama)
     if(BUILD_MATE80_BENCH)
         add_executable(bench_mate80 ../../../../tools/bench_mate80.cpp
-            funasr_engine.cpp translator_engine.cpp campp_engine.cpp)
+            qwen3asr_engine.cpp translator_engine.cpp campp_engine.cpp)
         target_include_directories(bench_mate80 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${LLAMA_CPP_DIR}/include")
         target_compile_definitions(bench_mate80 PRIVATE ENABLE_LLAMA_CPP=1)
         target_link_libraries(bench_mate80 PRIVATE llama dl)

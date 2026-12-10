@@ -1,4 +1,4 @@
-import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, Permissions, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -11,6 +11,7 @@ import { SpeakerLayer } from '../ai/layers/speaker/SpeakerLayer';
 import { TranslationLayer } from '../ai/layers/translation/TranslationLayer';
 import { TtsLayer } from '../ai/layers/tts/TtsLayer';
 import { PipelineCoordinator } from '../ai/orchestration/PipelineCoordinator';
+import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo,
@@ -33,7 +34,9 @@ import {
   SpeechSpeedConfig,
   StoredSessionPayload,
   StoredSubtitleItem,
+  StoredSubtitleSentenceItem,
   SubtitleRecord,
+  SubtitleSentenceItem,
   TargetLangCode,
   ThermalTier,
   TtsVoiceOption,
@@ -88,6 +91,8 @@ export class InterpreterAppStore {
   @Trace public previewingVoiceId: string = '';
   @Trace public largeSubtitleFont: boolean = false;
   @Trace public showLatencyDebug: boolean = false;
+  @Trace public isReplayingBenchmark: boolean = false;
+  @Trace public replayStatusText: string = '';
 
   @Trace public hasVoiceprint: boolean = false;
   @Trace public voiceprintEnabled: boolean = true;
@@ -140,6 +145,8 @@ export class InterpreterAppStore {
   private readonly ttsLayer: TtsLayer = new TtsLayer(this.routeCtrl);
 
   private context: common.UIAbilityContext | null = null;
+  private appFilesDir: string = '';
+  private pendingAutoReplayFilter: string = '';
   private pipeline: PipelineCoordinator | null = null;
   private lastClearSnapshot: SessionClearSnapshot | null = null;
   private undoTimerId: number = -1;
@@ -222,6 +229,7 @@ export class InterpreterAppStore {
       return;
     }
     this.context = context;
+    this.appFilesDir = context.filesDir;
     this.bgCtrl.attach(context, mainWin);
     await this.storage.init(context);
     if (epoch !== this.abilityEpoch) {
@@ -319,6 +327,29 @@ export class InterpreterAppStore {
     }
     this.initialized = true;
     await this.reloadEngines();
+    if (this.pendingAutoReplayFilter.length > 0 && epoch === this.abilityEpoch) {
+      const filter: string = this.pendingAutoReplayFilter;
+      this.pendingAutoReplayFilter = '';
+      void this.runOfflineReplayBenchmark(filter);
+    }
+  }
+
+  handleLaunchWant(want: Want): void {
+    const params: Record<string, Object> | undefined = want.parameters;
+    if (params === undefined) {
+      return;
+    }
+    const rawFilter: Object | undefined = params['replayFile'];
+    if (typeof rawFilter !== 'string' || rawFilter.trim().length === 0) {
+      return;
+    }
+    const filter: string = rawFilter.trim();
+    hilog.info(DOMAIN, TAG, 'Received launch replayFile=%{public}s (ready=%{public}s)', filter, String(this.enginesReady));
+    if (this.initialized && this.enginesReady && !this.isReplayingBenchmark) {
+      void this.runOfflineReplayBenchmark(filter);
+    } else {
+      this.pendingAutoReplayFilter = filter;
+    }
   }
 
   attachWindow(mainWin: window.Window): void {
@@ -331,7 +362,7 @@ export class InterpreterAppStore {
 
   private syncModelProgress(): void {
     // File presence guides download UI; start still checks actual native handles.
-    this.interpretationModelsInstalled = this.modelManager.isKindReady('FUN_ASR_MLT_NANO') &&
+    this.interpretationModelsInstalled = this.modelManager.isKindReady('QWEN3_ASR_0_6B') &&
       this.modelManager.isKindReady('HY_MT3_TRANSLATOR');
     this.requiredModelsReady = this.modelManager.areRequiredModelsReady();
     this.totalRequiredMb = this.modelManager.totalRequiredMb();
@@ -770,6 +801,70 @@ export class InterpreterAppStore {
     await this.storage.saveBool('showLatencyDebug', enabled);
   }
 
+  async runOfflineReplayBenchmark(filterName: string = 'all'): Promise<void> {
+    if (this.isReplayingBenchmark || this.pipeline === null || this.appFilesDir.length === 0) {
+      return;
+    }
+    if (!this.enginesReady) {
+      this.replayStatusText = '引擎尚未就绪，正在等待加载…';
+      await this.reloadEngines();
+    }
+    if (!this.enginesReady) {
+      this.replayStatusText = '离线模型未就绪，无法运行回放';
+      this.showTransientNotice(this.replayStatusText, 'warn');
+      return;
+    }
+
+    this.isReplayingBenchmark = true;
+    this.replayStatusText = '准备离线回放环境…';
+    const prevMuted: boolean = this.isMuted;
+    const prevSuppress: boolean = this.suppressPersist;
+    try {
+      if (this.isRunning) {
+        await this.stopInterpreting();
+      }
+      this.suppressPersist = true;
+      // 回放评测期间静音 TTS，避免扬声器外放干扰日志与耗时
+      this.pipeline.setMuted(true);
+
+      const runner: ReplayRunner = new ReplayRunner(this.appFilesDir);
+      const files: string[] = runner.listAudioFiles(filterName);
+      if (files.length === 0) {
+        this.replayStatusText = 'files/replay/ 下暂无 .pcm / .wav 文件';
+        this.showTransientNotice(this.replayStatusText, 'warn');
+        return;
+      }
+      const summary: ReplaySuiteSummary = await runner.runSuite(
+        this.pipeline,
+        this.targetLang.code,
+        filterName,
+        (status: string): void => {
+          this.replayStatusText = status;
+        }
+      );
+      let totalLeaks: number = 0;
+      let totalTurns: number = 0;
+      let maxP90: number = 0;
+      for (let i = 0; i < summary.files.length; i++) {
+        totalLeaks += summary.files[i].promptLeakCount;
+        totalTurns += summary.files[i].turnCount;
+        if (summary.files[i].p90LatencyMs > maxP90) {
+          maxP90 = summary.files[i].p90LatencyMs;
+        }
+      }
+      this.replayStatusText = `已完成 ${summary.files.length} 项（${totalTurns} 段 · 泄漏 ${totalLeaks} · 最大P90 ${(maxP90 / 1000).toFixed(1)}s）`;
+      this.showTransientNotice(this.replayStatusText, totalLeaks === 0 ? 'ok' : 'warn', 3200);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Offline replay failed: %{public}s', JSON.stringify(err));
+      this.replayStatusText = `回放失败：${err instanceof Error ? err.message : String(err)}`;
+      this.showTransientNotice(this.replayStatusText, 'warn', 3000);
+    } finally {
+      this.pipeline?.setMuted(prevMuted);
+      this.suppressPersist = prevSuppress;
+      this.isReplayingBenchmark = false;
+    }
+  }
+
   async setVoiceprintEnabled(enabled: boolean): Promise<void> {
     this.voiceprintEnabled = enabled;
     this.pipeline?.setVoiceprintEnabled(enabled);
@@ -925,6 +1020,13 @@ export class InterpreterAppStore {
     return this.pipeline.replayText(record.translatedText, this.targetLang, record.id);
   }
 
+  async replaySentenceText(recordId: number, text: string): Promise<boolean> {
+    if (this.pipeline === null || text.trim().length === 0) {
+      return false;
+    }
+    return this.pipeline.replayText(text.trim(), this.targetLang, recordId);
+  }
+
   async downloadAllRequired(): Promise<void> {
     await this.modelManager.downloadAllRequired();
     await this.reloadEngines();
@@ -1008,7 +1110,7 @@ export class InterpreterAppStore {
     const restored: SubtitleRecord[] = [];
     for (let i = 0; i < loaded.subtitles.length; i++) {
       const it: StoredSubtitleItem = loaded.subtitles[i];
-      restored.push(new SubtitleRecord(
+      const rec: SubtitleRecord = new SubtitleRecord(
         it.id,
         it.role,
         it.detectedLang,
@@ -1019,7 +1121,36 @@ export class InterpreterAppStore {
         null,
         null,
         it.timestampMs
-      ));
+      );
+      if (it.sentences !== undefined && it.sentences.length > 0) {
+        rec.sentences = it.sentences.map((st: StoredSubtitleSentenceItem): SubtitleSentenceItem =>
+          new SubtitleSentenceItem(
+            st.idx,
+            st.source,
+            st.translation,
+            'done',
+            st.speakerId,
+            st.startSec,
+            st.endSec,
+            0
+          )
+        );
+      } else if (it.role === 'OTHER' && it.originalText.trim().length > 0) {
+        // 旧会话 JSON 兼容：无 sentences 字段时自动封装为单句项
+        rec.sentences = [
+          new SubtitleSentenceItem(
+            0,
+            it.originalText,
+            it.translatedText !== null ? it.translatedText : '',
+            'done',
+            it.speakerId,
+            0,
+            0,
+            0
+          ),
+        ];
+      }
+      restored.push(rec);
     }
     this.suppressPersist = true;
     try {

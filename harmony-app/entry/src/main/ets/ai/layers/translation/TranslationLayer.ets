@@ -44,7 +44,7 @@ class NativeHyMtBackend implements TranslationBackendLike {
       return;
     }
     try {
-      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 4, 768);
+      const res: NativeTranslatorInitResult = await nativeAi.initTranslatorAsync(ggufPath, 4, 6, 768);
       if (res.handle > 0) {
         this.handle = res.handle;
         this.backendLabel = `Hy-MT3-1.8B Q4_K_M (${res.backend})`;
@@ -71,7 +71,7 @@ class NativeHyMtBackend implements TranslationBackendLike {
         errorMessage: 'Translator not initialized',
       };
     }
-    return nativeAi.translateStreamAsync(this.handle, prompt, 0.0, 192, onPiece);
+    return nativeAi.translateStreamAsync(this.handle, prompt, 0.35, 192, onPiece);
   }
 
   release(): void {
@@ -87,15 +87,18 @@ class NativeHyMtBackend implements TranslationBackendLike {
 }
 
 /**
- * ④ 翻译层（Hy-MT3-1.8B + 安全原文滑动上下文 + 独立串行队列）：
- * 只负责把 Utterance 翻译成流式 TranslationChunk；不阻塞上游 ASR/声纹，也不触碰分句或 TTS。
+ * ④ 翻译层（Hy-MT3-1.8B 纯单句直译 + 独立串行队列）：
+ * 只负责把 Utterance 翻译成流式 TranslationChunk；不携带跨句上下文（100% 复用前缀 KV-Cache，零 Prompt 泄漏），
+ * 不阻塞上游 ASR/声纹，也不触碰分句或 TTS。
  */
 export class TranslationLayer {
   private readonly backend: TranslationBackendLike;
   private readonly promptBuilder: HyMtPromptBuilder = new HyMtPromptBuilder();
   private lastStats: TranslationMetricStats | null = null;
+  private lastEchoedPrompt: boolean = false;
   private queue: QueuedUtterance[] = [];
   private drainTask: Promise<void> | null = null;
+  private onIdleCallback: (() => void) | null = null;
 
   constructor(backend?: TranslationBackendLike) {
     this.backend = backend !== undefined ? backend : new NativeHyMtBackend();
@@ -103,6 +106,20 @@ export class TranslationLayer {
 
   isReady(): boolean {
     return this.backend.isReady();
+  }
+
+  isBusy(): boolean {
+    return this.drainTask !== null || this.queue.length > 0;
+  }
+
+  setOnIdleCallback(cb: (() => void) | null): void {
+    this.onIdleCallback = cb;
+  }
+
+  private notifyIdleIfReady(): void {
+    if (!this.isBusy() && this.onIdleCallback !== null) {
+      this.onIdleCallback();
+    }
   }
 
   getBackendLabel(): string {
@@ -115,14 +132,6 @@ export class TranslationLayer {
 
   async init(modelManager: OfflineModelManager): Promise<void> {
     await this.backend.init(modelManager);
-  }
-
-  clearContext(): void {
-    this.promptBuilder.clear();
-  }
-
-  recordContextOnly(sourceText: string): void {
-    this.promptBuilder.recordSourceOnly(sourceText);
   }
 
   clearPending(): void {
@@ -159,7 +168,11 @@ export class TranslationLayer {
     }
     this.drainTask = this.drainQueue().finally((): void => {
       this.drainTask = null;
-      this.kick();
+      if (this.queue.length > 0) {
+        this.kick();
+      } else {
+        this.notifyIdleIfReady();
+      }
     });
   }
 
@@ -193,6 +206,7 @@ export class TranslationLayer {
           task.onChunk({
             utteranceId: utt.utteranceId,
             recordId: utt.recordId,
+            sentenceIdx: utt.sentenceIdx,
             text: partialText,
             final: false,
           });
@@ -204,9 +218,11 @@ export class TranslationLayer {
       task.onChunk({
         utteranceId: utt.utteranceId,
         recordId: utt.recordId,
+        sentenceIdx: utt.sentenceIdx,
         text: translated,
         final: true,
         translateMs: Date.now() - t0,
+        echoedPrompt: this.lastEchoedPrompt,
         stats: this.lastStats,
       });
     } finally {
@@ -223,10 +239,9 @@ export class TranslationLayer {
     if (cleanSrc.length === 0 || !this.backend.isReady()) {
       return '';
     }
-    const usedContext: boolean = this.promptBuilder.hasContext();
-    const prompt: string = this.promptBuilder.buildPrompt(cleanSrc, targetLang);
+    const prompt: string = this.promptBuilder.buildDirectPrompt(cleanSrc, targetLang);
     let accum: string = '';
-    let res: NativeTranslateResult = await this.backend.translatePrompt(prompt, (piece: string): void => {
+    const res: NativeTranslateResult = await this.backend.translatePrompt(prompt, (piece: string): void => {
       accum += piece;
       const cleaned: string = this.promptBuilder.sanitizeOutput(accum);
       if (cleaned.length > 0) {
@@ -236,29 +251,8 @@ export class TranslationLayer {
     if (res.errorMessage.length > 0) {
       hilog.warn(DOMAIN, TAG, 'translateStreamAsync error: %{public}s', res.errorMessage);
     }
-    let translated: string = this.promptBuilder.sanitizeOutput(res.text);
-    const hasEchoedHeader: boolean =
-      res.text.indexOf('前文参考') >= 0 || res.text.indexOf('待翻译文本') >= 0;
-    const exploded: boolean = translated.length > Math.max(120, cleanSrc.length * 4 + 80);
-    if (usedContext && (translated.length === 0 || hasEchoedHeader || exploded)) {
-      this.promptBuilder.clear();
-      accum = '';
-      const directPrompt: string = this.promptBuilder.buildDirectPrompt(cleanSrc, targetLang);
-      res = await this.backend.translatePrompt(directPrompt, (piece: string): void => {
-        accum += piece;
-        const cleaned: string = this.promptBuilder.sanitizeOutput(accum);
-        if (cleaned.length > 0) {
-          onPartial(cleaned);
-        }
-      });
-      if (res.errorMessage.length > 0) {
-        hilog.warn(DOMAIN, TAG, 'translateStreamAsync fallback error: %{public}s', res.errorMessage);
-      }
-      translated = this.promptBuilder.sanitizeOutput(res.text);
-    }
-    if (translated.length > 0) {
-      this.promptBuilder.recordSourceOnly(cleanSrc);
-    }
+    this.lastEchoedPrompt = this.promptBuilder.hasEchoedPrompt(res.text);
+    const translated: string = this.promptBuilder.sanitizeOutput(res.text);
     const tps: number = res.decodeMs > 0 ? (res.genTokens * 1000.0) / res.decodeMs : 0;
     this.lastStats = {
       prefillMs: res.prefillMs,

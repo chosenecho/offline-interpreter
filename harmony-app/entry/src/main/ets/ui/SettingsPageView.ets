@@ -557,6 +557,38 @@ export struct SettingsPageView {
               }
               .width('100%')
 
+              Row({ space: 12 }) {
+                Column({ space: 2 }) {
+                  Text('离线回放评测')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text(
+                    this.storeRef.replayStatusText.length > 0
+                      ? this.storeRef.replayStatusText
+                      : '回放 files/replay/*.pcm 并导出基线指标'
+                  )
+                    .fontSize(12)
+                    .fontColor($r('sys.color.font_secondary'))
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                Button(this.storeRef.isReplayingBenchmark ? '回放中…' : '运行回放')
+                  .height(32)
+                  .type(ButtonType.Capsule)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Color.White)
+                  .backgroundColor($r('app.color.fluid_blue'))
+                  .enabled(!this.storeRef.isReplayingBenchmark && this.storeRef.enginesReady)
+                  .padding({ left: 14, right: 14 })
+                  .onClick(() => {
+                    this.storeRef.runOfflineReplayBenchmark('all');
+                  })
+              }
+              .width('100%')
+
               Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
 
               Column({ space: 4 }) {
@@ -580,7 +612,12 @@ export struct SettingsPageView {
                 this.buildStatusRow('声音识别', this.storeRef.engineStatus.speakerBackend)
                 this.buildStatusRow('离线翻译', this.storeRef.engineStatus.translatorBackend)
                 this.buildStatusRow('语音播报', this.storeRef.engineStatus.ttsBackend)
-                this.buildStatusRow('温度状态', this.storeRef.thermalTier === 'HOT' ? '偏热（仅显示字幕）' : '正常')
+                this.buildStatusRow(
+                  '温度状态',
+                  this.storeRef.thermalTier === 'HOT'
+                    ? '偏热（仅字幕保护）'
+                    : (this.storeRef.thermalTier === 'WARM' ? '偏温（已自动节能）' : '正常')
+                )
               }
               .width('100%')
               .padding(12)

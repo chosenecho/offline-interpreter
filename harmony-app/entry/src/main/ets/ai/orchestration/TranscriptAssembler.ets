@@ -3,9 +3,11 @@ import {
   SpeakerDecisionResult,
   SpeakerRoleType,
   SubtitleRecord,
+  SubtitleSentenceItem,
 } from '../../model/InterpreterModels';
 import {
   RunStamp,
+  SegmentCause,
   SpeakerRevision,
   Transcript,
   TranslationChunk,
@@ -14,6 +16,9 @@ import {
 
 const HOLD_MAX_CHARS: number = 140;
 const MERGE_MAX_GAP_MS: number = 1200;
+const MAX_MERGE_PREV_CHARS: number = 150;
+const CONTINUATION_START_RE: RegExp =
+  /^(?:[a-z]|(?:Of|And|Or|But|That|Which|Who|Where|When|Because|So|To|For|With|In|On|At|As|Than|From|Into|By|About)\b)/;
 
 interface HeldFragment {
   record: SubtitleRecord;
@@ -44,12 +49,39 @@ export interface CommitTurnParams {
   turnCapturedAtMs: number;
   speakerMs: number;
   pauseTail: boolean;
+  cause?: SegmentCause;
 }
 
 export interface CommitTurnResult {
   flushedHeld: Utterance | null;
   emitted: Utterance | null;
-  contextOnlyText: string | null;
+  subtitlesChanged: boolean;
+}
+
+export interface CommitSentenceParams {
+  cardId: number;
+  isNewCard: boolean;
+  prevCardId: number;
+  role: SpeakerRoleType;
+  speakerId: string | null;
+  lang: string;
+  sentenceText: string;
+  sentenceIdx: number;
+  startSec: number;
+  endSec: number;
+  shouldTranslate: boolean;
+  stamp: RunStamp;
+  targetLang: LanguageOption;
+  capturedAtMs: number;
+  asrMs: number;
+  speakerMs: number;
+  remainingTail: string;
+  isFinalTurnEnd: boolean;
+}
+
+export interface CommitSentenceResult {
+  recordId: number;
+  utterance: Utterance | null;
   subtitlesChanged: boolean;
 }
 
@@ -68,6 +100,7 @@ export class TranscriptAssembler {
   private utteranceCounter: number = 1;
   private lastTurnEndMs: number = 0;
   private lastTurnCapture: number = -1;
+  private lastTurnCause: SegmentCause = 'silence';
   private held: HeldFragment | null = null;
   private lastPartialUiMs: Map<number, number> = new Map<number, number>();
   private utteranceMeta: Map<number, UtteranceMeta> = new Map<number, UtteranceMeta>();
@@ -81,7 +114,9 @@ export class TranscriptAssembler {
     prev: SubtitleRecord | null,
     role: SpeakerRoleType,
     speakerId: string | null,
-    gapMs: number
+    gapMs: number,
+    prevCause: SegmentCause = 'silence',
+    nextText: string = ''
   ): boolean {
     if (prev === null || prev.role !== role || prev.speakerId !== speakerId) {
       return false;
@@ -90,10 +125,19 @@ export class TranscriptAssembler {
       return false;
     }
     const text: string = prev.originalText.trim();
-    if (text.length === 0) {
+    if (text.length === 0 || text.length >= MAX_MERGE_PREV_CHARS) {
       return false;
     }
-    return !TranscriptAssembler.isClosedSentence(text);
+    if (!TranscriptAssembler.isClosedSentence(text)) {
+      return true;
+    }
+    // When a forced maxLength split caused ASR to emit a synthetic trailing period mid-sentence,
+    // still merge if the back-to-back continuation starts with a lowercase or linking word.
+    const nextTrim: string = nextText.trim();
+    if (prevCause === 'maxLength' && gapMs <= 350 && nextTrim.length > 0 && CONTINUATION_START_RE.test(nextTrim)) {
+      return true;
+    }
+    return false;
   }
 
   static joinOriginalText(prevText: string, nextText: string): string {
@@ -129,11 +173,21 @@ export class TranscriptAssembler {
   resetTiming(): void {
     this.lastTurnEndMs = 0;
     this.lastTurnCapture = -1;
+    this.lastTurnCause = 'silence';
   }
 
-  upsertLivePartial(itemId: number, text: string, defaultLang: string, nowMs: number = Date.now()): boolean {
-    const cleanPartial: string = text.trim();
-    if (cleanPartial.length === 0) {
+  upsertLivePartial(
+    itemId: number,
+    text: string,
+    defaultLang: string,
+    nowMs: number = Date.now(),
+    unstableTail: string = '',
+    isStreamingAsr: boolean = false,
+    force: boolean = false
+  ): boolean {
+    const cleanStable: string = text;
+    const cleanUnstable: string = unstableTail;
+    if (cleanStable.trim().length === 0 && cleanUnstable.trim().length === 0) {
       return false;
     }
     const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === itemId);
@@ -142,22 +196,45 @@ export class TranscriptAssembler {
         itemId,
         'OTHER',
         defaultLang,
-        cleanPartial,
+        cleanStable,
         null,
-        true,
+        !isStreamingAsr,
         null,
         null,
         null,
         nowMs
       );
+      rec.unstableTail = cleanUnstable;
+      rec.isStreamingAsr = isStreamingAsr;
       this.subtitles = this.subtitles.concat([rec]);
       this.lastPartialUiMs.set(itemId, nowMs);
       return true;
     }
     const prevUi: number = this.lastPartialUiMs.get(itemId) ?? 0;
-    if (nowMs - prevUi >= 45) {
+    if (force || nowMs - prevUi >= 45 || this.subtitles[existingIdx].isStreamingAsr !== isStreamingAsr) {
       this.lastPartialUiMs.set(itemId, nowMs);
-      this.subtitles[existingIdx].originalText = cleanPartial;
+      this.subtitles[existingIdx].originalText = cleanStable;
+      this.subtitles[existingIdx].unstableTail = cleanUnstable;
+      this.subtitles[existingIdx].isStreamingAsr = isStreamingAsr;
+      this.subtitles[existingIdx].isTranslating = !isStreamingAsr;
+    }
+    return false;
+  }
+
+  upsertLiveTranslationPreview(itemId: number, translatedPreview: string, nowMs: number = Date.now(), force: boolean = false): boolean {
+    const clean: string = translatedPreview.trim();
+    if (clean.length === 0) {
+      return false;
+    }
+    const idx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === itemId);
+    if (idx < 0 || !this.subtitles[idx].isStreamingAsr) {
+      return false;
+    }
+    const prevUi: number = this.lastPartialUiMs.get(itemId) ?? 0;
+    if (force || nowMs - prevUi >= 45 || this.subtitles[idx].translatedText === null) {
+      this.lastPartialUiMs.set(itemId, nowMs);
+      this.subtitles[idx].translatedText = clean;
+      return true;
     }
     return false;
   }
@@ -172,24 +249,274 @@ export class TranscriptAssembler {
     return this.subtitles.length !== prevLen;
   }
 
+  /**
+   * 句级流式模式下更新卡片底部的灰字实时听写尾部（绝不覆写已冻结的 sentences）。
+   */
+  upsertLiveTail(
+    cardId: number,
+    uncommittedText: string,
+    defaultLang: string,
+    nowMs: number = Date.now(),
+    force: boolean = false
+  ): boolean {
+    const cleanTail: string = uncommittedText.trimStart();
+    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === cardId);
+    if (existingIdx < 0) {
+      if (cleanTail.length === 0) {
+        return false;
+      }
+      const rec: SubtitleRecord = new SubtitleRecord(
+        cardId,
+        'OTHER',
+        defaultLang,
+        '',
+        null,
+        false,
+        null,
+        null,
+        null,
+        nowMs
+      );
+      rec.unstableTail = cleanTail;
+      rec.isStreamingAsr = true;
+      this.subtitles = this.subtitles.concat([rec]);
+      this.lastPartialUiMs.set(cardId, nowMs);
+      return true;
+    }
+    const prevUi: number = this.lastPartialUiMs.get(cardId) ?? 0;
+    const rec: SubtitleRecord = this.subtitles[existingIdx];
+    if (force || nowMs - prevUi >= 45 || !rec.isStreamingAsr) {
+      this.lastPartialUiMs.set(cardId, nowMs);
+      rec.unstableTail = cleanTail;
+      rec.isStreamingAsr = true;
+      if (defaultLang.length > 0 && defaultLang !== 'und') {
+        rec.detectedLang = defaultLang;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 将已冻结的单句提交到目标说话人卡片（支持本人不翻译与换人句界开新卡）。
+   */
+  commitSentenceToCard(params: CommitSentenceParams): CommitSentenceResult {
+    const cleanSentence: string = params.sentenceText.trim();
+    if (cleanSentence.length === 0) {
+      return { recordId: params.cardId, utterance: null, subtitlesChanged: false };
+    }
+
+    // 若发生说话人切换，先收口上一张卡的流式灰字尾部
+    if (params.isNewCard && params.prevCardId > 0 && params.prevCardId !== params.cardId) {
+      this.finishLiveCard(params.prevCardId);
+    }
+
+    // 1. 本人发言（SELF）：独立写入“我（不翻译）”，不翻译、不播报、不混入对方卡
+    if (params.role === 'SELF') {
+      const idx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === params.cardId);
+      let selfCard: SubtitleRecord;
+      if (idx >= 0 && this.subtitles[idx].sentences.length === 0 && this.subtitles[idx].role !== 'SELF') {
+        selfCard = this.subtitles[idx];
+        selfCard.role = 'SELF';
+        selfCard.detectedLang = params.lang;
+        selfCard.originalText = cleanSentence;
+        selfCard.unstableTail = '';
+        selfCard.isStreamingAsr = false;
+        selfCard.isTranslating = false;
+        selfCard.speakerId = null;
+      } else {
+        const selfId: number = idx >= 0 ? this.allocateRecordId() : params.cardId;
+        selfCard = new SubtitleRecord(
+          selfId,
+          'SELF',
+          params.lang,
+          cleanSentence,
+          null,
+          false,
+          null,
+          null,
+          null,
+          Date.now()
+        );
+        this.subtitles = this.subtitles.concat([selfCard]);
+      }
+      return { recordId: selfCard.id, utterance: null, subtitlesChanged: true };
+    }
+
+    // 2. 对方发言（OTHER）：追加到 cardId 对应卡片的 sentences 数组
+    let idx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === params.cardId);
+    let card: SubtitleRecord;
+    if (idx < 0) {
+      card = new SubtitleRecord(
+        params.cardId,
+        'OTHER',
+        params.lang,
+        '',
+        null,
+        params.shouldTranslate,
+        params.speakerId,
+        null,
+        null,
+        Date.now()
+      );
+      this.subtitles = this.subtitles.concat([card]);
+    } else {
+      card = this.subtitles[idx];
+      card.role = 'OTHER';
+      if (params.lang.length > 0 && params.lang !== 'und') {
+        card.detectedLang = params.lang;
+      }
+      if (params.speakerId !== null) {
+        card.speakerId = params.speakerId;
+      }
+    }
+
+    let utterance: Utterance | null = null;
+    let utteranceId: number = 0;
+    if (params.shouldTranslate) {
+      utteranceId = this.utteranceCounter++;
+      this.utteranceMeta.set(utteranceId, {
+        basePrevTranslation: '',
+        capturedAtMs: params.capturedAtMs,
+        asrMs: params.asrMs,
+        speakerMs: params.speakerMs,
+      });
+      utterance = {
+        utteranceId: utteranceId,
+        recordId: card.id,
+        sentenceIdx: params.sentenceIdx,
+        stamp: params.stamp,
+        text: cleanSentence,
+        sourceLang: params.lang,
+        targetLang: params.targetLang,
+        capturedAtMs: params.capturedAtMs,
+        asrMs: params.asrMs,
+        speakerMs: params.speakerMs,
+        basePrevTranslation: '',
+      };
+    }
+
+    const sentItem: SubtitleSentenceItem = new SubtitleSentenceItem(
+      params.sentenceIdx,
+      cleanSentence,
+      '',
+      params.shouldTranslate ? 'translating' : 'done',
+      card.speakerId,
+      params.startSec,
+      params.endSec,
+      utteranceId
+    );
+    card.sentences = card.sentences.concat([sentItem]);
+    card.originalText = this.joinSentenceSources(card.sentences);
+    card.unstableTail = params.isFinalTurnEnd ? '' : params.remainingTail.trimStart();
+    card.isStreamingAsr = !params.isFinalTurnEnd;
+    card.isTranslating = this.hasTranslatingSentence(card);
+
+    return {
+      recordId: card.id,
+      utterance: utterance,
+      subtitlesChanged: true,
+    };
+  }
+
+  /**
+   * 轮次结束或切卡时收口实时听写状态；若卡片为空占位则清理，若已有已冻结句子则原地定稿。
+   */
+  finishLiveCard(cardId: number): boolean {
+    this.lastPartialUiMs.delete(cardId);
+    const idx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === cardId);
+    if (idx < 0) {
+      return false;
+    }
+    const card: SubtitleRecord = this.subtitles[idx];
+    if (card.sentences.length === 0 && card.originalText.trim().length === 0) {
+      this.subtitles = this.subtitles.filter((it: SubtitleRecord): boolean => it.id !== cardId);
+      return true;
+    }
+    card.unstableTail = '';
+    card.isStreamingAsr = false;
+    card.isTranslating = card.sentences.length > 0 ? this.hasTranslatingSentence(card) : card.isTranslating;
+    return true;
+  }
+
+  backfillCardSpeaker(cardId: number, speakerId: string): boolean {
+    const idx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === cardId);
+    if (idx < 0) {
+      return false;
+    }
+    const card: SubtitleRecord = this.subtitles[idx];
+    let changed: boolean = false;
+    if (card.speakerId === null) {
+      card.speakerId = speakerId;
+      changed = true;
+    }
+    for (let i = 0; i < card.sentences.length; i++) {
+      if (card.sentences[i].speakerId === null) {
+        card.sentences[i].speakerId = speakerId;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private joinSentenceSources(sentences: SubtitleSentenceItem[]): string {
+    let acc: string = '';
+    for (let i = 0; i < sentences.length; i++) {
+      acc = TranscriptAssembler.joinOriginalText(acc, sentences[i].source);
+    }
+    return acc;
+  }
+
+  private joinSentenceTranslations(sentences: SubtitleSentenceItem[]): string {
+    const parts: string[] = [];
+    for (let i = 0; i < sentences.length; i++) {
+      const t: string = sentences[i].translation.trim();
+      if (t.length > 0) {
+        parts.push(t);
+      }
+    }
+    if (parts.length === 0) {
+      return '';
+    }
+    let acc: string = parts[0];
+    for (let i = 1; i < parts.length; i++) {
+      acc = TranscriptAssembler.joinOriginalText(acc, parts[i]);
+    }
+    return acc;
+  }
+
+  private hasTranslatingSentence(card: SubtitleRecord): boolean {
+    for (let i = 0; i < card.sentences.length; i++) {
+      if (card.sentences[i].state === 'translating') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   commitTurn(params: CommitTurnParams): CommitTurnResult {
     this.lastPartialUiMs.delete(params.itemId);
     const gapFromPrevMs: number =
       this.lastTurnCapture === params.stamp.capture && this.lastTurnEndMs > 0
         ? Math.max(0, (params.turnCapturedAtMs - params.turnDurMs) - this.lastTurnEndMs)
         : 99999;
+    const prevCause: SegmentCause = this.lastTurnCause;
     this.lastTurnEndMs = params.turnCapturedAtMs;
     this.lastTurnCapture = params.stamp.capture;
+    this.lastTurnCause = params.cause !== undefined ? params.cause : 'silence';
 
     const prevRecord: SubtitleRecord | null = this.findPreviousCommittedRecord(params.itemId);
-    const mergeIntoPrev: boolean = TranscriptAssembler.shouldMergeWithPrevious(
+    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === params.itemId);
+    const existingLive: SubtitleRecord | null = existingIdx >= 0 ? this.subtitles[existingIdx] : null;
+    // Never delete an already-rendered live streaming card and yank its text up into the previous card!
+    const mergeIntoPrev: boolean = existingLive === null && TranscriptAssembler.shouldMergeWithPrevious(
       prevRecord,
       params.decision.role,
       params.speakerId,
-      gapFromPrevMs
+      gapFromPrevMs,
+      prevCause,
+      params.transcript.text
     );
-    const existingIdx: number = this.subtitles.findIndex((it: SubtitleRecord): boolean => it.id === params.itemId);
-    const existingLive: SubtitleRecord | null = existingIdx >= 0 ? this.subtitles[existingIdx] : null;
 
     // 1. 若当前正在暂存同一说话人的未完结片段且可续接（且仍需翻译），则吸收到暂存句里
     if (
@@ -228,7 +555,6 @@ export class TranscriptAssembler {
         return {
           flushedHeld: null,
           emitted: flushedNow,
-          contextOnlyText: null,
           subtitlesChanged: true,
         };
       }
@@ -236,7 +562,6 @@ export class TranscriptAssembler {
       return {
         flushedHeld: null,
         emitted: null,
-        contextOnlyText: null,
         subtitlesChanged: true,
       };
     }
@@ -258,6 +583,8 @@ export class TranscriptAssembler {
       existingLive.role = params.decision.role;
       existingLive.detectedLang = params.transcript.lang;
       existingLive.originalText = params.transcript.text;
+      existingLive.unstableTail = '';
+      existingLive.isStreamingAsr = false;
       existingLive.isTranslating = params.decision.shouldTranslate;
       existingLive.speakerId = params.speakerId;
       activeRecord = existingLive;
@@ -281,16 +608,16 @@ export class TranscriptAssembler {
       return {
         flushedHeld: flushedHeld,
         emitted: null,
-        contextOnlyText: params.transcript.text,
         subtitlesChanged: true,
       };
     }
 
-    // 3. 新建且未闭合的短片段进入短暂聚合窗口；已有续接译文或已闭合或 Pause 尾音则立即翻译
+    // 3. 新建且未闭合的短片段进入短暂聚合窗口；已有续接译文、已闭合、maxLength 或 Pause 尾音则立即翻译
     const canHold: boolean =
       basePrevTranslation.length === 0 &&
       !mergeIntoPrev &&
       !params.pauseTail &&
+      params.cause !== 'maxLength' &&
       this.holdDelayMs > 0 &&
       !TranscriptAssembler.isClosedSentence(activeRecord.originalText) &&
       activeRecord.originalText.length < HOLD_MAX_CHARS;
@@ -311,7 +638,6 @@ export class TranscriptAssembler {
       return {
         flushedHeld: flushedHeld,
         emitted: null,
-        contextOnlyText: null,
         subtitlesChanged: true,
       };
     }
@@ -330,7 +656,6 @@ export class TranscriptAssembler {
     return {
       flushedHeld: flushedHeld,
       emitted: utterance,
-      contextOnlyText: null,
       subtitlesChanged: true,
     };
   }
@@ -362,6 +687,46 @@ export class TranscriptAssembler {
     }
     const record: SubtitleRecord = this.subtitles[idx];
     const meta = this.utteranceMeta.get(chunk.utteranceId);
+
+    // 句级翻译流：定向更新对应 SubtitleSentenceItem 并同步整卡拼接译文
+    if (chunk.sentenceIdx !== undefined && record.sentences.length > 0) {
+      const targetSent: SubtitleSentenceItem | undefined = record.sentences.find(
+        (s: SubtitleSentenceItem): boolean => s.utteranceId === chunk.utteranceId || s.idx === chunk.sentenceIdx
+      );
+      if (targetSent !== undefined) {
+        if (!chunk.final) {
+          const prevUi: number = this.lastPartialUiMs.get(chunk.utteranceId) ?? 0;
+          if (nowMs - prevUi >= 40) {
+            this.lastPartialUiMs.set(chunk.utteranceId, nowMs);
+            targetSent.translation = chunk.text;
+            record.translatedText = this.joinSentenceTranslations(record.sentences);
+          }
+          return false;
+        }
+        this.lastPartialUiMs.delete(chunk.utteranceId);
+        this.utteranceMeta.delete(chunk.utteranceId);
+        targetSent.translation = chunk.text;
+        targetSent.state = 'done';
+        const mergedTrans: string = this.joinSentenceTranslations(record.sentences);
+        record.translatedText = mergedTrans.length > 0 ? mergedTrans : null;
+        record.isTranslating = this.hasTranslatingSentence(record);
+        const capturedAtMs: number = meta !== undefined ? meta.capturedAtMs : record.timestampMs;
+        const asrMs: number = meta !== undefined ? meta.asrMs : 0;
+        const speakerMs: number = meta !== undefined ? meta.speakerMs : 0;
+        const totalSubtitleMs: number = Math.max(0, nowMs - capturedAtMs);
+        record.latencyMs = totalSubtitleMs;
+        record.stageLatency = {
+          asrMs: asrMs,
+          speakerMs: speakerMs,
+          translateMs: chunk.translateMs !== undefined ? chunk.translateMs : 0,
+          translateTokensPerSec: chunk.stats !== undefined && chunk.stats !== null ? chunk.stats.tokensPerSec : null,
+          totalSubtitleMs: totalSubtitleMs,
+          totalAudioTtfaMs: null,
+        };
+        return true;
+      }
+    }
+
     const basePrev: string = meta !== undefined ? meta.basePrevTranslation : '';
     const fullTranslation: string = basePrev.length > 0 ? `${basePrev} ${chunk.text}` : chunk.text;
 
@@ -400,7 +765,18 @@ export class TranscriptAssembler {
     if (idx < 0) {
       return false;
     }
-    this.subtitles[idx].isTranslating = false;
+    const record: SubtitleRecord = this.subtitles[idx];
+    if (utterance.sentenceIdx !== undefined && record.sentences.length > 0) {
+      const targetSent: SubtitleSentenceItem | undefined = record.sentences.find(
+        (s: SubtitleSentenceItem): boolean => s.utteranceId === utterance.utteranceId || s.idx === utterance.sentenceIdx
+      );
+      if (targetSent !== undefined) {
+        targetSent.state = 'failed';
+      }
+      record.isTranslating = this.hasTranslatingSentence(record);
+      return true;
+    }
+    record.isTranslating = false;
     return true;
   }
 
@@ -414,6 +790,11 @@ export class TranscriptAssembler {
       for (let i = 0; i < this.subtitles.length; i++) {
         if (this.subtitles[i].speakerId === ev.fromId) {
           this.subtitles[i].speakerId = ev.intoId;
+          for (let j = 0; j < this.subtitles[i].sentences.length; j++) {
+            if (this.subtitles[i].sentences[j].speakerId === ev.fromId) {
+              this.subtitles[i].sentences[j].speakerId = ev.intoId;
+            }
+          }
           changed = true;
         }
       }
@@ -456,7 +837,7 @@ export class TranscriptAssembler {
 
   private findPreviousCommittedRecord(excludeId: number): SubtitleRecord | null {
     for (let i = this.subtitles.length - 1; i >= 0; i--) {
-      if (this.subtitles[i].id !== excludeId) {
+      if (this.subtitles[i].id !== excludeId && !this.subtitles[i].isStreamingAsr) {
         return this.subtitles[i];
       }
     }

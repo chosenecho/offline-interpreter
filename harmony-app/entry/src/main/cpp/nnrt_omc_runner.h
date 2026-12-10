@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -30,36 +31,15 @@ public:
     NnrtOmcRunner(const NnrtOmcRunner&) = delete;
     NnrtOmcRunner& operator=(const NnrtOmcRunner&) = delete;
 
-    static DeviceReport probe_hiai_device() {
-        DeviceReport rep;
-        const auto& fns = api();
-        if (!fns.ready) return rep;
+    static std::mutex& nnrt_global_mutex() {
+        // neural_network_core.h: "Currently, the APIs of Neural Network Core do not support multi-thread calling."
+        static std::mutex mu;
+        return mu;
+    }
 
-        const size_t* ids = nullptr;
-        uint32_t count = 0;
-        if (fns.get_all_devices(&ids, &count) != OH_NN_SUCCESS || !ids || count == 0) {
-            return rep;
-        }
-        // Prefer HIAI_F (Huawei Kirin Da Vinci NPU) or first OH_NN_ACCELERATOR
-        for (uint32_t i = 0; i < count; ++i) {
-            const char* name = nullptr;
-            OH_NN_DeviceType dt = OH_NN_OTHERS;
-            (void)fns.get_device_name(ids[i], &name);
-            (void)fns.get_device_type(ids[i], &dt);
-            const std::string sname = name ? name : "";
-            if (sname.find("HIAI_F") != std::string::npos) {
-                rep.available = true;
-                rep.device_id = ids[i];
-                rep.device_name = sname;
-                return rep;
-            }
-            if (!rep.available && dt == OH_NN_ACCELERATOR) {
-                rep.available = true;
-                rep.device_id = ids[i];
-                rep.device_name = sname.empty() ? "Kirin-NNRt-NPU" : sname;
-            }
-        }
-        return rep;
+    static DeviceReport probe_hiai_device() {
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
+        return probe_hiai_device_locked();
     }
 
     bool init_omc(
@@ -69,13 +49,14 @@ public:
         bool enable_dynamic_shape,
         std::string& err
     ) {
-        release();
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
+        release_locked();
         const auto& fns = api();
         if (!fns.ready) {
             err = "libneural_network_core.so unavailable";
             return false;
         }
-        DeviceReport dev = probe_hiai_device();
+        DeviceReport dev = probe_hiai_device_locked();
         if (!dev.available) {
             err = "No Kirin HIAI_F / NNRt accelerator device available";
             return false;
@@ -133,9 +114,44 @@ public:
         (void)fns.get_input_count(executor_, &input_count_);
         (void)fns.get_output_count(executor_, &output_count_);
         if (input_count_ == 0 || output_count_ == 0) {
-            release();
+            release_locked();
             err = "OMC executor has 0 inputs or outputs";
             return false;
+        }
+
+        // Pre-allocate persistent zero-copy shared memory tensors for static-shape OMC models
+        // to eliminate per-call ION/DMA allocation overhead on Kirin Da Vinci NPU.
+        if (!enable_dynamic_shape) {
+            static_inputs_.resize(input_count_, nullptr);
+            static_outputs_.resize(output_count_, nullptr);
+            bool prealloc_ok = true;
+            for (size_t i = 0; i < input_count_ && prealloc_ok; ++i) {
+                NN_TensorDesc* desc = fns.create_in_desc(executor_, i);
+                if (!desc) {
+                    prealloc_ok = false;
+                    break;
+                }
+                static_inputs_[i] = fns.create_tensor(device_id_, desc);
+                fns.destroy_tensor_desc(&desc);
+                if (!static_inputs_[i]) {
+                    prealloc_ok = false;
+                }
+            }
+            for (size_t i = 0; i < output_count_ && prealloc_ok; ++i) {
+                NN_TensorDesc* desc = fns.create_out_desc(executor_, i);
+                if (!desc) {
+                    prealloc_ok = false;
+                    break;
+                }
+                static_outputs_[i] = fns.create_tensor(device_id_, desc);
+                fns.destroy_tensor_desc(&desc);
+                if (!static_outputs_[i]) {
+                    prealloc_ok = false;
+                }
+            }
+            if (!prealloc_ok) {
+                release_static_tensors_locked();
+            }
         }
         return true;
     }
@@ -223,15 +239,154 @@ public:
         return true;
     }
 
+    // Static 2.0s Qwen3-ASR AudioEncoder on Kirin 9030 NPU:
+    //   Inputs:  mel [1, 128, 200] fp32 + attn_mask [1, 1, 1, 26] fp32
+    //   Output:  audio_embd [1, 26, 1024] fp32 (caller receives first valid_tokens rows)
+    bool run_qwen3_encoder_2s(
+        const float* mel_128x200,
+        const float* attn_mask_26,
+        int valid_tokens,
+        std::vector<float>& out_embd,
+        std::string& err
+    ) const {
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
+        const auto& fns = api();
+        if (!executor_ || !fns.ready || !mel_128x200 || !attn_mask_26 || valid_tokens <= 0 || valid_tokens > 26) {
+            err = "NNRt OMC Qwen3-ASR 2s encoder not ready or invalid valid_tokens";
+            return false;
+        }
+        constexpr size_t kMelBytes = 128u * 200u * sizeof(float);
+        constexpr size_t kMaskBytes = 26u * sizeof(float);
+        constexpr size_t kOutDim = 1024u;
+        constexpr size_t kOutBytes = 26u * kOutDim * sizeof(float);
+
+        if (static_inputs_.size() >= 2 && static_outputs_.size() >= 1 &&
+            static_inputs_[0] && static_inputs_[1] && static_outputs_[0]) {
+            size_t sz0 = 0;
+            size_t sz1 = 0;
+            (void)fns.tensor_get_size(static_inputs_[0], &sz0);
+            (void)fns.tensor_get_size(static_inputs_[1], &sz1);
+            // Auto-match input order by tensor byte size so OMG input reordering can never corrupt buffers
+            const size_t mel_idx = (sz0 >= kMelBytes) ? 0u : ((sz1 >= kMelBytes) ? 1u : 0u);
+            const size_t mask_idx = 1u - mel_idx;
+            const size_t mel_sz = (mel_idx == 0u) ? sz0 : sz1;
+            const size_t mask_sz = (mask_idx == 0u) ? sz0 : sz1;
+            void* mel_buf = fns.tensor_get_data(static_inputs_[mel_idx]);
+            void* mask_buf = fns.tensor_get_data(static_inputs_[mask_idx]);
+            if (!mel_buf || !mask_buf || mel_sz < kMelBytes || mask_sz < kMaskBytes) {
+                err = "Qwen3-ASR OMC input tensor buffer/size mismatch (sz0=" +
+                      std::to_string(sz0) + ", sz1=" + std::to_string(sz1) + ")";
+                return false;
+            }
+            std::memcpy(mel_buf, mel_128x200, kMelBytes);
+            std::memcpy(mask_buf, attn_mask_26, kMaskBytes);
+
+            NN_Tensor* ins[2] = {static_inputs_[0], static_inputs_[1]};
+            NN_Tensor* outs[1] = {static_outputs_[0]};
+            const OH_NN_ReturnCode rc = fns.run_sync(executor_, ins, 2, outs, 1);
+            if (rc != OH_NN_SUCCESS) {
+                err = "OH_NNExecutor_RunSync(Qwen3-ASR-2s) failed (rc=" + std::to_string(rc) + ")";
+                return false;
+            }
+            const float* out_buf = static_cast<const float*>(fns.tensor_get_data(static_outputs_[0]));
+            size_t out_bytes = 0;
+            (void)fns.tensor_get_size(static_outputs_[0], &out_bytes);
+            if (!out_buf || out_bytes < kOutBytes) {
+                err = "Unexpected Qwen3-ASR OMC output size (" + std::to_string(out_bytes) + ")";
+                return false;
+            }
+            out_embd.assign(out_buf, out_buf + static_cast<size_t>(valid_tokens) * kOutDim);
+            return true;
+        }
+
+        // Fallback per-call tensor allocation if persistent pre-allocation was unavailable
+        if (input_count_ < 2 || output_count_ < 1) {
+            err = "Qwen3-ASR OMC expects 2 inputs and 1 output";
+            return false;
+        }
+        NN_TensorDesc* in0_d = fns.create_in_desc(executor_, 0);
+        NN_TensorDesc* in1_d = fns.create_in_desc(executor_, 1);
+        NN_TensorDesc* out0_d = fns.create_out_desc(executor_, 0);
+        NN_Tensor* in0_t = in0_d ? fns.create_tensor(device_id_, in0_d) : nullptr;
+        NN_Tensor* in1_t = in1_d ? fns.create_tensor(device_id_, in1_d) : nullptr;
+        NN_Tensor* out0_t = out0_d ? fns.create_tensor(device_id_, out0_d) : nullptr;
+        auto cleanup = [&]() {
+            if (in0_t) fns.destroy_tensor(&in0_t);
+            if (in1_t) fns.destroy_tensor(&in1_t);
+            if (out0_t) fns.destroy_tensor(&out0_t);
+            if (in0_d) fns.destroy_tensor_desc(&in0_d);
+            if (in1_d) fns.destroy_tensor_desc(&in1_d);
+            if (out0_d) fns.destroy_tensor_desc(&out0_d);
+        };
+        if (!in0_t || !in1_t || !out0_t) {
+            cleanup();
+            err = "Qwen3-ASR OMC OH_NNTensor_Create failed";
+            return false;
+        }
+        size_t sz0 = 0;
+        size_t sz1 = 0;
+        (void)fns.tensor_get_size(in0_t, &sz0);
+        (void)fns.tensor_get_size(in1_t, &sz1);
+        NN_Tensor* mel_t = (sz0 >= kMelBytes) ? in0_t : in1_t;
+        NN_Tensor* mask_t = (mel_t == in0_t) ? in1_t : in0_t;
+        std::memcpy(fns.tensor_get_data(mel_t), mel_128x200, kMelBytes);
+        std::memcpy(fns.tensor_get_data(mask_t), attn_mask_26, kMaskBytes);
+        NN_Tensor* ins[2] = {in0_t, in1_t};
+        NN_Tensor* outs[1] = {out0_t};
+        const OH_NN_ReturnCode rc = fns.run_sync(executor_, ins, 2, outs, 1);
+        if (rc != OH_NN_SUCCESS) {
+            cleanup();
+            err = "OH_NNExecutor_RunSync(Qwen3-ASR-2s fallback) failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+        const float* out_buf = static_cast<const float*>(fns.tensor_get_data(out0_t));
+        size_t out_bytes = 0;
+        (void)fns.tensor_get_size(out0_t, &out_bytes);
+        if (!out_buf || out_bytes < kOutBytes) {
+            cleanup();
+            err = "Unexpected Qwen3-ASR OMC fallback output size";
+            return false;
+        }
+        out_embd.assign(out_buf, out_buf + static_cast<size_t>(valid_tokens) * kOutDim);
+        cleanup();
+        return true;
+    }
+
     bool run_campp_fixed3s(
         const float* fbank_298x80,
         std::vector<float>& out_embd,
         std::string& err
     ) const {
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
         const auto& fns = api();
         if (!executor_ || !fns.ready || !fbank_298x80) {
             err = "NNRt OMC CAM++ not ready";
             return false;
+        }
+        constexpr size_t kInBytes = static_cast<size_t>(298) * 80 * sizeof(float);
+        if (!static_inputs_.empty() && !static_outputs_.empty() && static_inputs_[0] && static_outputs_[0]) {
+            void* in_buf = fns.tensor_get_data(static_inputs_[0]);
+            size_t in_bytes = 0;
+            (void)fns.tensor_get_size(static_inputs_[0], &in_bytes);
+            if (in_buf && in_bytes >= kInBytes) {
+                std::memcpy(in_buf, fbank_298x80, kInBytes);
+                NN_Tensor* ins[1] = {static_inputs_[0]};
+                NN_Tensor* outs[1] = {static_outputs_[0]};
+                const OH_NN_ReturnCode rc = fns.run_sync(executor_, ins, 1, outs, 1);
+                if (rc != OH_NN_SUCCESS) {
+                    err = "OH_NNExecutor_RunSync(CAM++) failed (rc=" + std::to_string(rc) + ")";
+                    return false;
+                }
+                const float* out_buf = static_cast<const float*>(fns.tensor_get_data(static_outputs_[0]));
+                size_t out_bytes = 0;
+                (void)fns.tensor_get_size(static_outputs_[0], &out_bytes);
+                if (!out_buf || out_bytes < 64 * sizeof(float)) {
+                    err = "Empty CAM++ OMC output";
+                    return false;
+                }
+                out_embd.assign(out_buf, out_buf + (out_bytes / sizeof(float)));
+                return true;
+            }
         }
         NN_TensorDesc* in_desc = fns.create_in_desc(executor_, 0);
         NN_TensorDesc* out_desc = fns.create_out_desc(executor_, 0);
@@ -256,7 +411,7 @@ public:
         }
 
         void* in_buf = fns.tensor_get_data(in_t);
-        std::memcpy(in_buf, fbank_298x80, static_cast<size_t>(298) * 80 * sizeof(float));
+        std::memcpy(in_buf, fbank_298x80, kInBytes);
 
         NN_Tensor* ins[1] = {in_t};
         NN_Tensor* outs[1] = {out_t};
@@ -283,6 +438,65 @@ public:
     }
 
     void release() {
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
+        release_locked();
+    }
+
+private:
+    static DeviceReport probe_hiai_device_locked() {
+        DeviceReport rep;
+        const auto& fns = api();
+        if (!fns.ready) return rep;
+
+        const size_t* ids = nullptr;
+        uint32_t count = 0;
+        if (fns.get_all_devices(&ids, &count) != OH_NN_SUCCESS || !ids || count == 0) {
+            return rep;
+        }
+        // Prefer HIAI_F (Huawei Kirin Da Vinci NPU) or first OH_NN_ACCELERATOR
+        for (uint32_t i = 0; i < count; ++i) {
+            const char* name = nullptr;
+            OH_NN_DeviceType dt = OH_NN_OTHERS;
+            (void)fns.get_device_name(ids[i], &name);
+            (void)fns.get_device_type(ids[i], &dt);
+            const std::string sname = name ? name : "";
+            if (sname.find("HIAI_F") != std::string::npos) {
+                rep.available = true;
+                rep.device_id = ids[i];
+                rep.device_name = sname;
+                return rep;
+            }
+            if (!rep.available && dt == OH_NN_ACCELERATOR) {
+                rep.available = true;
+                rep.device_id = ids[i];
+                rep.device_name = sname.empty() ? "Kirin-NNRt-NPU" : sname;
+            }
+        }
+        return rep;
+    }
+
+    void release_static_tensors_locked() {
+        const auto& fns = api();
+        if (fns.destroy_tensor) {
+            for (auto*& t : static_inputs_) {
+                if (t) {
+                    fns.destroy_tensor(&t);
+                    t = nullptr;
+                }
+            }
+            for (auto*& t : static_outputs_) {
+                if (t) {
+                    fns.destroy_tensor(&t);
+                    t = nullptr;
+                }
+            }
+        }
+        static_inputs_.clear();
+        static_outputs_.clear();
+    }
+
+    void release_locked() {
+        release_static_tensors_locked();
         const auto& fns = api();
         if (executor_ && fns.destroy_exec) {
             fns.destroy_exec(&executor_);
@@ -291,8 +505,6 @@ public:
         input_count_ = 0;
         output_count_ = 0;
     }
-
-private:
     struct NnrtApiTable {
         bool ready = false;
         void* core_lib = nullptr;
@@ -392,6 +604,8 @@ private:
     OH_NNExecutor* executor_ = nullptr;
     size_t input_count_ = 0;
     size_t output_count_ = 0;
+    std::vector<NN_Tensor*> static_inputs_;
+    std::vector<NN_Tensor*> static_outputs_;
 };
 
 }  // namespace offline_ai

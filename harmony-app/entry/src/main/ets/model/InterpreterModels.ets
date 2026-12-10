@@ -211,9 +211,9 @@ export interface VadSegmentationConfig {
 }
 
 export const VAD_SEGMENTATION_PRESETS: VadSegmentationConfig[] = [
-  { id: 'FAST', label: '较快', detail: '0.45s 停顿', threshold: 0.42, minSpeechSec: 0.30, minSilenceSec: 0.45, maxSpeechSec: 10.0 },
-  { id: 'BALANCED', label: '标准整句', detail: '0.65s 停顿', threshold: 0.40, minSpeechSec: 0.35, minSilenceSec: 0.65, maxSpeechSec: 10.0 },
-  { id: 'LONG', label: '长句连贯', detail: '1.00s 停顿', threshold: 0.38, minSpeechSec: 0.45, minSilenceSec: 1.00, maxSpeechSec: 10.0 },
+  { id: 'FAST', label: '较快', detail: '0.65s 停顿', threshold: 0.42, minSpeechSec: 0.30, minSilenceSec: 0.65, maxSpeechSec: 28.0 },
+  { id: 'BALANCED', label: '标准整句', detail: '1.15s 停顿', threshold: 0.40, minSpeechSec: 0.35, minSilenceSec: 1.15, maxSpeechSec: 28.0 },
+  { id: 'LONG', label: '长句连贯', detail: '1.60s 停顿', threshold: 0.38, minSpeechSec: 0.45, minSilenceSec: 1.60, maxSpeechSec: 28.0 },
 ];
 
 export function findVadSegmentationConfig(id: string): VadSegmentationConfig {
@@ -225,7 +225,7 @@ export function findVadSegmentationConfig(id: string): VadSegmentationConfig {
   return VAD_SEGMENTATION_PRESETS[1];
 }
 
-export type ThermalTier = 'NORMAL' | 'HOT';
+export type ThermalTier = 'NORMAL' | 'WARM' | 'HOT';
 
 export interface LocalTurnSegmentItem {
   samples: Float32Array;
@@ -293,17 +293,54 @@ export function getSpeakerDisplayName(profile: SessionSpeakerItem): string {
   return profile.defaultLabel;
 }
 
+export type SentenceTranslateState = 'translating' | 'done' | 'failed';
+
+@ObservedV2
+export class SubtitleSentenceItem {
+  public idx: number;
+  public utteranceId: number;
+  @Trace public source: string;
+  @Trace public translation: string;
+  @Trace public state: SentenceTranslateState;
+  @Trace public speakerId: string | null;
+  public startSec: number;
+  public endSec: number;
+
+  constructor(
+    idx: number,
+    source: string,
+    translation: string = '',
+    state: SentenceTranslateState = 'translating',
+    speakerId: string | null = null,
+    startSec: number = 0,
+    endSec: number = 0,
+    utteranceId: number = 0
+  ) {
+    this.idx = idx;
+    this.utteranceId = utteranceId;
+    this.source = source;
+    this.translation = translation;
+    this.state = state;
+    this.speakerId = speakerId;
+    this.startSec = startSec;
+    this.endSec = endSec;
+  }
+}
+
 @ObservedV2
 export class SubtitleRecord {
   public id: number;
   @Trace public role: SpeakerRoleType;
   @Trace public detectedLang: string;
   @Trace public originalText: string;
+  @Trace public unstableTail: string = '';
+  @Trace public isStreamingAsr: boolean = false;
   @Trace public translatedText: string | null;
   @Trace public isTranslating: boolean;
   @Trace public speakerId: string | null;
   @Trace public latencyMs: number | null;
   @Trace public stageLatency: StageLatencyInfo | null;
+  @Trace public sentences: SubtitleSentenceItem[] = [];
   public timestampMs: number;
 
   constructor(
@@ -348,7 +385,7 @@ export interface EngineStatusSummary {
 export type OfflineModelKind =
   | 'SILERO_VAD'
   | 'SPEAKER_SEGMENTATION'
-  | 'FUN_ASR_MLT_NANO'
+  | 'QWEN3_ASR_0_6B'
   | 'CAMPP_SPEAKER'
   | 'HY_MT3_TRANSLATOR'
   | 'SUPERTONIC_MULTILINGUAL_TTS';
@@ -400,6 +437,15 @@ export interface SessionGroupSection {
   items: InterpretationSessionMeta[];
 }
 
+export interface StoredSubtitleSentenceItem {
+  idx: number;
+  source: string;
+  translation: string;
+  speakerId: string | null;
+  startSec: number;
+  endSec: number;
+}
+
 export interface StoredSubtitleItem {
   id: number;
   role: SpeakerRoleType;
@@ -408,6 +454,7 @@ export interface StoredSubtitleItem {
   translatedText: string | null;
   speakerId: string | null;
   timestampMs: number;
+  sentences?: StoredSubtitleSentenceItem[];
 }
 
 export interface StoredSessionPayload {

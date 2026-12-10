@@ -13,12 +13,24 @@ import { SegmentCause } from '../../contracts/PipelineTypes';
 const DOMAIN: number = 0x3211;
 const TAG: string = 'VadWatchdog';
 const SAMPLE_RATE: number = 16000;
-const MAX_RING_SAMPLES: number = 160000;  // 10.0 s @ 16 kHz
+const MAX_RING_SAMPLES: number = 160000;       // 10.0 s @ 16 kHz (legacy neural window)
+const MAX_ENDPOINT_SAMPLES: number = 448000;   // 28.0 s @ 16 kHz (invisible safety fuse below Qwen3-ASR 30s ceiling)
 
 export interface WatchdogTickResult {
   flushAudio: Float32Array | null;
   probeAudio: Float32Array | null;
   flushCause?: SegmentCause;
+}
+
+export interface EndpointTickResult {
+  started: boolean;
+  preRollAudio: Float32Array | null;
+  liveFrame: Float32Array | null;
+  probeAudio?: Float32Array | null;
+  ended: boolean;
+  endAudio: Float32Array | null;
+  endCause?: SegmentCause;
+  remainderStart: Float32Array | null;
 }
 
 export interface FallbackVadSegment {
@@ -175,6 +187,7 @@ export class VadWatchdog {
       this.silenceSamples += frame.length;
     }
     this.sinceLastProbeSamples += frame.length;
+    this.sinceLastProbeSamples += frame.length;
 
     if (this.silenceSamples >= minSilenceSamples) {
       const audio: Float32Array = this.flattenRing();
@@ -212,6 +225,128 @@ export class VadWatchdog {
     }
 
     return { flushAudio: null, probeAudio: null };
+  }
+
+  /**
+   * P2 句内流式端点状态机（Silero-VAD v5 + 28s 安全阀 + 可选句中轻量 CAM++ 换人探针）：
+   * - 句首触发 started + preRollAudio（300ms）；
+   * - 句中每帧透出 liveFrame 供 StreamingAsrLayer 按 hop 增量解码，达 4.5s+ 每 2.0s 触发轻量探针；
+   * - 静音或达 28s 安全阀停顿谷底时触发 ended + 完整 endAudio，若有谷底余段同步返回 remainderStart。
+   */
+  acceptEndpointFrame(frame: Float32Array, allowProbe: boolean = false): EndpointTickResult {
+    this.acceptedSamples += frame.length;
+    const isVoice: boolean = this.detectFrameSpeech(frame);
+    const minSpeechSamples: number = Math.round(this.preset.minSpeechSec * SAMPLE_RATE);
+    const minSilenceSamples: number = Math.round(this.preset.minSilenceSec * SAMPLE_RATE);
+    const probeStartSamples: number = Math.round(4.5 * SAMPLE_RATE);
+    const probeStepSamples: number = Math.round(2.0 * SAMPLE_RATE);
+
+    if (!this.inSpeech) {
+      this.pushPreRoll(frame);
+      if (!isVoice) {
+        return {
+          started: false,
+          preRollAudio: null,
+          liveFrame: null,
+          ended: false,
+          endAudio: null,
+          remainderStart: null,
+        };
+      }
+      this.inSpeech = true;
+      this.silenceSamples = 0;
+      this.sinceLastProbeSamples = 0;
+      for (let i = 0; i < this.preRollChunks.length; i++) {
+        this.pushRing(this.preRollChunks[i]);
+      }
+      this.preRollChunks = [];
+      this.preRollSamples = 0;
+      const preRoll: Float32Array = this.flattenRing();
+      return {
+        started: true,
+        preRollAudio: preRoll,
+        liveFrame: null,
+        ended: false,
+        endAudio: null,
+        remainderStart: null,
+      };
+    }
+
+    this.pushRing(frame);
+    if (isVoice) {
+      this.silenceSamples = 0;
+    } else {
+      this.silenceSamples += frame.length;
+    }
+    this.sinceLastProbeSamples += frame.length;
+
+    if (this.silenceSamples >= minSilenceSamples) {
+      const audio: Float32Array = this.flattenRing();
+      this.clearRing();
+      return {
+        started: false,
+        preRollAudio: null,
+        liveFrame: audio.length >= minSpeechSamples ? frame : null,
+        ended: true,
+        endAudio: audio.length >= minSpeechSamples ? audio : null,
+        endCause: 'silence',
+        remainderStart: null,
+      };
+    }
+
+    if (this.ringSamples >= MAX_ENDPOINT_SAMPLES) {
+      const full: Float32Array = this.flattenRing();
+      const cutPos: number = this.findTrailingPauseValley(full, minSpeechSamples);
+      if (cutPos > 0 && cutPos < full.length) {
+        const flushAudio: Float32Array = full.slice(0, cutPos);
+        const remain: Float32Array = full.slice(cutPos);
+        this.windowGeneration++;
+        this.ringChunks = [remain];
+        this.ringSamples = remain.length;
+        this.inSpeech = true;
+        this.silenceSamples = 0;
+        this.sinceLastProbeSamples = 0;
+        return {
+          started: false,
+          preRollAudio: null,
+          liveFrame: null,
+          ended: true,
+          endAudio: flushAudio,
+          endCause: 'maxLength',
+          remainderStart: remain,
+        };
+      }
+      this.clearRing();
+      return {
+        started: false,
+        preRollAudio: null,
+        liveFrame: frame,
+        ended: true,
+        endAudio: full.length >= minSpeechSamples ? full : null,
+        endCause: 'maxLength',
+        remainderStart: null,
+      };
+    }
+
+    let probeAudio: Float32Array | null = null;
+    if (allowProbe && this.ringSamples >= probeStartSamples && this.sinceLastProbeSamples >= probeStepSamples) {
+      this.sinceLastProbeSamples = 0;
+      probeAudio = this.flattenRing();
+    }
+
+    return {
+      started: false,
+      preRollAudio: null,
+      liveFrame: frame,
+      probeAudio: probeAudio,
+      ended: false,
+      endAudio: null,
+      remainderStart: null,
+    };
+  }
+
+  peekRingCopy(): Float32Array {
+    return this.flattenRing();
   }
 
   consumePrefix(cutSample: number): void {
@@ -276,8 +411,8 @@ export class VadWatchdog {
   }
 
   private findTrailingPauseValley(full: Float32Array, minSpeechSamples: number): number {
-    const minKeep: number = Math.max(minSpeechSamples, Math.round(6.5 * SAMPLE_RATE));
-    const searchStart: number = Math.max(minKeep, full.length - Math.round(2.5 * SAMPLE_RATE));
+    const minKeep: number = Math.max(minSpeechSamples, Math.round(full.length * 0.72));
+    const searchStart: number = Math.max(minKeep, full.length - Math.round(2.8 * SAMPLE_RATE));
     const winSamples: number = 2560; // 160ms @ 16kHz
     const hopSamples: number = 320;  // 20ms @ 16kHz
     if (searchStart + winSamples >= full.length) {
@@ -349,7 +484,7 @@ export class VadWatchdog {
     copy.set(frame);
     this.preRollChunks.push(copy);
     this.preRollSamples += copy.length;
-    const maxPreRoll: number = 3200;  // 200 ms pre-roll
+    const maxPreRoll: number = 4800;  // 300 ms pre-roll
     while (this.preRollSamples > maxPreRoll && this.preRollChunks.length > 1) {
       const removed: Float32Array | undefined = this.preRollChunks.shift();
       if (removed !== undefined) {

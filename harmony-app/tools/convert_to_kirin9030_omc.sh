@@ -5,13 +5,12 @@
 #   source /usr/local/Ascend/ascend-toolkit/set_env.sh
 #
 # Output layout expected by harmony-app sandbox (files/models/):
-#   - funasr-mlt-nano/encoder_adaptor.omc  (4-bucket --dynamic_dims: 3s/6s/10s/15s)
-#     OR per-bucket fallback: encoder_adaptor_{3s,6s,10s,15s}.omc
-#   - campp/campplus_3s.omc                (fixed 3.0s window: [1, 298, 80])
+#   - qwen3-asr-0.6b/qwen3_asr_encoder_2s.omc  (static 2.0s: mel[1,128,200] + attn_mask[1,1,1,26])
+#   - campp/campplus_3s.omc                    (fixed 3.0s window: x[1,298,80])
 set -euo pipefail
 
-IN_DIR="${1:-$HOME/funasr-export/out}"
-OUT_DIR="${2:-$HOME/funasr-export/omc_kirin9030}"
+IN_DIR="${1:-$HOME/qwen3-asr-export/out}"
+OUT_DIR="${2:-$HOME/qwen3-asr-export/omc_kirin9030}"
 SOC_VERSION="${SOC_VERSION:-Kirin9030}"
 CAMPP_ONNX="${CAMPP_ONNX:-$IN_DIR/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx}"
 
@@ -20,7 +19,7 @@ if ! command -v atc >/dev/null 2>&1; then
     if [ -f "$env_sh" ]; then
       set +u
       # shellcheck disable=SC1090
-      source "$env_sh"
+      source "$env_sh" || true
       set -u
       break
     fi
@@ -33,53 +32,23 @@ if ! command -v atc >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$OUT_DIR/funasr-mlt-nano" "$OUT_DIR/campp"
+mkdir -p "$OUT_DIR/qwen3-asr-0.6b" "$OUT_DIR/campp"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENC_ONNX="$IN_DIR/encoder_adaptor.onnx"
+ENC_ONNX="$IN_DIR/qwen3_asr_encoder_2s_npu.onnx"
 if [ -f "$ENC_ONNX" ]; then
-  # Kirin 9030 OMG forbids INT64 inputs on Less/Equal comparison ops; patch to INT32 (0.0 diff verified)
-  ENC_NPU_ONNX="$IN_DIR/encoder_adaptor_npu.onnx"
-  PYTHON_BIN="${PYTHON_BIN:-$HOME/funasr-export/.venv/bin/python}"
-  if [ ! -x "$PYTHON_BIN" ]; then PYTHON_BIN="$(command -v python3)"; fi
-  if [ -f "$SCRIPT_DIR/patch_encoder_onnx_kirin9030.py" ]; then
-    echo "[0/2] Patching INT64 Less/Equal ops -> INT32 for Kirin 9030 OMG..."
-    "$PYTHON_BIN" "$SCRIPT_DIR/patch_encoder_onnx_kirin9030.py" "$ENC_ONNX" "$ENC_NPU_ONNX"
-    ENC_ONNX="$ENC_NPU_ONNX"
-  fi
-  echo "[1/2] Compiling Fun-ASR-MLT-Nano encoder_adaptor -> $SOC_VERSION .omc (4 buckets: 3s/6s/10s/15s)..."
-  # Bucket LFR frames (10ms * lfr_n=6 = 60ms/frame): 3s=50, 6s=100, 10s=167, 15s=250
-  if atc \
+  echo "[1/2] Compiling Qwen3-ASR 2.0s static AudioEncoder -> $SOC_VERSION .omc..."
+  atc \
     --model="$ENC_ONNX" \
     --framework=5 \
     --soc_version="$SOC_VERSION" \
     --target=omc \
     --input_format=ND \
-    --input_shape="speech:1,-1,560;speech_lengths:1" \
-    --dynamic_dims="50;100;167;250" \
+    --input_shape="mel:1,128,200;attn_mask:1,1,1,26" \
     --precision_mode=allow_fp32_to_fp16 \
-    --output="$OUT_DIR/funasr-mlt-nano/encoder_adaptor"; then
-    echo "[OK] Single multi-bucket dynamic_dims OMC ready: $OUT_DIR/funasr-mlt-nano/encoder_adaptor.omc"
-  else
-    echo "[WARN] dynamic_dims compilation unsupported for some ops; falling back to 4 static bucket .omc files..."
-    for pair in "3s:50" "6s:100" "10s:167" "15s:250"; do
-      tag="${pair%%:*}"
-      frames="${pair##*:}"
-      echo "  -> Compiling static bucket $tag (T=$frames)..."
-      atc \
-        --model="$ENC_ONNX" \
-        --framework=5 \
-        --soc_version="$SOC_VERSION" \
-        --target=omc \
-        --input_format=ND \
-        --input_shape="speech:1,${frames},560;speech_lengths:1" \
-        --precision_mode=allow_fp32_to_fp16 \
-        --output="$OUT_DIR/funasr-mlt-nano/encoder_adaptor_${tag}"
-    done
-    echo "[OK] 4 static bucket OMC files ready under $OUT_DIR/funasr-mlt-nano/"
-  fi
+    --output="$OUT_DIR/qwen3-asr-0.6b/qwen3_asr_encoder_2s"
+  echo "[OK] Qwen3-ASR 2s OMC ready: $OUT_DIR/qwen3-asr-0.6b/qwen3_asr_encoder_2s.omc"
 else
-  echo "[SKIP] $ENC_ONNX not found."
+  echo "[SKIP] $ENC_ONNX not found (export with export_qwen3_asr.py --export-npu-2s)."
 fi
 
 if [ -f "$CAMPP_ONNX" ]; then

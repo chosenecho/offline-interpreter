@@ -7,7 +7,9 @@ import {
   SessionSpeakerItem,
   StoredSessionPayload,
   StoredSubtitleItem,
+  StoredSubtitleSentenceItem,
   SubtitleRecord,
+  SubtitleSentenceItem,
   TargetLangCode,
 } from '../model/InterpreterModels';
 
@@ -243,6 +245,19 @@ export class SessionStorage {
     const storedSubs: StoredSubtitleItem[] = [];
     for (let i = 0; i < subtitles.length; i++) {
       const s: SubtitleRecord = subtitles[i];
+      if ((s.isStreamingAsr && s.sentences.length === 0) || s.originalText.trim().length === 0) {
+        continue;
+      }
+      const storedSentences: StoredSubtitleSentenceItem[] | undefined = s.sentences.length > 0
+        ? s.sentences.map((sent: SubtitleSentenceItem): StoredSubtitleSentenceItem => ({
+            idx: sent.idx,
+            source: sent.source,
+            translation: sent.translation,
+            speakerId: sent.speakerId,
+            startSec: sent.startSec,
+            endSec: sent.endSec,
+          }))
+        : undefined;
       storedSubs.push({
         id: s.id,
         role: s.role,
@@ -251,6 +266,7 @@ export class SessionStorage {
         translatedText: s.translatedText,
         speakerId: s.speakerId,
         timestampMs: s.timestampMs,
+        sentences: storedSentences,
       });
     }
 

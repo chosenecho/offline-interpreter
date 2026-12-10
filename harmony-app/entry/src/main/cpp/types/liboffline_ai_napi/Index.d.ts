@@ -21,19 +21,40 @@ export interface NativeSegmentTurnsResult {
   errorMessage: string;
 }
 
-export interface NativeFunAsrInitResult {
+export interface NativeQwen3AsrInitResult {
   handle: number;
   encoderBackend: string;
   llmBackend: string;
   errorMessage: string;
 }
 
-export interface NativeFunAsrResult {
+export interface NativeQwen3AsrResult {
+  language: string;
   text: string;
   encoderMs: number;
+  lockWaitMs?: number;
+  prefillMs: number;
   decodeMs: number;
   genTokens: number;
   latencyMs: number;
+  backend: string;
+  errorMessage: string;
+}
+
+export interface NativeQwen3StreamStepResult {
+  streamId: number;
+  stepIndex: number;
+  skippedBusy: boolean;
+  audioSec: number;
+  language: string;
+  stableText: string;
+  unstableText: string;
+  fullText: string;
+  encoderMs: number;
+  lockWaitMs?: number;
+  prefillMs: number;
+  decodeMs: number;
+  totalMs: number;
   backend: string;
   errorMessage: string;
 }
@@ -86,23 +107,49 @@ export const segmentTurnsAsync: (
 
 export const releaseSegmenter: (handle: number) => void;
 
-export const initFunAsrAsync: (
+export const initQwen3AsrAsync: (
   encoderOnnxPath: string,
   llmGgufPath: string,
   decodeThreads: number,
-  prefillThreads: number
-) => Promise<NativeFunAsrInitResult>;
+  prefillThreads: number,
+  encoderOmcPath?: string,
+  encoderCacheDir?: string
+) => Promise<NativeQwen3AsrInitResult>;
 
-export const recognizeFunAsrStreamAsync: (
+export const recognizeQwen3AsrStreamAsync: (
   handle: number,
   samples: Float32Array,
   lockedLang: string,
-  hotwordsCsv: string,
-  useItn: boolean,
+  contextText: string,
   onToken?: (piece: string) => void
-) => Promise<NativeFunAsrResult>;
+) => Promise<NativeQwen3AsrResult>;
 
-export const releaseFunAsr: (handle: number) => void;
+export const asrStreamBeginAsync: (
+  handle: number,
+  lockedLang: string,
+  contextText: string
+) => Promise<number>;
+
+export const asrStreamStepAsync: (
+  handle: number,
+  streamId: number,
+  newSamples: Float32Array,
+  isFinal: boolean,
+  onPartial?: (stableText: string, unstableText: string) => void
+) => Promise<NativeQwen3StreamStepResult>;
+
+export const asrStreamCommitPrefixAsync: (
+  handle: number,
+  streamId: number,
+  committedText: string
+) => Promise<boolean>;
+
+export const asrStreamResetAsync: (
+  handle: number,
+  streamId: number
+) => Promise<void>;
+
+export const releaseQwen3Asr: (handle: number) => void;
 
 export const initSpeakerAsync: (
   modelPath: string,

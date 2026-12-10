@@ -1,6 +1,6 @@
 // Exercise the *same* engines (and prompt/cache implementation) as the HAP, not a second inference stack.
-// --probe | --funasr encoder.onnx decoder.gguf sample.wav [...] | --mt model.gguf | --campp model.onnx sample.wav
-#include "funasr_engine.h"
+// --probe | --qwen3asr encoder.onnx decoder.gguf sample.wav [...] | --qwen3asr-stream ... | --mt model.gguf | --campp model.onnx sample.wav
+#include "qwen3asr_engine.h"
 #include "translator_engine.h"
 #include "campp_engine.h"
 
@@ -67,23 +67,43 @@ static std::vector<float> read_pcm(const std::string& path) {
 
 int main(int argc, char** argv) {
     try {
-        require(argc >= 2, "expected --probe, --funasr, --mt or --campp");
+        require(argc >= 2, "expected --probe, --qwen3asr, --qwen3asr-stream, --mt or --campp");
         const std::string mode(argv[1]);
         std::string error;
         if (mode == "--probe" && argc == 2) {
             auto dev = offline_ai::NnrtOmcRunner::probe_hiai_device();
             std::cout << "NNRt=" << (dev.available ? dev.device_name : "unavailable")
                       << " ORT=" << offline_ai::OrtDynRunner::is_library_available() << '\n';
-        } else if (mode == "--funasr" && argc >= 5) {
-            offline_ai::FunAsrEngine asr;
-            if (!asr.init(argv[2],argv[3],4,6,error)) throw std::runtime_error("ASR init: "+error);
-            for (int i=4;i<argc;++i) {
+        } else if (mode == "--qwen3asr" && argc >= 5) {
+            offline_ai::Qwen3AsrEngine asr;
+            if (!asr.init(argv[2], argv[3], 4, 4, error)) throw std::runtime_error("Qwen3-ASR init: " + error);
+            for (int i = 4; i < argc; ++i) {
                 const auto pcm = read_pcm(argv[i]);
-                const auto r = asr.recognize(pcm.data(),pcm.size(),"auto","",true,{});
-                require(r.error.empty() && !r.text.empty(), "ASR produced no transcript for " + std::string(argv[i]) + ": " + r.error);
-                std::cout << "asr wav=" << argv[i] << " samples=" << pcm.size() << " backend=" << r.backend
-                          << " encoder_ms=" << r.encoder_ms << " decode_ms=" << r.decode_ms << " gen_tokens=" << r.gen_tokens
-                          << " total_ms=" << r.latency_ms << " text=" << r.text << '\n';
+                const auto r = asr.recognize(pcm.data(), pcm.size(), "auto", "", {});
+                require(r.error.empty() && !r.text.empty(),
+                        "Qwen3-ASR produced no transcript for " + std::string(argv[i]) + ": " + r.error);
+                std::cout << "qwen3asr wav=" << argv[i] << " samples=" << pcm.size() << " backend=" << r.backend
+                          << " encoder_ms=" << r.encoder_ms << " prefill_ms=" << r.prefill_ms
+                          << " decode_ms=" << r.decode_ms << " gen_tokens=" << r.gen_tokens
+                          << " total_ms=" << r.latency_ms << " lang=" << r.language
+                          << " text=" << r.text << '\n';
+            }
+        } else if (mode == "--qwen3asr-stream" && argc >= 5) {
+            offline_ai::Qwen3AsrEngine asr;
+            if (!asr.init(argv[2], argv[3], 4, 4, error)) throw std::runtime_error("Qwen3-ASR init: " + error);
+            for (int i = 4; i < argc; ++i) {
+                const auto pcm = read_pcm(argv[i]);
+                const auto steps = asr.benchmark_streaming_sim(pcm.data(), pcm.size(), "auto", "", 2.0, 2, 5);
+                require(!steps.empty() && steps.back().error.empty() && !steps.back().full_text.empty(),
+                        "Qwen3-ASR stream produced no transcript for " + std::string(argv[i]));
+                for (const auto& s : steps) {
+                    std::cout << "qwen3asr_stream wav=" << argv[i] << " step=" << s.step_index
+                              << " audio_s=" << s.audio_sec << " cached_aud_tok=" << s.cached_audio_tokens
+                              << " cached_kv=" << s.cached_kv_tokens << " enc_ms=" << s.encoder_ms
+                              << " pf_ms=" << s.prefill_ms << " dec_ms=" << s.decode_ms
+                              << " total_ms=" << s.total_ms << " lang=" << s.language
+                              << " stable=\"" << s.stable_text << "\" unstable=\"" << s.unstable_text << "\"\n";
+                }
             }
         } else if (mode == "--mt" && argc == 3) {
             offline_ai::TranslatorEngine mt;
@@ -102,7 +122,7 @@ int main(int argc, char** argv) {
             require(r.error.empty() && !r.embedding.empty(), "CAM++ produced no embedding: "+r.error);
             std::cout << "campp backend=" << r.backend << " latency_ms=" << r.latency_ms << " embedding_dim=" << r.embedding.size() << '\n';
         } else {
-            throw std::runtime_error("usage: --probe | --funasr encoder.onnx decoder.gguf sample.wav [...] | --mt model.gguf | --campp model.onnx sample.wav");
+            throw std::runtime_error("usage: --probe | --qwen3asr encoder.onnx decoder.gguf sample.wav [...] | --qwen3asr-stream encoder.onnx decoder.gguf sample.wav [...] | --mt model.gguf | --campp model.onnx sample.wav");
         }
         std::cout << "BENCH_OK " << mode << '\n';
         return 0;

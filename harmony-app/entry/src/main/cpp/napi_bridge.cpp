@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "campp_engine.h"
-#include "funasr_engine.h"
+#include "qwen3asr_engine.h"
 #include "segmenter_engine.h"
 #include "translator_engine.h"
 
@@ -48,7 +48,7 @@ private:
 };
 
 HandleRegistry<offline_ai::LocalSegmenterEngine> g_segmenters;
-HandleRegistry<offline_ai::FunAsrEngine> g_funasrs;
+HandleRegistry<offline_ai::Qwen3AsrEngine> g_qwen3asrs;
 HandleRegistry<offline_ai::CamppEngine> g_speakers;
 HandleRegistry<offline_ai::TranslatorEngine> g_translators;
 
@@ -155,6 +155,36 @@ void call_js_token_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void* data)
         napi_call_function(env, undef, js_cb, 1, &arg, &ret);
     }
     delete piece;
+}
+
+struct PartialPair {
+    std::string stable;
+    std::string unstable;
+};
+
+void call_js_partial_pair_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void* data) {
+    auto* pair = static_cast<PartialPair*>(data);
+    if (env && js_cb && pair) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        napi_value argv[2] = {nullptr, nullptr};
+        napi_create_string_utf8(env, pair->stable.c_str(), pair->stable.size(), &argv[0]);
+        napi_create_string_utf8(env, pair->unstable.c_str(), pair->unstable.size(), &argv[1]);
+        napi_value ret = nullptr;
+        napi_call_function(env, undef, js_cb, 2, argv, &ret);
+    }
+    delete pair;
+}
+
+napi_threadsafe_function make_optional_pair_tsfn(napi_env env, napi_value maybe_fn, const char* name) {
+    if (!maybe_fn) return nullptr;
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, maybe_fn, &vt) != napi_ok || vt != napi_function) return nullptr;
+    napi_value res_name = nullptr;
+    napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &res_name);
+    napi_threadsafe_function tsfn = nullptr;
+    napi_create_threadsafe_function(env, maybe_fn, nullptr, res_name, 0, 1, nullptr, nullptr, nullptr, call_js_partial_pair_cb, &tsfn);
+    return tsfn;
 }
 
 napi_threadsafe_function make_optional_token_tsfn(napi_env env, napi_value maybe_fn, const char* name) {
@@ -318,11 +348,11 @@ napi_value ReleaseSegmenter(napi_env env, napi_callback_info info) {
     return release_handle_impl(env, info, [](int64_t id) { g_segmenters.erase(id); });
 }
 
-// --- 2. Fun-ASR-MLT-Nano ---
+// --- 2. Qwen3-ASR-0.6B ---
 
-napi_value InitFunAsrAsync(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4] = {nullptr};
+napi_value InitQwen3AsrAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     const std::string enc_path = argc >= 1 ? read_str(env, args[0]) : "";
     const std::string llm_path = argc >= 2 ? read_str(env, args[1]) : "";
@@ -330,17 +360,19 @@ napi_value InitFunAsrAsync(napi_env env, napi_callback_info info) {
     int32_t pf_t = 4;
     if (argc >= 3) napi_get_value_int32(env, args[2], &dec_t);
     if (argc >= 4) napi_get_value_int32(env, args[3], &pf_t);
+    const std::string omc_path = argc >= 5 ? read_str(env, args[4]) : "";
+    const std::string cache_dir = argc >= 6 ? read_str(env, args[5]) : "";
 
     struct Out { int64_t handle = 0; std::string enc; std::string llm; std::string err; };
     return queue_async<Out>(
-        env, "InitFunAsr", nullptr,
-        [enc_path, llm_path, dec_t, pf_t](napi_threadsafe_function) -> Out {
+        env, "InitQwen3Asr", nullptr,
+        [enc_path, llm_path, dec_t, pf_t, omc_path, cache_dir](napi_threadsafe_function) -> Out {
             Out o;
-            auto eng = std::make_shared<offline_ai::FunAsrEngine>();
-            if (eng->init(enc_path, llm_path, dec_t, pf_t, o.err)) {
+            auto eng = std::make_shared<offline_ai::Qwen3AsrEngine>();
+            if (eng->init(enc_path, llm_path, dec_t, pf_t, o.err, omc_path, cache_dir)) {
                 o.enc = eng->encoder_backend();
                 o.llm = eng->llm_backend();
-                o.handle = g_funasrs.insert(std::move(eng));
+                o.handle = g_qwen3asrs.insert(std::move(eng));
             }
             return o;
         },
@@ -356,29 +388,27 @@ napi_value InitFunAsrAsync(napi_env env, napi_callback_info info) {
     );
 }
 
-napi_value RecognizeFunAsrStreamAsync(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value args[6] = {nullptr};
+napi_value RecognizeQwen3AsrStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int64_t handle = 0;
     std::vector<float> samples;
     std::string locked_lang;
-    std::string hotwords;
-    bool use_itn = true;
+    std::string context_text;
     if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
     if (argc >= 2) read_typedarray<float>(env, args[1], napi_float32_array, samples);
     if (argc >= 3) locked_lang = read_str(env, args[2]);
-    if (argc >= 4) hotwords = read_str(env, args[3]);
-    if (argc >= 5) napi_get_value_bool(env, args[4], &use_itn);
-    napi_threadsafe_function tsfn = argc >= 6 ? make_optional_token_tsfn(env, args[5], "FunAsrToken") : nullptr;
+    if (argc >= 4) context_text = read_str(env, args[3]);
+    napi_threadsafe_function tsfn = argc >= 5 ? make_optional_token_tsfn(env, args[4], "Qwen3AsrToken") : nullptr;
 
-    return queue_async<offline_ai::FunAsrResult>(
-        env, "RecognizeFunAsr", tsfn,
-        [handle, samples = std::move(samples), locked_lang, hotwords, use_itn](napi_threadsafe_function cb) {
-            auto eng = g_funasrs.get(handle);
+    return queue_async<offline_ai::Qwen3AsrResult>(
+        env, "RecognizeQwen3Asr", tsfn,
+        [handle, samples = std::move(samples), locked_lang, context_text](napi_threadsafe_function cb) {
+            auto eng = g_qwen3asrs.get(handle);
             if (!eng) {
-                offline_ai::FunAsrResult r;
-                r.error = "Invalid Fun-ASR handle";
+                offline_ai::Qwen3AsrResult r;
+                r.error = "Invalid Qwen3-ASR handle";
                 return r;
             }
             std::function<void(const std::string&)> on_tok;
@@ -387,13 +417,16 @@ napi_value RecognizeFunAsrStreamAsync(napi_env env, napi_callback_info info) {
                     napi_call_threadsafe_function(cb, new std::string(chunk), napi_tsfn_nonblocking);
                 };
             }
-            return eng->recognize(samples.data(), samples.size(), locked_lang, hotwords, use_itn, on_tok);
+            return eng->recognize(samples.data(), samples.size(), locked_lang, context_text, on_tok);
         },
-        [](napi_env e, const offline_ai::FunAsrResult& r) -> napi_value {
+        [](napi_env e, const offline_ai::Qwen3AsrResult& r) -> napi_value {
             napi_value obj = nullptr;
             napi_create_object(e, &obj);
+            set_str(e, obj, "language", r.language);
             set_str(e, obj, "text", r.text);
             set_i64(e, obj, "encoderMs", r.encoder_ms);
+            set_i64(e, obj, "lockWaitMs", r.lock_wait_ms);
+            set_i64(e, obj, "prefillMs", r.prefill_ms);
             set_i64(e, obj, "decodeMs", r.decode_ms);
             set_i64(e, obj, "genTokens", r.gen_tokens);
             set_i64(e, obj, "latencyMs", r.latency_ms);
@@ -404,8 +437,139 @@ napi_value RecognizeFunAsrStreamAsync(napi_env env, napi_callback_info info) {
     );
 }
 
-napi_value ReleaseFunAsr(napi_env env, napi_callback_info info) {
-    return release_handle_impl(env, info, [](int64_t id) { g_funasrs.erase(id); });
+napi_value AsrStreamBeginAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string locked_lang;
+    std::string context_text;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) locked_lang = read_str(env, args[1]);
+    if (argc >= 3) context_text = read_str(env, args[2]);
+
+    return queue_async<int64_t>(
+        env, "AsrStreamBegin", nullptr,
+        [handle, locked_lang, context_text](napi_threadsafe_function) -> int64_t {
+            auto eng = g_qwen3asrs.get(handle);
+            if (!eng) return 0;
+            return eng->stream_begin(locked_lang, context_text);
+        },
+        [](napi_env e, const int64_t& stream_id) -> napi_value {
+            napi_value val = nullptr;
+            napi_create_int64(e, stream_id, &val);
+            return val;
+        }
+    );
+}
+
+napi_value AsrStreamStepAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    int64_t stream_id = 0;
+    std::vector<float> new_samples;
+    bool is_final = false;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_int64(env, args[1], &stream_id);
+    if (argc >= 3) read_typedarray<float>(env, args[2], napi_float32_array, new_samples);
+    if (argc >= 4) napi_get_value_bool(env, args[3], &is_final);
+    napi_threadsafe_function tsfn = argc >= 5 ? make_optional_pair_tsfn(env, args[4], "Qwen3AsrStreamPartial") : nullptr;
+
+    return queue_async<offline_ai::Qwen3StreamStepStats>(
+        env, "AsrStreamStep", tsfn,
+        [handle, stream_id, new_samples = std::move(new_samples), is_final](napi_threadsafe_function cb) {
+            auto eng = g_qwen3asrs.get(handle);
+            if (!eng) {
+                offline_ai::Qwen3StreamStepStats st;
+                st.stream_id = stream_id;
+                st.error = "Invalid Qwen3-ASR handle";
+                return st;
+            }
+            std::function<void(const std::string&, const std::string&)> on_partial;
+            if (cb) {
+                on_partial = [cb](const std::string& stable, const std::string& unstable) {
+                    napi_call_threadsafe_function(cb, new PartialPair{stable, unstable}, napi_tsfn_nonblocking);
+                };
+            }
+            return eng->stream_step(stream_id, new_samples.data(), new_samples.size(), is_final, on_partial);
+        },
+        [](napi_env e, const offline_ai::Qwen3StreamStepStats& r) -> napi_value {
+            napi_value obj = nullptr;
+            napi_create_object(e, &obj);
+            set_i64(e, obj, "streamId", r.stream_id);
+            set_i64(e, obj, "stepIndex", r.step_index);
+            set_bool(e, obj, "skippedBusy", r.skipped_busy);
+            set_f64(e, obj, "audioSec", r.audio_sec);
+            set_str(e, obj, "language", r.language);
+            set_str(e, obj, "stableText", r.stable_text);
+            set_str(e, obj, "unstableText", r.unstable_text);
+            set_str(e, obj, "fullText", r.full_text);
+            set_i64(e, obj, "encoderMs", r.encoder_ms);
+            set_i64(e, obj, "lockWaitMs", r.lock_wait_ms);
+            set_i64(e, obj, "prefillMs", r.prefill_ms);
+            set_i64(e, obj, "decodeMs", r.decode_ms);
+            set_i64(e, obj, "totalMs", r.total_ms);
+            set_str(e, obj, "backend", r.backend);
+            set_str(e, obj, "errorMessage", r.error);
+            return obj;
+        }
+    );
+}
+
+napi_value AsrStreamCommitPrefixAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    int64_t stream_id = 0;
+    std::string committed_text;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_int64(env, args[1], &stream_id);
+    if (argc >= 3) committed_text = read_str(env, args[2]);
+
+    return queue_async<bool>(
+        env, "AsrStreamCommitPrefix", nullptr,
+        [handle, stream_id, committed_text = std::move(committed_text)](napi_threadsafe_function) -> bool {
+            auto eng = g_qwen3asrs.get(handle);
+            if (!eng) return false;
+            return eng->stream_commit_prefix(stream_id, committed_text);
+        },
+        [](napi_env e, const bool& ok) -> napi_value {
+            napi_value val = nullptr;
+            napi_get_boolean(e, ok, &val);
+            return val;
+        }
+    );
+}
+
+napi_value AsrStreamResetAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    int64_t stream_id = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_int64(env, args[1], &stream_id);
+
+    return queue_async<bool>(
+        env, "AsrStreamReset", nullptr,
+        [handle, stream_id](napi_threadsafe_function) -> bool {
+            auto eng = g_qwen3asrs.get(handle);
+            if (eng) eng->stream_reset(stream_id);
+            return true;
+        },
+        [](napi_env e, const bool&) -> napi_value {
+            napi_value undef = nullptr;
+            napi_get_undefined(e, &undef);
+            return undef;
+        }
+    );
+}
+
+napi_value ReleaseQwen3Asr(napi_env env, napi_callback_info info) {
+    return release_handle_impl(env, info, [](int64_t id) { g_qwen3asrs.erase(id); });
 }
 
 // --- 3. CAM++ Masked Speaker Engine ---
@@ -585,9 +749,13 @@ napi_value InitModule(napi_env env, napi_value exports) {
         {"initSegmenterAsync", nullptr, InitSegmenterAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"segmentTurnsAsync", nullptr, SegmentTurnsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseSegmenter", nullptr, ReleaseSegmenter, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"initFunAsrAsync", nullptr, InitFunAsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"recognizeFunAsrStreamAsync", nullptr, RecognizeFunAsrStreamAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"releaseFunAsr", nullptr, ReleaseFunAsr, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"initQwen3AsrAsync", nullptr, InitQwen3AsrAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"recognizeQwen3AsrStreamAsync", nullptr, RecognizeQwen3AsrStreamAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"asrStreamBeginAsync", nullptr, AsrStreamBeginAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"asrStreamStepAsync", nullptr, AsrStreamStepAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"asrStreamCommitPrefixAsync", nullptr, AsrStreamCommitPrefixAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"asrStreamResetAsync", nullptr, AsrStreamResetAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"releaseQwen3Asr", nullptr, ReleaseQwen3Asr, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"initSpeakerAsync", nullptr, InitSpeakerAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"extractSpeakerMaskedAsync", nullptr, ExtractSpeakerMaskedAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseSpeaker", nullptr, ReleaseSpeaker, nullptr, nullptr, nullptr, napi_default, nullptr},

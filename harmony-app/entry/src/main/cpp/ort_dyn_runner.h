@@ -109,80 +109,40 @@ public:
         return true;
     }
 
-    // Run Fun-ASR-MLT-Nano encoder_adaptor.onnx:
-    //   inputs:  speech [1, T, 560] (f32), speech_lengths [1] (i32)
-    //   outputs: audio_embd [1, T, 1024] (f32)
-    bool run_encoder_adaptor(
-        const float* speech_lfr,
-        int t_frames,
-        int t_valid,
+    // Run Qwen3-ASR AudioEncoder ONNX:
+    //   mel:        [1, 128, num_frames] (f32, row-major)
+    //   audio_embd: [1, out_t, 1024] (f32)
+    bool run_qwen3_encoder(
+        const float* mel_128xT,
+        int num_frames,
         std::vector<float>& out_embd,
         int& out_t,
         int& out_d,
         std::string& err
     ) const {
-        if (!api_ || !session_ || !mem_info_ || !speech_lfr || t_frames <= 0) {
-            err = "ORT encoder_adaptor not initialized";
+        if (!api_ || !session_ || !mem_info_ || !mel_128xT || num_frames <= 0) {
+            err = "ORT Qwen3 encoder not initialized";
             return false;
         }
-
-        const int64_t sp_shape[3] = {1, static_cast<int64_t>(t_frames), 560};
-        const size_t sp_bytes = static_cast<size_t>(t_frames) * 560 * sizeof(float);
-        OrtValue* sp_tensor = nullptr;
+        const int64_t in_shape[3] = {1, 128, static_cast<int64_t>(num_frames)};
+        const size_t in_bytes = 128u * static_cast<size_t>(num_frames) * sizeof(float);
+        OrtValue* in_tensor = nullptr;
         OrtStatus* st = api_->CreateTensorWithDataAsOrtValue(
             mem_info_,
-            const_cast<float*>(speech_lfr),
-            sp_bytes,
-            sp_shape,
+            const_cast<float*>(mel_128xT),
+            in_bytes,
+            in_shape,
             3,
             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            &sp_tensor
+            &in_tensor
         );
         if (!check_status(st, err)) return false;
 
-        int32_t len_val = std::max(1, std::min(t_frames, t_valid));
-        const int64_t len_shape[1] = {1};
-        OrtValue* len_tensor = nullptr;
-        if (input_names_.size() >= 2) {
-            st = api_->CreateTensorWithDataAsOrtValue(
-                mem_info_,
-                &len_val,
-                sizeof(int32_t),
-                len_shape,
-                1,
-                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
-                &len_tensor
-            );
-            if (!check_status(st, err)) {
-                api_->ReleaseValue(sp_tensor);
-                return false;
-            }
-        }
-
-        std::vector<const char*> in_ptrs;
-        std::vector<const OrtValue*> in_vals;
-        in_ptrs.push_back(input_names_[0].c_str());
-        in_vals.push_back(sp_tensor);
-        if (len_tensor != nullptr) {
-            in_ptrs.push_back(input_names_[1].c_str());
-            in_vals.push_back(len_tensor);
-        }
-
+        const char* in_ptr = input_names_[0].c_str();
         const char* out_ptr = output_names_[0].c_str();
         OrtValue* out_val = nullptr;
-        st = api_->Run(
-            session_,
-            nullptr,
-            in_ptrs.data(),
-            in_vals.data(),
-            in_vals.size(),
-            &out_ptr,
-            1,
-            &out_val
-        );
-
-        if (len_tensor) api_->ReleaseValue(len_tensor);
-        api_->ReleaseValue(sp_tensor);
+        st = api_->Run(session_, nullptr, &in_ptr, &in_tensor, 1, &out_ptr, 1, &out_val);
+        api_->ReleaseValue(in_tensor);
         if (!check_status(st, err) || !out_val) {
             if (out_val) api_->ReleaseValue(out_val);
             return false;
@@ -194,7 +154,6 @@ public:
             api_->ReleaseValue(out_val);
             return false;
         }
-
         size_t ndims = 0;
         (void)api_->GetDimensionsCount(info, &ndims);
         std::vector<int64_t> dims(ndims, 0);
@@ -205,7 +164,7 @@ public:
 
         if (ndims < 3 || dims[1] <= 0 || dims[2] <= 0) {
             api_->ReleaseValue(out_val);
-            err = "Unexpected encoder_adaptor output shape";
+            err = "Unexpected Qwen3 encoder output shape";
             return false;
         }
 

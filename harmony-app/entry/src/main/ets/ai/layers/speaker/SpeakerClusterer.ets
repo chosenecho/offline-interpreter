@@ -8,12 +8,19 @@ import {
 import { SelfVoiceMatcher } from './SelfVoiceMatcher';
 
 const MAX_HISTORY_SAMPLES: number = 80;
-const AHC_MERGE_THRESHOLD: number = 0.66;
+const AHC_MERGE_THRESHOLD: number = 0.68;
 const AHC_TRIGGER_INTERVAL: number = 5;
-const CENTROID_GATE_CLEAN_SEC: number = 1.50;
+const CENTROID_GATE_CLEAN_SEC: number = 1.60;
 const CENTROID_GATE_MAX_OVERLAP: number = 0.20;
 const CENTROID_GATE_MIN_SIM: number = 0.66;
-const CENTROID_GATE_MIN_MARGIN: number = 0.08;
+const CENTROID_GATE_MIN_MARGIN: number = 0.10;
+
+export interface ClusterMatchProbe {
+  speakerId: string | null;
+  bestSim: number;
+  margin: number;
+  clusterCount: number;
+}
 
 interface PureEmbeddingEntry {
   subtitleId: number;
@@ -39,9 +46,9 @@ export class SpeakerClusterer {
 
   constructor(
     maxSpeakers: number = 6,
-    minCreateCleanSec: number = 1.2,
-    matchThreshold: number = 0.58,
-    shortMatchThreshold: number = 0.44
+    minCreateCleanSec: number = 1.40,
+    matchThreshold: number = 0.56,
+    shortMatchThreshold: number = 0.45
   ) {
     this.maxSpeakers = maxSpeakers;
     this.minCreateCleanSec = minCreateCleanSec;
@@ -49,12 +56,48 @@ export class SpeakerClusterer {
     this.shortMatchThreshold = shortMatchThreshold;
   }
 
+  /**
+   * 只读声纹分类探针（不修改任何聚类状态），供滑窗切分器检测已知说话人间的明确切换（如 A↔B）。
+   */
+  classifyEmbedding(embedding: Float32Array): ClusterMatchProbe {
+    if (embedding.length === 0) {
+      return { speakerId: null, bestSim: -1, margin: 0, clusterCount: 0 };
+    }
+    const normEmb: Float32Array = this.l2Normalize(embedding);
+    let bestId: string | null = null;
+    let bestSim: number = -1;
+    let secondBestSim: number = -1;
+    let matchableCount: number = 0;
+    this.clusters.forEach((c: SpeakerClusterNode) => {
+      if (c.centroid.length === 0 || c.centroid.length !== normEmb.length) {
+        return;
+      }
+      matchableCount++;
+      const sim: number = SelfVoiceMatcher.cosineSimilarity(normEmb, c.centroid);
+      if (sim > bestSim) {
+        secondBestSim = bestSim;
+        bestSim = sim;
+        bestId = c.id;
+      } else if (sim > secondBestSim) {
+        secondBestSim = sim;
+      }
+    });
+    const margin: number = secondBestSim > -1 ? (bestSim - secondBestSim) : 0;
+    return {
+      speakerId: bestId,
+      bestSim: bestSim,
+      margin: margin,
+      clusterCount: matchableCount,
+    };
+  }
+
   assignOtherSpeaker(
     subtitleId: number,
     embedding: Float32Array | null,
     cleanDurationSec: number,
     overlapRatio: number = 0.0,
-    lowQuality: boolean = false
+    lowQuality: boolean = false,
+    allowCentroidUpdate: boolean = true
   ): SpeakerClusterOutcome {
     if (embedding === null || embedding.length === 0) {
       return { speakerId: this.lastSpeakerId, revisions: [] };
@@ -90,9 +133,9 @@ export class SpeakerClusterer {
       if (bestCluster !== null && bestSim >= this.shortMatchThreshold) {
         const matched: SpeakerClusterNode = bestCluster;
         this.lastSpeakerId = matched.id;
-        return { speakerId: matched.id, revisions: [] };
+        return { speakerId: matched.id, revisions: [], bestSim: bestSim, secondBestSim: secondBestSim };
       }
-      return { speakerId: this.lastSpeakerId, revisions: [] };
+      return { speakerId: this.lastSpeakerId, revisions: [], bestSim: bestSim, secondBestSim: secondBestSim };
     }
 
     let assignedId: string;
@@ -100,11 +143,20 @@ export class SpeakerClusterer {
     const isHighPurity: boolean =
       cleanDurationSec >= CENTROID_GATE_CLEAN_SEC && overlapRatio < CENTROID_GATE_MAX_OVERLAP;
 
-    // 2. 命中已有角色：满足高纯度 + 高置信 + 清晰判别间隔才更新质心
-    if (bestCluster !== null && bestSim >= this.matchThreshold) {
+    // 2. 命中已有角色：
+    // - 常规匹配：bestSim >= matchThreshold (0.56)
+    // - 已有 2+ 说话人且优势显著（bestSim >= 0.48 && margin >= 0.15，例如激动/轻重叠时 best=0.550 vs sec=0.358）：
+    //   直接归入胜出角色，杜绝误建鬼影说话人 C（不更新质心以保纯度）。
+    const matchedByMargin: boolean =
+      bestCluster !== null &&
+      matchableCount >= 2 &&
+      bestSim >= 0.48 &&
+      margin >= 0.15;
+    if (bestCluster !== null && (bestSim >= this.matchThreshold || matchedByMargin)) {
       const matched: SpeakerClusterNode = bestCluster;
       assignedId = matched.id;
       const canUpdateCentroid: boolean =
+        allowCentroidUpdate &&
         isHighPurity &&
         bestSim >= CENTROID_GATE_MIN_SIM &&
         (matchableCount < 2 || margin >= CENTROID_GATE_MIN_MARGIN);
@@ -124,9 +176,9 @@ export class SpeakerClusterer {
 
     this.lastSpeakerId = assignedId;
 
-    // 4. 高纯度样本入历史池，并按需触发慢轨 AHC 重聚
+    // 4. 高纯度单句样本入历史池，并按需触发慢轨 AHC 重聚
     let revisions: SpeakerRevision[] = [];
-    if (isHighPurity) {
+    if (allowCentroidUpdate && isHighPurity) {
       this.historyPool.push({
         subtitleId: subtitleId,
         clusterId: assignedId,
@@ -151,7 +203,7 @@ export class SpeakerClusterer {
       }
     }
 
-    return { speakerId: assignedId, revisions: revisions };
+    return { speakerId: assignedId, revisions: revisions, bestSim: bestSim, secondBestSim: secondBestSim };
   }
 
   runBackgroundAhcMerge(): SpeakerRevision[] {

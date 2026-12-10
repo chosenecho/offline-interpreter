@@ -114,28 +114,57 @@ inline std::vector<float> extract_masked_clean_speech(
 ) {
     if (!samples || count == 0) return {};
     if (!clean_mask || mask_len == 0 || frame_hop_samples <= 0) {
-        // Fallback when no neural mask is supplied: trim leading/trailing near-silence (> -45 dBFS)
-        constexpr size_t kWin = 320;
-        size_t first = 0;
-        size_t last = count;
-        bool found = false;
-        for (size_t off = 0; off < count; off += kWin) {
+        // Fallback when no neural mask is supplied: 80Hz HPF + adaptive relative energy VAD
+        // so quiet far-field phone mic speech (RMS 0.004-0.012) is preserved while internal silences are stripped.
+        std::vector<float> filtered(samples, samples + count);
+        BiquadHighPass80Hz hpf(16000.0f, 80.0f);
+        hpf.process_inplace(filtered.data(), filtered.size());
+
+        constexpr size_t kWin = 320;  // 20 ms
+        const size_t n_wins = (count + kWin - 1) / kWin;
+        std::vector<float> win_rms(n_wins, 0.0f);
+        float peak_rms = 0.0f;
+        for (size_t w = 0; w < n_wins; ++w) {
+            const size_t off = w * kWin;
             const size_t n = std::min(kWin, count - off);
             double e = 0.0;
             for (size_t i = 0; i < n; ++i) {
-                const double v = static_cast<double>(samples[off + i]);
+                const double v = static_cast<double>(filtered[off + i]);
                 e += v * v;
             }
-            if (std::sqrt(e / static_cast<double>(n)) >= 0.0056) {
-                if (!found) {
-                    first = off;
-                    found = true;
-                }
-                last = std::min(count, off + n);
+            const float r = static_cast<float>(std::sqrt(e / static_cast<double>(n)));
+            win_rms[w] = r;
+            if (r > peak_rms) peak_rms = r;
+        }
+        std::vector<float> sorted_rms = win_rms;
+        std::sort(sorted_rms.begin(), sorted_rms.end());
+        const float p85_rms = sorted_rms.empty()
+            ? 0.0f
+            : sorted_rms[std::min(sorted_rms.size() - 1, (sorted_rms.size() * 85) / 100)];
+        const float thr = std::max(0.0020f, 0.25f * p85_rms);
+        std::vector<uint8_t> active(n_wins, 0);
+        for (size_t w = 0; w < n_wins; ++w) {
+            if (win_rms[w] >= thr) active[w] = 1;
+        }
+        // Bridge tiny intra-word gaps (<= 6 windows = 120 ms)
+        for (size_t w = 0; w < n_wins;) {
+            if (active[w]) { ++w; continue; }
+            const size_t g0 = w;
+            while (w < n_wins && !active[w]) ++w;
+            if (g0 > 0 && w < n_wins && (w - g0) <= 6) {
+                for (size_t k = g0; k < w; ++k) active[k] = 1;
             }
         }
-        if (!found || last <= first) return std::vector<float>(samples, samples + count);
-        return std::vector<float>(samples + first, samples + last);
+        std::vector<float> out;
+        out.reserve(count);
+        for (size_t w = 0; w < n_wins; ++w) {
+            if (!active[w]) continue;
+            const size_t off = w * kWin;
+            const size_t n = std::min(kWin, count - off);
+            out.insert(out.end(), samples + off, samples + off + n);
+        }
+        if (out.size() < 400) return std::vector<float>(samples, samples + count);
+        return out;
     }
 
     // Merge contiguous active mask runs into sample intervals [start, end)
@@ -252,16 +281,294 @@ inline void l2_normalize_inplace(std::vector<float>& vec) {
         sum_sq += static_cast<double>(v) * static_cast<double>(v);
     }
     const double norm = std::sqrt(sum_sq);
-    if (norm > 1e-8) {
-        for (float& v : vec) {
-            v = static_cast<float>(static_cast<double>(v) / norm);
+        if (norm > 1e-8) {
+            for (float& v : vec) {
+                v = static_cast<float>(static_cast<double>(v) / norm);
+            }
         }
     }
-}
 
-// Unified Kaldi-compatible 80-dim log-Mel Fbank extractor:
-// - Fun-ASR-MLT-Nano WavFrontend (Hamming, scale=32768, high_freq=8000, NO CMN, LFR m=7 n=6)
-// - 3D-Speaker CAM++ (Povey, scale=1.0, high_freq=7600, per-utterance CMN)
+    // Shared in-place Cooley-Tukey radix-2 FFT
+    inline void fft_inplace(std::vector<std::complex<float>>& a) {
+        const size_t n = a.size();
+        for (size_t i = 1, j = 0; i < n; ++i) {
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        for (size_t len = 2; len <= n; len <<= 1) {
+            const float ang = -2.0f * kDspPi / static_cast<float>(len);
+            const std::complex<float> wlen(std::cos(ang), std::sin(ang));
+            for (size_t i = 0; i < n; i += len) {
+                std::complex<float> w(1.0f, 0.0f);
+                for (size_t j = 0; j < len / 2; ++j) {
+                    const std::complex<float> u = a[i + j];
+                    const std::complex<float> v = a[i + j + len / 2] * w;
+                    a[i + j] = u + v;
+                    a[i + j + len / 2] = u - v;
+                    w *= wlen;
+                }
+            }
+        }
+    }
+
+    // Whisper-compatible 128-bin log-Mel spectrogram extractor for Qwen3-ASR:
+    // - 16kHz mono float32 in [-1, 1]
+    // - n_fft=400, hop_length=160, Hann periodic window, center reflect padding (200 each side),
+    //   drop final frame (magnitudes[:, :-1]), Slaney mel filterbank (0..8000 Hz),
+    //   log10(max(x, 1e-10)), dynamic range clamp (max - 8.0), scale (x + 4.0) / 4.0.
+    // - Output layout: [128, out_frames] row-major (mel_bin * out_frames + frame_idx) ready for [1, 128, T].
+    class WhisperMelExtractor {
+    public:
+        static constexpr int kSampleRate = 16000;
+        static constexpr int kNumMelBins = 128;
+        static constexpr int kNFft = 400;
+        static constexpr int kHop = 160;
+        static constexpr int kPad = kNFft / 2;  // 200
+
+        WhisperMelExtractor() {
+            init_window();
+            init_slaney_mel_filterbank();
+        }
+
+        std::vector<float> compute(const float* samples, size_t count, int& out_frames) const {
+            if (!samples || count == 0) {
+                out_frames = 0;
+                return {};
+            }
+            // Output frames = floor(count / hop_length), matching PyTorch stft(..., center=True)[:, :-1]
+            const int total_stft_frames = 1 + static_cast<int>(count / static_cast<size_t>(kHop));
+            const int frames = total_stft_frames - 1;
+            if (frames <= 0) {
+                out_frames = 0;
+                return {};
+            }
+            out_frames = frames;
+
+            auto get_reflect = [&](int64_t idx) -> float {
+                if (count == 1) return samples[0];
+                while (idx < 0 || idx >= static_cast<int64_t>(count)) {
+                    if (idx < 0) idx = -idx;
+                    if (idx >= static_cast<int64_t>(count)) idx = 2 * static_cast<int64_t>(count) - 2 - idx;
+                }
+                return samples[static_cast<size_t>(idx)];
+            };
+
+            // Compute exact 400-point DFT via Bluestein or zero-padded? NO: n_fft=400 is NOT 512!
+            // Using 512-FFT would shift frequency bins! Compute exact 400-point real DFT using
+            // precomputed cos/sin basis (201 x 400 = 80,400 floats, ~320 KB, SIMD friendly!).
+            std::vector<float> log_mel(static_cast<size_t>(kNumMelBins) * static_cast<size_t>(frames), 0.0f);
+            std::vector<float> windowed(static_cast<size_t>(kNFft));
+            std::vector<float> power_spec(static_cast<size_t>(kNFft / 2 + 1));
+
+            float max_val = -1e30f;
+            for (int f = 0; f < frames; ++f) {
+                const int64_t start = static_cast<int64_t>(f) * kHop - kPad;
+                for (int n = 0; n < kNFft; ++n) {
+                    windowed[static_cast<size_t>(n)] = get_reflect(start + n) * window_[static_cast<size_t>(n)];
+                }
+                for (int k = 0; k <= kNFft / 2; ++k) {
+                    const float* c_row = cos_table_.data() + static_cast<size_t>(k) * kNFft;
+                    const float* s_row = sin_table_.data() + static_cast<size_t>(k) * kNFft;
+                    float re = 0.0f;
+                    float im = 0.0f;
+                    for (int n = 0; n < kNFft; ++n) {
+                        const float x = windowed[static_cast<size_t>(n)];
+                        re += x * c_row[n];
+                        im -= x * s_row[n];
+                    }
+                    power_spec[static_cast<size_t>(k)] = re * re + im * im;
+                }
+                for (int m = 0; m < kNumMelBins; ++m) {
+                    double e = 0.0;
+                    for (const auto& kv : mel_filters_[static_cast<size_t>(m)]) {
+                        e += static_cast<double>(power_spec[static_cast<size_t>(kv.first)]) *
+                             static_cast<double>(kv.second);
+                    }
+                    const float lm = std::log10(std::max(static_cast<float>(e), 1e-10f));
+                    log_mel[static_cast<size_t>(m) * static_cast<size_t>(frames) + static_cast<size_t>(f)] = lm;
+                    if (lm > max_val) max_val = lm;
+                }
+            }
+
+            const float floor_val = max_val - 8.0f;
+            for (float& v : log_mel) {
+                if (v < floor_val) v = floor_val;
+                v = (v + 4.0f) * 0.25f;
+            }
+            return log_mel;
+        }
+
+        // Incremental Whisper Mel for P2 streaming:
+        // Keeps raw pre-clamp log10 Mel frames in frame-major [frames, 128] cache (`raw_cache`),
+        // only recomputing the last 2 boundary frames + newly appended frames, then emits normalized
+        // [128, out_frames] row-major buffer bit-identical to full compute().
+        std::vector<float> compute_incremental(
+            const float* samples,
+            size_t count,
+            std::vector<float>& raw_cache,
+            int& cached_frames,
+            int& out_frames
+        ) const {
+            if (!samples || count == 0) {
+                out_frames = 0;
+                return {};
+            }
+            const int total_stft_frames = 1 + static_cast<int>(count / static_cast<size_t>(kHop));
+            const int frames = total_stft_frames - 1;
+            if (frames <= 0) {
+                out_frames = 0;
+                return {};
+            }
+            out_frames = frames;
+
+            auto get_reflect = [&](int64_t idx) -> float {
+                if (count == 1) return samples[0];
+                while (idx < 0 || idx >= static_cast<int64_t>(count)) {
+                    if (idx < 0) idx = -idx;
+                    if (idx >= static_cast<int64_t>(count)) idx = 2 * static_cast<int64_t>(count) - 2 - idx;
+                }
+                return samples[static_cast<size_t>(idx)];
+            };
+
+            const int start_f = (cached_frames > 2 && cached_frames <= frames) ? (cached_frames - 2) : 0;
+            raw_cache.resize(static_cast<size_t>(frames) * static_cast<size_t>(kNumMelBins));
+            std::vector<float> windowed(static_cast<size_t>(kNFft));
+            std::vector<float> power_spec(static_cast<size_t>(kNFft / 2 + 1));
+
+            for (int f = start_f; f < frames; ++f) {
+                const int64_t start = static_cast<int64_t>(f) * kHop - kPad;
+                for (int n = 0; n < kNFft; ++n) {
+                    windowed[static_cast<size_t>(n)] = get_reflect(start + n) * window_[static_cast<size_t>(n)];
+                }
+                for (int k = 0; k <= kNFft / 2; ++k) {
+                    const float* c_row = cos_table_.data() + static_cast<size_t>(k) * kNFft;
+                    const float* s_row = sin_table_.data() + static_cast<size_t>(k) * kNFft;
+                    float re = 0.0f;
+                    float im = 0.0f;
+                    for (int n = 0; n < kNFft; ++n) {
+                        const float x = windowed[static_cast<size_t>(n)];
+                        re += x * c_row[n];
+                        im -= x * s_row[n];
+                    }
+                    power_spec[static_cast<size_t>(k)] = re * re + im * im;
+                }
+                float* dst_frame = raw_cache.data() + static_cast<size_t>(f) * static_cast<size_t>(kNumMelBins);
+                for (int m = 0; m < kNumMelBins; ++m) {
+                    double e = 0.0;
+                    for (const auto& kv : mel_filters_[static_cast<size_t>(m)]) {
+                        e += static_cast<double>(power_spec[static_cast<size_t>(kv.first)]) *
+                             static_cast<double>(kv.second);
+                    }
+                    dst_frame[m] = std::log10(std::max(static_cast<float>(e), 1e-10f));
+                }
+            }
+            cached_frames = frames;
+
+            float max_val = -1e30f;
+            for (float v : raw_cache) {
+                if (v > max_val) max_val = v;
+            }
+            const float floor_val = max_val - 8.0f;
+            std::vector<float> log_mel(static_cast<size_t>(kNumMelBins) * static_cast<size_t>(frames), 0.0f);
+            for (int f = 0; f < frames; ++f) {
+                const float* src_frame = raw_cache.data() + static_cast<size_t>(f) * static_cast<size_t>(kNumMelBins);
+                for (int m = 0; m < kNumMelBins; ++m) {
+                    float v = src_frame[m];
+                    if (v < floor_val) v = floor_val;
+                    log_mel[static_cast<size_t>(m) * static_cast<size_t>(frames) + static_cast<size_t>(f)] =
+                        (v + 4.0f) * 0.25f;
+                }
+            }
+            return log_mel;
+        }
+
+    private:
+        static float hz_to_slaney_mel(float hz) {
+            constexpr float f_min = 0.0f;
+            constexpr float f_sp = 200.0f / 3.0f;
+            constexpr float min_log_hz = 1000.0f;
+            constexpr float min_log_mel = (min_log_hz - f_min) / f_sp;
+            const float logstep = std::log(6.4f) / 27.0f;
+            if (hz >= min_log_hz) {
+                return min_log_mel + std::log(hz / min_log_hz) / logstep;
+            }
+            return (hz - f_min) / f_sp;
+        }
+
+        static float slaney_mel_to_hz(float mel) {
+            constexpr float f_min = 0.0f;
+            constexpr float f_sp = 200.0f / 3.0f;
+            constexpr float min_log_hz = 1000.0f;
+            constexpr float min_log_mel = (min_log_hz - f_min) / f_sp;
+            const float logstep = std::log(6.4f) / 27.0f;
+            if (mel >= min_log_mel) {
+                return min_log_hz * std::exp(logstep * (mel - min_log_mel));
+            }
+            return f_min + f_sp * mel;
+        }
+
+        void init_window() {
+            window_.resize(static_cast<size_t>(kNFft));
+            // Periodic Hann window matching torch.hann_window(400)
+            for (int n = 0; n < kNFft; ++n) {
+                window_[static_cast<size_t>(n)] =
+                    0.5f * (1.0f - std::cos(2.0f * kDspPi * static_cast<float>(n) / static_cast<float>(kNFft)));
+            }
+            const int n_bins = kNFft / 2 + 1;
+            cos_table_.resize(static_cast<size_t>(n_bins) * static_cast<size_t>(kNFft));
+            sin_table_.resize(static_cast<size_t>(n_bins) * static_cast<size_t>(kNFft));
+            for (int k = 0; k < n_bins; ++k) {
+                for (int n = 0; n < kNFft; ++n) {
+                    const float ang = 2.0f * kDspPi * static_cast<float>(k * n) / static_cast<float>(kNFft);
+                    cos_table_[static_cast<size_t>(k) * kNFft + static_cast<size_t>(n)] = std::cos(ang);
+                    sin_table_[static_cast<size_t>(k) * kNFft + static_cast<size_t>(n)] = std::sin(ang);
+                }
+            }
+        }
+
+        void init_slaney_mel_filterbank() {
+            const int n_freqs = kNFft / 2 + 1;  // 201
+            const float mel_min = hz_to_slaney_mel(0.0f);
+            const float mel_max = hz_to_slaney_mel(8000.0f);
+            std::vector<float> mel_pts(static_cast<size_t>(kNumMelBins + 2));
+            std::vector<float> hz_pts(static_cast<size_t>(kNumMelBins + 2));
+            for (int i = 0; i < kNumMelBins + 2; ++i) {
+                mel_pts[static_cast<size_t>(i)] =
+                    mel_min + (mel_max - mel_min) * static_cast<float>(i) / static_cast<float>(kNumMelBins + 1);
+                hz_pts[static_cast<size_t>(i)] = slaney_mel_to_hz(mel_pts[static_cast<size_t>(i)]);
+            }
+
+            mel_filters_.assign(static_cast<size_t>(kNumMelBins), {});
+            for (int m = 0; m < kNumMelBins; ++m) {
+                const float f_left = hz_pts[static_cast<size_t>(m)];
+                const float f_center = hz_pts[static_cast<size_t>(m + 1)];
+                const float f_right = hz_pts[static_cast<size_t>(m + 2)];
+                // Slaney area normalization: 2 / (f_right - f_left)
+                const float enorm = 2.0f / (f_right - f_left);
+                auto& filt = mel_filters_[static_cast<size_t>(m)];
+                for (int k = 0; k < n_freqs; ++k) {
+                    const float fft_freq =
+                        (static_cast<float>(kSampleRate) * 0.5f) * static_cast<float>(k) / static_cast<float>(n_freqs - 1);
+                    const float down_slope = (fft_freq - f_left) / (f_center - f_left);
+                    const float up_slope = (f_right - fft_freq) / (f_right - f_center);
+                    const float w = std::max(0.0f, std::min(down_slope, up_slope)) * enorm;
+                    if (w > 1e-12f) {
+                        filt.emplace_back(k, w);
+                    }
+                }
+            }
+        }
+
+        std::vector<float> window_;
+        std::vector<float> cos_table_;
+        std::vector<float> sin_table_;
+        std::vector<std::vector<std::pair<int, float>>> mel_filters_;
+    };
+
+// Unified Kaldi-compatible 80-dim log-Mel Fbank extractor for 3D-Speaker CAM++
+// (Povey, scale=1.0, high_freq=8000, per-utterance CMN).
 class KaldiFbankExtractor {
 public:
     struct Config {
@@ -278,15 +585,6 @@ public:
         bool apply_utterance_cmn = false;
     };
 
-    static Config funasr_config() {
-        Config c;
-        c.high_freq = 8000.0f;
-        c.sample_scale = 32768.0f;
-        c.use_hamming = true;
-        c.apply_utterance_cmn = false;
-        return c;
-    }
-
     static Config campp_config() {
         Config c;
         c.high_freq = 8000.0f;
@@ -296,7 +594,7 @@ public:
         return c;
     }
 
-    explicit KaldiFbankExtractor(const Config& cfg = funasr_config()) : cfg_(cfg) {
+    explicit KaldiFbankExtractor(const Config& cfg = campp_config()) : cfg_(cfg) {
         init_window();
         init_mel_filterbank();
     }
@@ -334,7 +632,7 @@ public:
                 fft_buf[static_cast<size_t>(i)] = std::complex<float>(0.0f, 0.0f);
             }
 
-            fft_inplace(fft_buf);
+            offline_ai::fft_inplace(fft_buf);
 
             for (int k = 0; k <= cfg_.fft_size / 2; ++k) {
                 const float re = fft_buf[static_cast<size_t>(k)].real();
@@ -366,42 +664,6 @@ public:
             }
         }
         return feats;
-    }
-
-    static std::vector<float> apply_lfr(
-        const std::vector<float>& fbank,
-        int num_frames,
-        int feat_dim,
-        int lfr_m,
-        int lfr_n,
-        int& out_lfr_frames
-    ) {
-        if (num_frames <= 0 || fbank.empty()) {
-            out_lfr_frames = 0;
-            return {};
-        }
-        const int left_pad = (lfr_m - 1) / 2;
-        const int padded_len = num_frames + left_pad;
-        out_lfr_frames = static_cast<int>(std::ceil(static_cast<double>(num_frames) / static_cast<double>(lfr_n)));
-        const int out_dim = feat_dim * lfr_m;
-        std::vector<float> out(static_cast<size_t>(out_lfr_frames) * static_cast<size_t>(out_dim), 0.0f);
-
-        auto get_padded_row = [&](int idx) -> const float* {
-            const int src_idx = std::max(0, std::min(num_frames - 1, idx - left_pad));
-            return fbank.data() + static_cast<size_t>(src_idx) * static_cast<size_t>(feat_dim);
-        };
-
-        for (int t = 0; t < out_lfr_frames; ++t) {
-            float* dst = out.data() + static_cast<size_t>(t) * static_cast<size_t>(out_dim);
-            const int base = t * lfr_n;
-            for (int k = 0; k < lfr_m; ++k) {
-                const int p_idx = std::min(padded_len - 1, base + k);
-                std::memcpy(dst + static_cast<size_t>(k) * static_cast<size_t>(feat_dim),
-                            get_padded_row(p_idx),
-                            static_cast<size_t>(feat_dim) * sizeof(float));
-            }
-        }
-        return out;
     }
 
 private:
@@ -440,30 +702,6 @@ private:
                 const float down = (right_mel - mel) / (right_mel - center_mel);
                 const float weight = std::max(0.0f, std::min(up, down));
                 if (weight > 0.0f) filt.emplace_back(k, weight);
-            }
-        }
-    }
-
-    static void fft_inplace(std::vector<std::complex<float>>& a) {
-        const size_t n = a.size();
-        for (size_t i = 1, j = 0; i < n; ++i) {
-            size_t bit = n >> 1;
-            for (; j & bit; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) std::swap(a[i], a[j]);
-        }
-        for (size_t len = 2; len <= n; len <<= 1) {
-            const float ang = -2.0f * kDspPi / static_cast<float>(len);
-            const std::complex<float> wlen(std::cos(ang), std::sin(ang));
-            for (size_t i = 0; i < n; i += len) {
-                std::complex<float> w(1.0f, 0.0f);
-                for (size_t j = 0; j < len / 2; ++j) {
-                    const std::complex<float> u = a[i + j];
-                    const std::complex<float> v = a[i + j + len / 2] * w;
-                    a[i + j] = u + v;
-                    a[i + j + len / 2] = u - v;
-                    w *= wlen;
-                }
             }
         }
     }

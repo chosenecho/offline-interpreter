@@ -106,6 +106,12 @@ SegmentTurnsResult LocalSegmenterEngine::segment_turns(
         return res;
     }
     res = postprocess_logits(logits, total_frames, num_classes, used_samples, sr, streaming_probe);
+    if (!streaming_probe && count > used_samples) {
+        if (!res.turns.empty()) {
+            res.turns.back().end_sample = static_cast<int>(count);
+        }
+        res.cut_sample = static_cast<int>(count);
+    }
     res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0
     ).count();
@@ -241,14 +247,12 @@ SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
     }
 
     const int margin_samples = static_cast<int>(std::llround(0.08 * static_cast<double>(sr)));  // ±80 ms
-    auto materialize = [&](const RawTurn& t) -> LocalTurnSegment {
+    auto materialize = [&](const RawTurn& t, int start_sample, int end_sample) -> LocalTurnSegment {
         LocalTurnSegment seg;
         seg.local_speaker = t.local_spk;
         seg.frame_hop_samples = hop_samples;
-        const int raw_start = static_cast<int>(std::llround(t.start_frame * samples_per_frame));
-        const int raw_end = static_cast<int>(std::llround(t.end_frame * samples_per_frame));
-        seg.start_sample = std::max(0, raw_start - margin_samples);
-        seg.end_sample = std::min(static_cast<int>(used_samples), raw_end + margin_samples);
+        seg.start_sample = std::max(0, start_sample);
+        seg.end_sample = std::max(seg.start_sample, std::min(static_cast<int>(used_samples), end_sample));
 
         const int seg_start_f = std::max(0, seg.start_sample / hop_samples);
         const int seg_end_f = std::min(valid_frames, (seg.end_sample + hop_samples - 1) / hop_samples);
@@ -276,31 +280,60 @@ SegmentTurnsResult LocalSegmenterEngine::postprocess_logits(
         return seg;
     };
 
+    // Enforce 100% lossless sample coverage across [0, coverage_end) so Reverb silence frames or
+    // filtered <0.55s fragments never silently drop speech before ASR, while clean_mask stays
+    // strictly limited to Reverb's non-overlapping speaker-active frames for CAM++.
+    auto emit_lossless = [&](size_t emit_count, int coverage_end, bool pad_end_margin) {
+        if (emit_count == 0) return;
+        std::vector<int> starts(emit_count, 0);
+        std::vector<int> ends(emit_count, 0);
+        for (size_t i = 0; i < emit_count; ++i) {
+            const int raw_s = static_cast<int>(std::llround(turns[i].start_frame * samples_per_frame));
+            const int raw_e = static_cast<int>(std::llround(turns[i].end_frame * samples_per_frame));
+            starts[i] = std::max(0, raw_s - margin_samples);
+            ends[i] = std::min(static_cast<int>(used_samples), raw_e + margin_samples);
+        }
+        starts[0] = 0;
+        for (size_t i = 0; i + 1 < emit_count; ++i) {
+            if (ends[i] < starts[i + 1]) {
+                const int mid = (ends[i] + starts[i + 1]) / 2;
+                ends[i] = std::min(static_cast<int>(used_samples), mid + margin_samples);
+                starts[i + 1] = std::max(0, mid - margin_samples);
+            }
+        }
+        const int target_end = std::min(
+            static_cast<int>(used_samples),
+            coverage_end + (pad_end_margin ? margin_samples : 0)
+        );
+        if (ends[emit_count - 1] < target_end) {
+            ends[emit_count - 1] = target_end;
+        }
+        for (size_t i = 0; i < emit_count; ++i) {
+            res.turns.push_back(materialize(turns[i], starts[i], ends[i]));
+        }
+    };
+
     if (streaming_probe) {
         // Preemptive switch check: emit completed pre-switch turn(s) only when
-        // prior turn >= 1.20s, trailing speaker active >= 1.00s, AND prior stopped >= 0.50s ago.
+        // prior turn >= 1.50s, trailing speaker active >= 1.40s, AND prior stopped >= 0.50s ago.
         if (turns.size() >= 2) {
             const RawTurn& last = turns.back();
             const RawTurn& prev = turns[turns.size() - 2];
             const double prev_dur_sec = static_cast<double>(prev.end_frame - prev.start_frame) * frame_sec;
             const double new_active_sec = static_cast<double>(last.end_frame - last.start_frame) * frame_sec;
             const double prev_stopped_sec = static_cast<double>(valid_frames - prev.end_frame) * frame_sec;
-            if (last.local_spk != prev.local_spk && prev_dur_sec >= 1.20 && new_active_sec >= 1.00 &&
+            if (last.local_spk != prev.local_spk && prev_dur_sec >= 1.50 && new_active_sec >= 1.40 &&
                 prev_stopped_sec >= 0.50) {
-                for (size_t i = 0; i + 1 < turns.size(); ++i) {
-                    res.turns.push_back(materialize(turns[i]));
-                }
                 res.cut_sample = std::max(
                     0,
                     std::min(static_cast<int>(used_samples),
                              static_cast<int>(std::llround(last.start_frame * samples_per_frame)))
                 );
+                emit_lossless(turns.size() - 1, res.cut_sample, true);
             }
         }
     } else {
-        for (const auto& t : turns) {
-            res.turns.push_back(materialize(t));
-        }
+        emit_lossless(turns.size(), static_cast<int>(used_samples), false);
         res.cut_sample = static_cast<int>(used_samples);
     }
 

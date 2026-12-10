@@ -6,6 +6,7 @@ import {
   SPEAKER_PALETTE,
   SpeakerColorSwatch,
   SubtitleRecord,
+  SubtitleSentenceItem,
 } from '../model/InterpreterModels';
 import { InterpreterAppStore, interpreterStore } from '../viewmodel/InterpreterState';
 
@@ -51,7 +52,7 @@ export struct TranscriptStreamView {
     }
     const last: SubtitleRecord = list[list.length - 1];
     const transLen: number = last.translatedText !== null ? last.translatedText.length : 0;
-    return `${list.length}_${last.id}_${last.originalText.length}_${transLen}`;
+    return `${list.length}_${last.id}_${last.sentences.length}_${last.originalText.length}_${last.unstableTail.length}_${transLen}`;
   }
 
   @Monitor('streamTailSignature')
@@ -376,7 +377,12 @@ export struct TranscriptStreamView {
             .fontColor($r('sys.color.font_tertiary'))
         }
 
-        if (this.storeRef.playingSubtitleId === record.id) {
+        if (record.isStreamingAsr) {
+          Text('实时听写中')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.fluid_blue'))
+        } else if (this.storeRef.playingSubtitleId === record.id) {
           Text('播报中')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
@@ -385,7 +391,7 @@ export struct TranscriptStreamView {
 
         Blank()
 
-        if (record.translatedText !== null && record.translatedText.length > 0) {
+        if (!record.isStreamingAsr && record.translatedText !== null && record.translatedText.length > 0) {
           Button() {
             SymbolGlyph($r('sys.symbol.speaker_wave_2'))
               .fontSize(15)
@@ -420,39 +426,119 @@ export struct TranscriptStreamView {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // 原文注脚
-      Text(record.originalText)
-        .fontSize(this.storeRef.largeSubtitleFont ? 16 : 13)
-        .fontColor($r('sys.color.font_secondary'))
-        .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19)
-        .width('100%')
+      // 句级交替展示（英1→中1→英2→中2），末尾带灰字实时听写
+      if (record.sentences.length > 0) {
+        Column({ space: 10 }) {
+          ForEach(
+            record.sentences,
+            (sent: SubtitleSentenceItem) => {
+              Column({ space: 3 }) {
+                Text(sent.source)
+                  .fontSize(this.storeRef.largeSubtitleFont ? 16 : 13)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19)
+                  .width('100%')
 
-      // 译文主角
-      if (record.translatedText !== null && record.translatedText.length > 0) {
-        Text(record.translatedText)
-          .fontSize(this.storeRef.largeSubtitleFont ? 24 : 19)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_primary'))
-          .lineHeight(this.storeRef.largeSubtitleFont ? 35 : 28)
-          .width('100%')
-      } else if (record.isTranslating) {
-        Column({ space: 7 }) {
-          Row()
-            .width('82%')
-            .height(14)
-            .borderRadius(7)
-            .backgroundColor($r('app.color.shimmer_base'))
-            .opacity(this.shimmerOpacity())
-          Row()
-            .width('52%')
-            .height(14)
-            .borderRadius(7)
-            .backgroundColor($r('app.color.shimmer_base'))
-            .opacity(this.shimmerOpacity() * 0.8)
+                if (sent.translation.length > 0) {
+                  Text(sent.translation)
+                    .fontSize(this.storeRef.largeSubtitleFont ? 24 : 19)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_primary'))
+                    .lineHeight(this.storeRef.largeSubtitleFont ? 35 : 28)
+                    .width('100%')
+                } else if (sent.state === 'translating') {
+                  Column({ space: 6 }) {
+                    Row()
+                      .width('76%')
+                      .height(13)
+                      .borderRadius(6)
+                      .backgroundColor($r('app.color.shimmer_base'))
+                      .opacity(this.shimmerOpacity())
+                    Row()
+                      .width('48%')
+                      .height(13)
+                      .borderRadius(6)
+                      .backgroundColor($r('app.color.shimmer_base'))
+                      .opacity(this.shimmerOpacity() * 0.8)
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding({ top: 3, bottom: 2 })
+                } else if (sent.state === 'failed') {
+                  Text('翻译失败')
+                    .fontSize(12)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .onClick(() => {
+                if (sent.translation.length > 0) {
+                  this.storeRef.replaySentenceText(record.id, sent.translation);
+                }
+              })
+            },
+            (sent: SubtitleSentenceItem): string => `${record.id}_${sent.idx}`
+          )
+
+          if (record.isStreamingAsr && record.unstableTail.trim().length > 0) {
+            Text(record.unstableTail)
+              .fontSize(this.storeRef.largeSubtitleFont ? 16 : 13)
+              .fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19)
+              .width('100%')
+          }
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .padding({ top: 4, bottom: 2 })
+      } else {
+        // 尚无已提交句的实时首句灰字听写或兼容旧记录
+        if (record.isStreamingAsr && record.unstableTail.length > 0) {
+          Text() {
+            if (record.originalText.length > 0) {
+              Span(record.originalText)
+                .fontColor($r('sys.color.font_secondary'))
+            }
+            Span(record.unstableTail)
+              .fontColor($r('sys.color.font_tertiary'))
+          }
+          .fontSize(this.storeRef.largeSubtitleFont ? 16 : 13)
+          .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19)
+          .width('100%')
+        } else {
+          Text(record.originalText)
+            .fontSize(this.storeRef.largeSubtitleFont ? 16 : 13)
+            .fontColor($r('sys.color.font_secondary'))
+            .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19)
+            .width('100%')
+        }
+
+        if (record.translatedText !== null && record.translatedText.length > 0) {
+          Text(record.translatedText)
+            .fontSize(this.storeRef.largeSubtitleFont ? 24 : 19)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(record.isStreamingAsr ? $r('sys.color.font_secondary') : $r('sys.color.font_primary'))
+            .lineHeight(this.storeRef.largeSubtitleFont ? 35 : 28)
+            .width('100%')
+        } else if (record.isTranslating && !record.isStreamingAsr) {
+          Column({ space: 7 }) {
+            Row()
+              .width('82%')
+              .height(14)
+              .borderRadius(7)
+              .backgroundColor($r('app.color.shimmer_base'))
+              .opacity(this.shimmerOpacity())
+            Row()
+              .width('52%')
+              .height(14)
+              .borderRadius(7)
+              .backgroundColor($r('app.color.shimmer_base'))
+              .opacity(this.shimmerOpacity() * 0.8)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ top: 4, bottom: 2 })
+        }
       }
 
       if (this.storeRef.showLatencyDebug && this.formatLatencyLine(record).length > 0) {

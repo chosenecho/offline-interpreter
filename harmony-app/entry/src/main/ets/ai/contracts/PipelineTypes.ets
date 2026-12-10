@@ -7,7 +7,7 @@ import {
 
 export type SegmentCause = 'silence' | 'speakerSwitch' | 'maxLength' | 'pause';
 
-export type LanguageBasis = 'manual' | 'script' | 'tentative' | 'unknown';
+export type LanguageBasis = 'manual' | 'model' | 'script' | 'tentative' | 'unknown';
 
 export interface RunIdentity {
   sessionId: string;
@@ -68,6 +68,8 @@ export interface SpeakerRevision {
 export interface SpeakerClusterOutcome {
   speakerId: string | null;
   revisions: SpeakerRevision[];
+  bestSim?: number;
+  secondBestSim?: number;
 }
 
 export interface SpeakerClusterNode {
@@ -89,6 +91,7 @@ export interface ClusterSnapshotState {
 export interface Utterance {
   utteranceId: number;
   recordId: number;
+  sentenceIdx?: number;
   stamp: RunStamp;
   text: string;
   sourceLang: string;
@@ -102,10 +105,57 @@ export interface Utterance {
 export interface TranslationChunk {
   utteranceId: number;
   recordId: number;
+  sentenceIdx?: number;
   text: string;
   final: boolean;
   translateMs?: number;
+  echoedPrompt?: boolean;
   stats?: TranslationMetricStats | null;
+}
+
+export interface PipelinePartialTelemetry {
+  itemId: number;
+  stepIndex: number;
+  wallMs: number;
+  skippedBusy: boolean;
+  stableLen: number;
+  unstableLen: number;
+}
+
+export interface PipelineCommitTelemetry {
+  recordId: number;
+  utteranceId?: number;
+  segmentId: number;
+  role: string;
+  speakerId: string | null;
+  sourceText: string;
+  audioStartMs: number;
+  audioEndMs: number;
+  asrMs: number;
+  speakerMs: number;
+  cause: SegmentCause;
+  wallMs: number;
+}
+
+export interface PipelineTranslationTelemetry {
+  recordId: number;
+  utteranceId: number;
+  sourceText: string;
+  translatedText: string;
+  echoedPrompt: boolean;
+  translateMs: number;
+  prefillMs: number;
+  decodeMs: number;
+  promptTokens: number;
+  cachedTokens: number;
+  genTokens: number;
+  wallMs: number;
+}
+
+export interface PipelineTelemetrySink {
+  onPartialStep(ev: PipelinePartialTelemetry): void;
+  onTurnCommitted(ev: PipelineCommitTelemetry): void;
+  onTranslationCompleted(ev: PipelineTranslationTelemetry): void;
 }
 
 export interface PipelineCallbacks {

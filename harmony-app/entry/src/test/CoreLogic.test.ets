@@ -1,19 +1,25 @@
 import { describe, expect, it } from '@ohos/hypium';
+import { thermal } from '@kit.BasicServicesKit';
 import { NativeTranslateResult } from 'liboffline_ai_napi.so';
 import { RunStamp, SpeakerAnalysis, SpeakerClusterOutcome, SpeechSegment, Transcript, TranslationChunk } from '../main/ets/ai/contracts/PipelineTypes';
+import { mapQwen3LanguageToCode } from '../main/ets/ai/layers/asr/AsrLayer';
 import { detectTextLanguage } from '../main/ets/ai/layers/asr/TextLanguage';
 import { NeuralSegmenterLike, SegmenterOutput } from '../main/ets/ai/layers/segmentation/NeuralSegmenter';
-import { SegmentationLayer } from '../main/ets/ai/layers/segmentation/SegmentationLayer';
+import { SegmentationLayer, StreamingEndpointHandlers } from '../main/ets/ai/layers/segmentation/SegmentationLayer';
 import { VadWatchdog, WatchdogTickResult } from '../main/ets/ai/layers/segmentation/VadWatchdog';
 import { SelfVoiceMatcher } from '../main/ets/ai/layers/speaker/SelfVoiceMatcher';
 import { SpeakerClusterer } from '../main/ets/ai/layers/speaker/SpeakerClusterer';
+import { SpeakerLayer } from '../main/ets/ai/layers/speaker/SpeakerLayer';
 import { HyMtPromptBuilder } from '../main/ets/ai/layers/translation/HyMtPromptBuilder';
 import { TranslationBackendLike, TranslationLayer } from '../main/ets/ai/layers/translation/TranslationLayer';
 import { ClauseSplitter } from '../main/ets/ai/layers/tts/ClauseSplitter';
 import { TtsSynthesisBackend } from '../main/ets/ai/layers/tts/TtsEngine';
 import { TtsLayer } from '../main/ets/ai/layers/tts/TtsLayer';
 import { RoutingPolicy } from '../main/ets/ai/orchestration/RoutingPolicy';
-import { CommitTurnResult, TranscriptAssembler } from '../main/ets/ai/orchestration/TranscriptAssembler';
+import { RunContext } from '../main/ets/ai/orchestration/RunContext';
+import { BufferAudioSource, decodePcm16LeToFloat32 } from '../main/ets/ai/orchestration/AudioSource';
+import { SentenceCommitter, SentenceCommitUpdate, SoftResetHint } from '../main/ets/ai/orchestration/SentenceCommitter';
+import { CommitSentenceResult, CommitTurnResult, TranscriptAssembler } from '../main/ets/ai/orchestration/TranscriptAssembler';
 import { OfflineModelManager } from '../main/ets/download/OfflineModelManager';
 import {
   findForeignVoice,
@@ -25,6 +31,7 @@ import {
   LanguageOption,
   normalizeSourceLangLock,
   SessionGroupSection,
+  SpeakerExtractOutput,
   StoredSessionPayload,
   SubtitleRecord,
   SUPERTONIC_VOICES,
@@ -39,12 +46,37 @@ import {
   groupSessionsByDate,
 } from '../main/ets/model/SessionUtils';
 import { AudioRouteController } from '../main/ets/system/AudioRouteController';
+import { ThermalMonitor } from '../main/ets/system/ThermalMonitor';
+
+class MockCamppSpeakerLayer extends SpeakerLayer {
+  isReady(): boolean {
+    return true;
+  }
+
+  async extractMasked(samples: Float32Array): Promise<SpeakerExtractOutput | null> {
+    let mean: number = 0;
+    for (let i = 0; i < samples.length; i++) {
+      mean += samples[i];
+    }
+    mean = samples.length > 0 ? mean / samples.length : 0;
+    const emb: Float32Array = mean >= 0
+      ? new Float32Array([1, 0, 0, 0])
+      : new Float32Array([0, 1, 0, 0]);
+    return {
+      embedding: emb,
+      cleanDurationSec: samples.length / 16000.0,
+      lowQuality: false,
+    };
+  }
+}
 
 class FakeNeuralSegmenter implements NeuralSegmenterLike {
   private readonly ready: boolean;
+  private readonly splitInTwo: boolean;
 
-  constructor(ready: boolean) {
+  constructor(ready: boolean, splitInTwo: boolean = false) {
     this.ready = ready;
+    this.splitInTwo = splitInTwo;
   }
 
   isReady(): boolean {
@@ -58,6 +90,30 @@ class FakeNeuralSegmenter implements NeuralSegmenterLike {
   async init(_modelManager: OfflineModelManager): Promise<void> {}
 
   async segment(samples: Float32Array, _streamingProbe: boolean): Promise<SegmenterOutput | null> {
+    if (this.splitInTwo && samples.length >= 32000) {
+      const mid: number = Math.floor(samples.length / 2);
+      return {
+        turns: [
+          {
+            samples: samples.slice(0, mid),
+            cleanMask: new Uint8Array(Math.max(1, Math.floor(mid / 270))).fill(1),
+            frameHopSamples: 270,
+            cleanDurationSec: mid / 16000.0,
+            overlapRatio: 0.05,
+            capturedAtMs: Date.now(),
+          },
+          {
+            samples: samples.slice(mid),
+            cleanMask: new Uint8Array(Math.max(1, Math.floor((samples.length - mid) / 270))).fill(1),
+            frameHopSamples: 270,
+            cleanDurationSec: (samples.length - mid) / 16000.0,
+            overlapRatio: 0.0,
+            capturedAtMs: Date.now(),
+          },
+        ],
+        cutSample: samples.length,
+      };
+    }
     return {
       turns: [{
         samples: samples.slice(),
@@ -121,9 +177,6 @@ class FakeTranslationBackend implements TranslationBackendLike {
     this.callCount++;
     let reply: string = '英伟达五月销售额。';
     if (this.callCount === 2) {
-      // Simulate context echo explosion to exercise direct fallback retry
-      reply = '前文参考：Nvidia sales in May.';
-    } else if (this.callCount === 3) {
       reply = '还有超高速公司。';
     }
     onPiece(reply);
@@ -132,7 +185,7 @@ class FakeTranslationBackend implements TranslationBackendLike {
       prefillMs: 12,
       decodeMs: 40,
       promptTokens: 24,
-      cachedTokens: 16,
+      cachedTokens: 22,
       genTokens: 8,
       totalMs: 52,
       backend: 'FakeMT',
@@ -249,27 +302,33 @@ export default function coreLogicTest(): void {
       const builder: HyMtPromptBuilder = new HyMtPromptBuilder();
       const zh = findLanguageOption('zh');
       const fr = findLanguageOption('fr');
-      const p1: string = builder.buildPrompt('Hello world.', zh, 1000);
-      builder.recordSourceOnly('Hello world.', 1000);
-      const p2: string = builder.buildPrompt('I agree with him.', zh, 2000);
+      const p1: string = builder.buildPrompt('Hello world.', zh);
+      const p2: string = builder.buildPrompt('I agree with him.', zh);
       const pFr: string = builder.buildDirectPrompt('Hello world.', fr);
 
       const expectedPrefix: string = '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释';
       expect(p1.indexOf(`${expectedPrefix}：`)).assertEqual(0);
-      expect(p1.indexOf('前文参考') < 0).assertTrue();
-      expect(p2.indexOf(`${expectedPrefix}。`)).assertEqual(0);
-      expect(p2.indexOf('前文参考（仅作语境，勿译）：\nHello world.') > 0).assertTrue();
-      expect(p2.indexOf('待翻译文本：\nI agree with him.') > 0).assertTrue();
+      expect(p1.indexOf('参考上面的信息') < 0).assertTrue();
+      expect(p2.indexOf(`${expectedPrefix}：`)).assertEqual(0);
+      expect(p2.indexOf('Hello world.') < 0).assertTrue();
+      expect(p2.indexOf('参考上面的信息') < 0).assertTrue();
       expect(pFr.indexOf('将以下文本翻译为法语') === 0).assertTrue();
 
-      builder.clear();
-      const pAfterClear: string = builder.buildPrompt('Fresh topic.', zh, 3000);
-      expect(pAfterClear.indexOf(`${expectedPrefix}：`)).assertEqual(0);
-      expect(pAfterClear.indexOf('前文参考') < 0).assertTrue();
-
+      expect(builder.hasEchoedPrompt('仅作语境，勿译：Hello')).assertTrue();
+      expect(builder.hasEchoedPrompt('仅做语境：Hello')).assertTrue();
+      expect(builder.hasEchoedPrompt('参考上面的信息，把下面的文本翻译成中文')).assertTrue();
       expect(builder.sanitizeOutput('[说话人 B]：我同意他的看法。')).assertEqual('我同意他的看法。');
-      expect(builder.sanitizeOutput('待翻译文本：我也同意。')).assertEqual('我也同意。');
+      expect(builder.sanitizeOutput('前文译文\n待翻译文本：我也同意。')).assertEqual('我也同意。');
       expect(builder.sanitizeOutput('译文：我也同意。')).assertEqual('我也同意。');
+
+      // Regression for real-device screenshot leak payload (ASCII colon + newline after marker)
+      const screenshotLeak: string =
+        '但哈佛大学刚刚发布了一项关于职场中人工智能的新研究，作为一名人工智能工程师，我真的感到震惊。\n\n' +
+        '待翻译文本:\n我把我能找到的所有内容都浓缩进了这个视频里。所以我想看看人工智能是如何让工作变慢的。';
+      expect(builder.hasEchoedPrompt(screenshotLeak)).assertTrue();
+      expect(builder.sanitizeOutput(screenshotLeak)).assertEqual(
+        '我把我能找到的所有内容都浓缩进了这个视频里。所以我想看看人工智能是如何让工作变慢的。'
+      );
     });
 
     it('textLidAndClauseSplitterWorkCorrectly', 0, () => {
@@ -396,7 +455,7 @@ export default function coreLogicTest(): void {
           fallbackEmitted.push(seg);
         });
       }
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 6; i++) {
         fallbackLayer.acceptFrame(silenceFrame, stamp, false, (): boolean => true, (): boolean => true, (seg: SpeechSegment): void => {
           fallbackEmitted.push(seg);
         });
@@ -419,15 +478,15 @@ export default function coreLogicTest(): void {
       expect(fallbackEmitted[1].cause).assertEqual('pause');
       expect(fallbackEmitted[1].pauseTail).assertTrue();
 
-      // 2. Neural mode with FakeNeuralSegmenter
-      const neuralLayer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), new FakeNeuralSegmenter(true));
+      // 2. Neural mode with FakeNeuralSegmenter (explicit legacy neural mode)
+      const neuralLayer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), new FakeNeuralSegmenter(true), false);
       const neuralEmitted: SpeechSegment[] = [];
       for (let i = 0; i < 3; i++) {
         neuralLayer.acceptFrame(voiceFrame, stamp, true, (): boolean => true, (): boolean => true, (seg: SpeechSegment): void => {
           neuralEmitted.push(seg);
         });
       }
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 6; i++) {
         neuralLayer.acceptFrame(silenceFrame, stamp, true, (): boolean => true, (): boolean => true, (seg: SpeechSegment): void => {
           neuralEmitted.push(seg);
         });
@@ -609,11 +668,586 @@ export default function coreLogicTest(): void {
 
       expect(chunks1[chunks1.length - 1].final).assertTrue();
       expect(chunks1[chunks1.length - 1].text).assertEqual('英伟达五月销售额。');
-      // Utterance 2 should first receive context prompt, detect echo '前文参考', clear context & fallback cleanly
-      expect(fakeMt.seenPrompts.length).assertEqual(3);
-      expect(fakeMt.seenPrompts[1].indexOf('Nvidia sales in May.') > 0).assertTrue();
+      // Pure single-sentence direct translation: 1 call per utterance, never injects previous sentence
+      expect(fakeMt.seenPrompts.length).assertEqual(2);
+      expect(fakeMt.seenPrompts[1].indexOf('Nvidia sales in May.') < 0).assertTrue();
+      expect(fakeMt.seenPrompts[1].indexOf('将以下文本翻译为中文') === 0).assertTrue();
       expect(chunks2[chunks2.length - 1].final).assertTrue();
       expect(chunks2[chunks2.length - 1].text).assertEqual('还有超高速公司。');
+    });
+
+    it('qwen3LanguageMappingAndModelLidRouting', 0, () => {
+      expect(mapQwen3LanguageToCode('Chinese')).assertEqual('zh');
+      expect(mapQwen3LanguageToCode(' english ')).assertEqual('en');
+      expect(mapQwen3LanguageToCode('Japanese')).assertEqual('ja');
+      expect(mapQwen3LanguageToCode('Korean')).assertEqual('ko');
+      expect(mapQwen3LanguageToCode('Cantonese')).assertEqual('yue');
+      expect(mapQwen3LanguageToCode('French')).assertEqual('fr');
+      expect(mapQwen3LanguageToCode('German')).assertEqual('de');
+      expect(mapQwen3LanguageToCode('Spanish')).assertEqual('es');
+      expect(mapQwen3LanguageToCode('Russian')).assertEqual('ru');
+      expect(mapQwen3LanguageToCode('Portuguese')).assertEqual('pt');
+      expect(mapQwen3LanguageToCode('Italian')).assertEqual('it');
+      expect(mapQwen3LanguageToCode('Thai')).assertEqual('th');
+      expect(mapQwen3LanguageToCode('Vietnamese')).assertEqual('vi');
+      expect(mapQwen3LanguageToCode('')).assertEqual('');
+      expect(mapQwen3LanguageToCode('Klingon')).assertEqual('');
+
+      const sens = findSensitivityConfig('STANDARD');
+      const otherAnalysis: SpeakerAnalysis = {
+        segmentId: 2, embedding: null, selfSimilarity: 0.20,
+        cleanSec: 2.0, overlapRatio: 0, lowQuality: false, speakerMs: 25,
+      };
+      const enModelTranscript: Transcript = {
+        segmentId: 2, text: 'Hello team.', partial: false,
+        lang: 'en', langBasis: 'model', backend: 'qwen3-asr', asrMs: 85,
+      };
+      // Model-reported LID is trusted: when target is already 'en', OTHER speaker skips translation
+      const sameLangOther = RoutingPolicy.decide(enModelTranscript, otherAnalysis, 'en', true, sens);
+      expect(sameLangOther.role).assertEqual('OTHER');
+      expect(sameLangOther.shouldTranslate).assertFalse();
+
+      // When target is 'zh', OTHER speaker triggers translation
+      const diffLangOther = RoutingPolicy.decide(enModelTranscript, otherAnalysis, 'zh', true, sens);
+      expect(diffLangOther.role).assertEqual('OTHER');
+      expect(diffLangOther.shouldTranslate).assertTrue();
+
+      // Without self voiceprint, trusted model LID matching target degrades to SELF
+      const fallbackSelf = RoutingPolicy.decide(enModelTranscript, otherAnalysis, 'en', false, sens);
+      expect(fallbackSelf.role).assertEqual('SELF');
+      expect(fallbackSelf.shouldTranslate).assertFalse();
+    });
+
+    it('p2StreamingEndpointAndLivePartialAssembler', 0, () => {
+      const stamp: RunStamp = makeTestStamp(1);
+      const voiceFrame: Float32Array = new Float32Array(3200).fill(0.2);   // 200ms
+      const silenceFrame: Float32Array = new Float32Array(3200).fill(0.0); // 200ms
+
+      const layer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), new FakeNeuralSegmenter(false), true);
+      expect(layer.isStreamingEndpointMode()).assertTrue();
+      expect(layer.isNeuralReady()).assertFalse();
+
+      let startedId: number = 0;
+      let streamedSamples: number = 0;
+      let endedSeg: SpeechSegment | null = null;
+      let hadSplit: boolean = false;
+
+      const handlers: StreamingEndpointHandlers = {
+        onUtteranceStart: (segmentId: number, _s: RunStamp, preRollAudio: Float32Array): void => {
+          startedId = segmentId;
+          streamedSamples += preRollAudio.length;
+        },
+        onUtteranceAudio: (segmentId: number, _s: RunStamp, liveFrame: Float32Array): void => {
+          expect(segmentId).assertEqual(startedId);
+          streamedSamples += liveFrame.length;
+        },
+        onUtteranceEnd: (_segmentId: number, seg: SpeechSegment | null, hadValleySplit: boolean): void => {
+          endedSeg = seg;
+          hadSplit = hadValleySplit;
+        },
+      };
+
+      // Leading silence (preRoll), 4 voice frames (800ms), then 6 silence frames (1200ms > 1150ms)
+      layer.acceptStreamingFrame(silenceFrame, stamp, handlers);
+      for (let i = 0; i < 4; i++) {
+        layer.acceptStreamingFrame(voiceFrame, stamp, handlers);
+      }
+      for (let i = 0; i < 6; i++) {
+        layer.acceptStreamingFrame(silenceFrame, stamp, handlers);
+      }
+
+      expect(startedId > 0).assertTrue();
+      expect(endedSeg !== null).assertTrue();
+      expect(hadSplit).assertFalse();
+      // Lossless invariant: total streamed PCM == final endpoint segment PCM
+      expect(streamedSamples).assertEqual(endedSeg!.samples.length);
+
+      // Live partial assembler: step 0 (unstable only) -> step 2 (stable + unstable) -> final commit in-place
+      const assembler: TranscriptAssembler = new TranscriptAssembler(0);
+      const zh = findLanguageOption('zh');
+      const itemId: number = assembler.allocateRecordId();
+      expect(assembler.upsertLivePartial(itemId, '', 'en', 1000, 'Hello world', true)).assertTrue();
+      expect(assembler.getSubtitles().length).assertEqual(1);
+      expect(assembler.getSubtitles()[0].isStreamingAsr).assertTrue();
+      expect(assembler.getSubtitles()[0].isTranslating).assertFalse();
+      expect(assembler.getSubtitles()[0].originalText).assertEqual('');
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual('Hello world');
+
+      assembler.upsertLivePartial(itemId, 'Hello', 'en', 1200, ' world today', true);
+      expect(assembler.getSubtitles()[0].originalText).assertEqual('Hello');
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual(' world today');
+
+      const commit: CommitTurnResult = assembler.commitTurn({
+        itemId: itemId,
+        transcript: {
+          segmentId: startedId,
+          text: 'Hello world today.',
+          partial: false,
+          lang: 'en',
+          langBasis: 'model',
+          backend: 'qwen3-asr',
+          asrMs: 320,
+        },
+        decision: { role: 'OTHER', similarity: null, reason: 'model', shouldTranslate: true },
+        speakerId: 'spk_a',
+        stamp: stamp,
+        targetLang: zh,
+        turnDurMs: 1800,
+        turnCapturedAtMs: 2000,
+        speakerMs: 30,
+        pauseTail: false,
+      });
+      expect(commit.emitted !== null).assertTrue();
+      expect(assembler.getSubtitles().length).assertEqual(1);
+      expect(assembler.getSubtitles()[0].id).assertEqual(itemId);
+      expect(assembler.getSubtitles()[0].isStreamingAsr).assertFalse();
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual('');
+      expect(assembler.getSubtitles()[0].isTranslating).assertTrue();
+      expect(assembler.getSubtitles()[0].originalText).assertEqual('Hello world today.');
+
+      // Live translation preview updates in-place while streaming, and a rendered live card
+      // never teleports/merges upward into an unclosed previous card when finalized.
+      const unclosedId: number = assembler.allocateRecordId();
+      assembler.commitTurn({
+        itemId: unclosedId,
+        transcript: {
+          segmentId: 50, text: 'We are looking at', partial: false,
+          lang: 'en', langBasis: 'model', backend: 'qwen3-asr', asrMs: 100,
+        },
+        decision: { role: 'OTHER', similarity: null, reason: 'model', shouldTranslate: true },
+        speakerId: 'spk_a',
+        stamp: stamp,
+        targetLang: zh,
+        turnDurMs: 1000,
+        turnCapturedAtMs: 3000,
+        speakerMs: 20,
+        pauseTail: false,
+        cause: 'maxLength',
+      });
+      const liveNextId: number = assembler.allocateRecordId();
+      assembler.upsertLivePartial(liveNextId, 'the next generation', 'en', 3100, ' of models', true, true);
+      expect(assembler.upsertLiveTranslationPreview(liveNextId, '下一代模型', 3150, true)).assertTrue();
+      const liveCardIdx: number = assembler.getSubtitles().length - 1;
+      expect(assembler.getSubtitles()[liveCardIdx].translatedText).assertEqual('下一代模型');
+      assembler.commitTurn({
+        itemId: liveNextId,
+        transcript: {
+          segmentId: 51, text: 'the next generation of models.', partial: false,
+          lang: 'en', langBasis: 'model', backend: 'qwen3-asr', asrMs: 120,
+        },
+        decision: { role: 'OTHER', similarity: null, reason: 'model', shouldTranslate: true },
+        speakerId: 'spk_a',
+        stamp: stamp,
+        targetLang: zh,
+        turnDurMs: 1200,
+        turnCapturedAtMs: 4200,
+        speakerMs: 20,
+        pauseTail: false,
+        cause: 'silence',
+      });
+      // Must stay as its own card (3 cards total) and NOT disappear into unclosedId!
+      expect(assembler.getSubtitles().length).assertEqual(3);
+      expect(assembler.getSubtitles()[2].id).assertEqual(liveNextId);
+      expect(assembler.getSubtitles()[2].isStreamingAsr).assertFalse();
+      expect(assembler.getSubtitles()[2].originalText).assertEqual('the next generation of models.');
+
+      // Back-to-back maxLength synthetic-period continuation should merge into one paragraph (for non-live fragments)
+      const prevMaxLen = new SubtitleRecord(
+        20, 'OTHER', 'en', 'We have deep expertise across the entire spectrum.', null, false, 'spk_a', null, null, 3000
+      );
+      expect(TranscriptAssembler.shouldMergeWithPrevious(
+        prevMaxLen, 'OTHER', 'spk_a', 50, 'maxLength', 'Of technology and business that we need.'
+      )).assertTrue();
+      // Genuine silence pause after a closed sentence should still start a new paragraph
+      expect(TranscriptAssembler.shouldMergeWithPrevious(
+        prevMaxLen, 'OTHER', 'spk_a', 50, 'silence', 'Of course we should start a new topic.'
+      )).assertFalse();
+    });
+
+    it('p2HybridReverbRefineSplitsGluedSpeakers', 0, async () => {
+      const stamp: RunStamp = makeTestStamp(2);
+      const audio4s: Float32Array = new Float32Array(64000).fill(0.1);
+      const baseSeg: SpeechSegment = {
+        segmentId: 7,
+        stamp: stamp,
+        startMs: 1000,
+        endMs: 5000,
+        capturedAtMs: 5000,
+        samples: audio4s,
+        cleanMask: new Uint8Array(0),
+        frameHopSamples: 270,
+        cleanDurationSec: 4.0,
+        overlapRatio: 0,
+        cause: 'silence',
+        pauseTail: false,
+      };
+
+      // 1-speaker case: keeps segmentId & audio intact while attaching Reverb cleanMask
+      const singleLayer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), new FakeNeuralSegmenter(true, false), true);
+      expect(singleLayer.isNeuralReady()).assertTrue();
+      const singleRefined: SpeechSegment[] = await singleLayer.refineEndedSegment(baseSeg);
+      expect(singleRefined.length).assertEqual(1);
+      expect(singleRefined[0].segmentId).assertEqual(7);
+      expect(singleRefined[0].cleanMask.length > 0).assertTrue();
+
+      // 2-speaker glued case: splits into 2 clean single-speaker SpeechSegments (Turn 0 keeps live segmentId)
+      const splitLayer: SegmentationLayer = new SegmentationLayer(new VadWatchdog(), new FakeNeuralSegmenter(true, true), true);
+      const splitRefined: SpeechSegment[] = await splitLayer.refineEndedSegment(baseSeg);
+      expect(splitRefined.length).assertEqual(2);
+      expect(splitRefined[0].segmentId).assertEqual(7);
+      expect(splitRefined[0].cause).assertEqual('speakerSwitch');
+      expect(splitRefined[0].cleanMask.length > 0).assertTrue();
+      expect(splitRefined[1].segmentId !== 7).assertTrue();
+      expect(splitRefined[1].cause).assertEqual('silence');
+      expect(splitRefined[0].samples.length + splitRefined[1].samples.length).assertEqual(audio4s.length);
+    });
+
+    it('camppSlidingWindowSplitsMultiSpeakerUtterance', 0, async () => {
+      const spkLayer: MockCamppSpeakerLayer = new MockCamppSpeakerLayer();
+      const stamp: RunStamp = makeTestStamp(3);
+
+      // 1) Pure single speaker (6.0s of +0.2): must stay 1 turn
+      const pureA: Float32Array = new Float32Array(96000).fill(0.2);
+      const pureSeg: SpeechSegment = {
+        segmentId: 10,
+        stamp: stamp,
+        startMs: 0,
+        endMs: 6000,
+        capturedAtMs: 6000,
+        samples: pureA,
+        cleanMask: new Uint8Array(0),
+        frameHopSamples: 270,
+        cleanDurationSec: 6.0,
+        overlapRatio: 0,
+        cause: 'silence',
+        pauseTail: false,
+      };
+      const pureOut: SpeechSegment[] = await spkLayer.splitBySpeakerChange(pureSeg);
+      expect(pureOut.length).assertEqual(1);
+      expect(pureOut[0].segmentId).assertEqual(10);
+
+      // 2) Glued A (3.0s, +0.2) + 120ms silence valley + B (3.0s, -0.2): must split near 3.0s!
+      const glued: Float32Array = new Float32Array(96000);
+      glued.fill(0.2, 0, 47000);
+      glued.fill(0.0, 47000, 49000);
+      glued.fill(-0.2, 49000, 96000);
+      const gluedSeg: SpeechSegment = {
+        segmentId: 11,
+        stamp: stamp,
+        startMs: 1000,
+        endMs: 7000,
+        capturedAtMs: 7000,
+        samples: glued,
+        cleanMask: new Uint8Array(0),
+        frameHopSamples: 270,
+        cleanDurationSec: 6.0,
+        overlapRatio: 0,
+        cause: 'maxLength',
+        pauseTail: false,
+      };
+      const splitOut: SpeechSegment[] = await spkLayer.splitBySpeakerChange(gluedSeg);
+      expect(splitOut.length).assertEqual(2);
+      expect(splitOut[0].segmentId).assertEqual(11);
+      expect(splitOut[0].cause).assertEqual('speakerSwitch');
+      expect(splitOut[1].cause).assertEqual('maxLength');
+      expect(splitOut[0].samples.length + splitOut[1].samples.length).assertEqual(glued.length);
+      expect(Math.abs(splitOut[0].samples.length - 48000) <= 6400).assertTrue();
+
+      // 3) Lightweight mid-stream probe: pure single speaker => 0; glued A+B => cut near 3.0s
+      const pureProbeCut: number = await spkLayer.probeMidStreamSpeakerSwitch(pureA);
+      expect(pureProbeCut).assertEqual(0);
+      const gluedProbeCut: number = await spkLayer.probeMidStreamSpeakerSwitch(glued);
+      expect(gluedProbeCut > 0 && Math.abs(gluedProbeCut - 48000) <= 6400).assertTrue();
+    });
+
+    it('audioSourceDecodesPcmAndWavAndFeedsTrailingSilence', 0, async () => {
+      // 1. Raw PCM16LE decode
+      const rawPcm: ArrayBuffer = new ArrayBuffer(8);
+      const pcmView: DataView = new DataView(rawPcm);
+      pcmView.setInt16(0, 16384, true);
+      pcmView.setInt16(2, -16384, true);
+      pcmView.setInt16(4, 0, true);
+      pcmView.setInt16(6, 32767, true);
+      const decodedPcm: Float32Array = decodePcm16LeToFloat32(rawPcm);
+      expect(decodedPcm.length).assertEqual(4);
+      expect(Math.abs(decodedPcm[0] - 0.5) < 0.001).assertTrue();
+      expect(Math.abs(decodedPcm[1] + 0.5) < 0.001).assertTrue();
+
+      // 2. Standard 44-byte WAV header skip
+      const wavBuf: ArrayBuffer = new ArrayBuffer(44 + 4);
+      const wavBytes: Uint8Array = new Uint8Array(wavBuf);
+      // 'RIFF' ... 'WAVE' ... 'data'
+      wavBytes.set([0x52, 0x49, 0x46, 0x46], 0);
+      wavBytes.set([0x57, 0x41, 0x56, 0x45], 8);
+      wavBytes.set([0x66, 0x6d, 0x74, 0x20], 12);
+      const wavView: DataView = new DataView(wavBuf);
+      wavView.setUint32(16, 16, true); // fmt chunk size
+      wavBytes.set([0x64, 0x61, 0x74, 0x61], 36);
+      wavView.setUint32(40, 4, true);  // data chunk size
+      wavView.setInt16(44, 16384, true);
+      wavView.setInt16(46, -8192, true);
+      const decodedWav: Float32Array = decodePcm16LeToFloat32(wavBuf);
+      expect(decodedWav.length).assertEqual(2);
+      expect(Math.abs(decodedWav[0] - 0.5) < 0.001).assertTrue();
+      expect(Math.abs(decodedWav[1] + 0.25) < 0.001).assertTrue();
+
+      // 3. BufferAudioSource fast mode appends trailing silence cleanly
+      const clip: Float32Array = new Float32Array(1600).fill(0.15); // 0.1s @ 16kHz
+      const src: BufferAudioSource = new BufferAudioSource('test', clip, 640, false, 0.2, 16000);
+      let totalSamples: number = 0;
+      let trailingZeroCount: number = 0;
+      await src.start((frame: Float32Array): void => {
+        for (let i = 0; i < frame.length; i++) {
+          if (totalSamples >= 1600 && frame[i] === 0) {
+            trailingZeroCount++;
+          }
+          totalSamples++;
+        }
+      });
+      await src.waitUntilEnded();
+      expect(src.getAudioDurationMs()).assertEqual(100);
+      expect(totalSamples).assertEqual(1600 + 3200);
+      expect(trailingZeroCount).assertEqual(3200);
+    });
+
+    it('sentenceCommitterLocalAgreementGuardsAndFinalAlignment', 0, () => {
+      // 1. LocalAgreement-2 + following-word guard + first-seen audioSec + abbreviations/decimals/dangling guards
+      const c: SentenceCommitter = new SentenceCommitter(1);
+      // Chunk-end synthetic period WITHOUT following word MUST NOT prematurely commit (even across 2 partials!)
+      expect(c.onPartial('I believe every model company does distillation, whether it\'s.', 3.0).committed.length).assertEqual(0);
+      expect(c.onPartial('I believe every model company does distillation, whether it\'s.', 3.8).committed.length).assertEqual(0);
+
+      // Fresh committer for full multi-sentence streaming flow
+      const c1: SentenceCommitter = new SentenceCommitter(10);
+      const u0: SentenceCommitUpdate = c1.onPartial(
+        'Harvard just released a new study on artificial intelligence in the workplace. According to',
+        4.5
+      );
+      expect(u0.committed.length).assertEqual(0);
+
+      // Step 1: 2nd partial agrees on Sentence 1 AND following word "According" -> commits Sentence 1 with endSec=4.5
+      const u1: SentenceCommitUpdate = c1.onPartial(
+        'Harvard just released a new study on artificial intelligence in the workplace. According to Dr. Smith, productivity dropped by 3.5',
+        5.8
+      );
+      expect(u1.committed.length).assertEqual(1);
+      expect(u1.committed[0].text).assertEqual(
+        'Harvard just released a new study on artificial intelligence in the workplace.'
+      );
+      expect(Math.abs(u1.committed[0].startSec - 0.0) < 0.01).assertTrue();
+      expect(Math.abs(u1.committed[0].endSec - 4.5) < 0.01).assertTrue();
+      expect(u1.uncommittedText.indexOf('According to Dr. Smith')).assertEqual(0);
+
+      // Step 2: Dr. Smith, Mister. Peter, 3.5, U.S., and commas NEVER trigger premature commits
+      const u2: SentenceCommitUpdate = c1.onPartial(
+        'Harvard just released a new study on artificial intelligence in the workplace. According to Dr. Smith and Mister. Peter, productivity dropped by 3.5 percent across the U.S. market, and teams saw slower review cycles',
+        9.2
+      );
+      expect(u2.committed.length).assertEqual(0);
+
+      // Step 3 + 4: Period after market + following word agreed across 2 partials -> commits Sentence 2 with endSec=11.0
+      const u3: SentenceCommitUpdate = c1.onPartial(
+        'Harvard just released a new study on artificial intelligence in the workplace. According to Dr. Smith and Mister. Peter, productivity dropped by 3.5 percent across the U.S. market. So we checked',
+        11.0
+      );
+      expect(u3.committed.length).assertEqual(0);
+      const u4: SentenceCommitUpdate = c1.onPartial(
+        'Harvard just released a new study on artificial intelligence in the workplace. According to Dr. Smith and Mister. Peter, productivity dropped by 3.5 percent across the U.S. market. So we checked the data closely.',
+        12.0
+      );
+      expect(u4.committed.length).assertEqual(1);
+      expect(u4.committed[0].text).assertEqual(
+        'According to Dr. Smith and Mister. Peter, productivity dropped by 3.5 percent across the U.S. market.'
+      );
+      expect(Math.abs(u4.committed[0].startSec - 4.5) < 0.01).assertTrue();
+      expect(Math.abs(u4.committed[0].endSec - 11.0) < 0.01).assertTrue();
+
+      // Final flush with minor whitespace difference in frozen prefix -> commits ONLY remaining sentence
+      const uf: SentenceCommitUpdate = c1.flushFinal(
+        'Harvard just released a new study on artificial intelligence in the workplace.  According to Dr. Smith and Mister. Peter, productivity dropped by 3.5 percent across the U.S. market. So we checked the data closely.',
+        13.5
+      );
+      expect(uf.committed.length).assertEqual(1);
+      expect(uf.committed[0].text).assertEqual('So we checked the data closely.');
+      expect(Math.abs(uf.committed[0].endSec - 13.5) < 0.01).assertTrue();
+
+      // 2. Batch multi-sentence catchup distributes timestamps proportionally (never collapses to 0.10s!)
+      const cBatch: SentenceCommitter = new SentenceCommitter(11);
+      cBatch.onPartial('First full sentence here. Second longer sentence in the batch. Third', 9.0);
+      const bOut: SentenceCommitUpdate = cBatch.onPartial(
+        'First full sentence here. Second longer sentence in the batch. Third sentence starts',
+        10.0
+      );
+      expect(bOut.committed.length).assertEqual(2);
+      expect((bOut.committed[0].endSec - bOut.committed[0].startSec) > 2.5).assertTrue();
+      expect((bOut.committed[1].endSec - bOut.committed[1].startSec) > 3.0).assertTrue();
+
+      // 3. Min length guard merges short "Perfect." with following sentence; Chinese commits on '。'
+      const c2: SentenceCommitter = new SentenceCommitter(2);
+      c2.onPartial('Perfect. Let us run the benchmark now. Next', 2.0);
+      const m2: SentenceCommitUpdate = c2.onPartial('Perfect. Let us run the benchmark now. Next step', 3.0);
+      expect(m2.committed.length).assertEqual(1);
+      expect(m2.committed[0].text).assertEqual('Perfect. Let us run the benchmark now.');
+
+      const cZh: SentenceCommitter = new SentenceCommitter(3);
+      cZh.onPartial('今天天气真不错。我们出去', 2.0);
+      const mZh: SentenceCommitUpdate = cZh.onPartial('今天天气真不错。我们出去散步吧。', 3.2);
+      expect(mZh.committed.length).assertEqual(1);
+      expect(mZh.committed[0].text).assertEqual('今天天气真不错。');
+
+      // 4. SpeakerClusterer margin-aware match prevents ghost Speaker C when k=2 (best=0.55 vs sec=0.35)
+      const ghostGuard: SpeakerClusterer = new SpeakerClusterer(6, 1.4, 0.56, 0.45);
+      ghostGuard.assignOtherSpeaker(1, new Float32Array([1, 0, 0, 0]), 2.5, 0, false);
+      ghostGuard.assignOtherSpeaker(2, new Float32Array([0, 1, 0, 0]), 2.5, 0, false);
+      // Vector with cosine 0.55 to A and 0.35 to B (margin 0.20 >= 0.15) -> stays A, never creates C!
+      const excitedA: Float32Array = new Float32Array([0.55, 0.35, Math.sqrt(1 - 0.55 * 0.55 - 0.35 * 0.35), 0]);
+      const gOut: SpeakerClusterOutcome = ghostGuard.assignOtherSpeaker(3, excitedA, 2.0, 0, false);
+      expect(gOut.speakerId).assertEqual('A');
+      expect(ghostGuard.speakerCount()).assertEqual(2);
+    });
+
+    it('sentenceLevelAssemblerAndSpeakerCardSplitWorkCorrectly', 0, async () => {
+      const zh = findLanguageOption('zh');
+      const stamp: RunStamp = makeTestStamp(5);
+      const assembler: TranscriptAssembler = new TranscriptAssembler(0);
+
+      // 1. Live tail -> Sentence 0 & 1 committed into Card 1 -> translated independently in-place
+      const card1Id: number = assembler.allocateRecordId();
+      expect(assembler.upsertLiveTail(card1Id, 'Harvard released', 'en', 1000, true)).assertTrue();
+      expect(assembler.getSubtitles().length).assertEqual(1);
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual('Harvard released');
+
+      const r0: CommitSentenceResult = assembler.commitSentenceToCard({
+        cardId: card1Id, isNewCard: false, prevCardId: 0,
+        role: 'OTHER', speakerId: 'A', lang: 'en',
+        sentenceText: 'Harvard released a new study.', sentenceIdx: 0, startSec: 0, endSec: 2.5,
+        shouldTranslate: true, stamp: stamp, targetLang: zh, capturedAtMs: 2500, asrMs: 180, speakerMs: 35,
+        remainingTail: 'It was surprising', isFinalTurnEnd: false,
+      });
+      expect(r0.utterance !== null).assertTrue();
+      expect(assembler.getSubtitles()[0].sentences.length).assertEqual(1);
+      expect(assembler.getSubtitles()[0].sentences[0].state).assertEqual('translating');
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual('It was surprising');
+
+      assembler.applyTranslationChunk({
+        utteranceId: r0.utterance!.utteranceId,
+        recordId: card1Id,
+        sentenceIdx: 0,
+        text: '哈佛发布了一项新研究。',
+        final: true,
+        translateMs: 850,
+      }, 3400);
+      expect(assembler.getSubtitles()[0].sentences[0].state).assertEqual('done');
+      expect(assembler.getSubtitles()[0].sentences[0].translation).assertEqual('哈佛发布了一项新研究。');
+      expect(assembler.getSubtitles()[0].translatedText).assertEqual('哈佛发布了一项新研究。');
+
+      // 2. Speaker change at sentence boundary opens Card 2 and closes Card 1's live tail
+      const card2Id: number = assembler.allocateRecordId();
+      const r1: CommitSentenceResult = assembler.commitSentenceToCard({
+        cardId: card2Id, isNewCard: true, prevCardId: card1Id,
+        role: 'OTHER', speakerId: 'B', lang: 'en',
+        sentenceText: 'Thanks for sharing that update.', sentenceIdx: 1, startSec: 2.6, endSec: 5.0,
+        shouldTranslate: true, stamp: stamp, targetLang: zh, capturedAtMs: 5000, asrMs: 160, speakerMs: 30,
+        remainingTail: '', isFinalTurnEnd: true,
+      });
+      expect(r1.utterance !== null).assertTrue();
+      expect(assembler.getSubtitles().length).assertEqual(2);
+      expect(assembler.getSubtitles()[0].isStreamingAsr).assertFalse();
+      expect(assembler.getSubtitles()[0].unstableTail).assertEqual('');
+      expect(assembler.getSubtitles()[1].speakerId).assertEqual('B');
+      expect(assembler.getSubtitles()[1].sentences.length).assertEqual(1);
+
+      // 3. SELF sentence skips translation and stays separate
+      const selfId: number = assembler.allocateRecordId();
+      const rSelf: CommitSentenceResult = assembler.commitSentenceToCard({
+        cardId: selfId, isNewCard: true, prevCardId: card2Id,
+        role: 'SELF', speakerId: null, lang: 'zh',
+        sentenceText: '好的，我明白了。', sentenceIdx: 2, startSec: 5.2, endSec: 6.5,
+        shouldTranslate: false, stamp: stamp, targetLang: zh, capturedAtMs: 6500, asrMs: 120, speakerMs: 25,
+        remainingTail: '', isFinalTurnEnd: true,
+      });
+      expect(rSelf.utterance === null).assertTrue();
+      expect(assembler.getSubtitles().length).assertEqual(3);
+      expect(assembler.getSubtitles()[2].role).assertEqual('SELF');
+
+      // 4. SpeakerLayer.shouldSplitSentenceCard: short sentence never splits; distinct voice >= 1.4s splits
+      const spkLayer: MockCamppSpeakerLayer = new MockCamppSpeakerLayer();
+      const analysisA: SpeakerAnalysis = await spkLayer.analyzeAudioSlice(1, new Float32Array(32000).fill(0.2));
+      spkLayer.assignCluster(1, analysisA, true);
+      const shortB: SpeakerAnalysis = await spkLayer.analyzeAudioSlice(1, new Float32Array(12800).fill(-0.2));
+      expect(spkLayer.shouldSplitSentenceCard('A', shortB)).assertFalse();
+      const longA: SpeakerAnalysis = await spkLayer.analyzeAudioSlice(1, new Float32Array(32000).fill(0.2));
+      expect(spkLayer.shouldSplitSentenceCard('A', longA)).assertFalse();
+      const longB: SpeakerAnalysis = await spkLayer.analyzeAudioSlice(1, new Float32Array(32000).fill(-0.2));
+      expect(spkLayer.shouldSplitSentenceCard('A', longB)).assertTrue();
+    });
+
+    it('p3SoftResetRebaseEchoStripAndWarmThermalMapping', 0, () => {
+      // 1. Soft reset hint pulls boundary back before already-spoken words of next sentence
+      const comm: SentenceCommitter = new SentenceCommitter(99);
+      comm.onPartial('We built the fastest AI computer in the', 8.0);
+      comm.onPartial('We built the fastest AI computer in the world. Now let me', 9.4);
+      const c1: SentenceCommitUpdate = comm.onPartial(
+        'We built the fastest AI computer in the world. Now let me explain why.',
+        10.6
+      );
+      expect(c1.committed.length).assertEqual(1);
+      expect(c1.committed[0].sentenceIdx).assertEqual(0);
+      const hint: SoftResetHint = comm.getSoftResetHint();
+      expect(hint.estBoundarySec < 9.4 && hint.estBoundarySec >= 8.0).assertTrue();
+      expect(hint.minSearchSec <= hint.estBoundarySec && hint.maxSearchSec >= hint.estBoundarySec).assertTrue();
+
+      // 2. Rebase after soft reset keeps sentenceIdx & absolute timeline monotonic and strips English 2-word echo
+      comm.rebaseAfterSoftReset(8.5, c1.committed[0].text);
+      expect(comm.getSoftResetCount()).assertEqual(1);
+      expect(Math.abs(comm.getBaseTimeSec() - 8.5) < 0.001).assertTrue();
+      expect(comm.getCommittedText()).assertEqual('');
+
+      // Live preview callback hides boundary echo "the world. " while native prefix preserves it
+      expect(comm.extractLivePreviewTail('the world. Now let')).assertEqual('Now let');
+      const r1: SentenceCommitUpdate = comm.onPartial('the world. Now let me explain why. Next', 2.2);
+      expect(r1.committed.length).assertEqual(0);
+      expect(r1.uncommittedText).assertEqual('Now let me explain why. Next');
+
+      const r2: SentenceCommitUpdate = comm.onPartial('the world. Now let me explain why. Next we scale.', 3.4);
+      expect(r2.committed.length).assertEqual(1);
+      expect(r2.committed[0].sentenceIdx).assertEqual(1);
+      expect(r2.committed[0].text).assertEqual('Now let me explain why.');
+      expect(Math.abs(r2.committed[0].startSec - 8.5) < 0.01).assertTrue();
+      expect(Math.abs(r2.committed[0].endSec - 10.7) < 0.01).assertTrue();
+      expect(comm.getNativeCommittedPrefix()).assertEqual('the world. Now let me explain why.');
+      expect(comm.extractLivePreviewTail('the world. Now let me explain why. Next we scale')).assertEqual('Next we scale');
+
+      // Final flush after soft reset emits only remaining tail without duplicating echo or frozen sentence
+      const rf: SentenceCommitUpdate = comm.flushFinal('the world. Now let me explain why. Next we scale up fast.', 13.0);
+      expect(rf.committed.length).assertEqual(1);
+      expect(rf.committed[0].sentenceIdx).assertEqual(2);
+      expect(rf.committed[0].text).assertEqual('Next we scale up fast.');
+      expect(Math.abs(rf.committed[0].endSec - 13.0) < 0.01).assertTrue();
+
+      // 3. Chinese multi-char boundary echo strip after soft reset
+      const zhComm: SentenceCommitter = new SentenceCommitter(100);
+      zhComm.rebaseAfterSoftReset(9.0, '我们研发了全球最快的芯片。');
+      expect(zhComm.extractLivePreviewTail('芯片。接下来介绍架构')).assertEqual('接下来介绍架构');
+      const zhF: SentenceCommitUpdate = zhComm.flushFinal('芯片。接下来介绍端侧架构。', 12.0);
+      expect(zhF.committed.length).assertEqual(1);
+      expect(zhF.committed[0].text).assertEqual('接下来介绍端侧架构。');
+
+      // 4. ThermalMonitor 3-tier mapping & RunContext warm/hot flags
+      expect(ThermalMonitor.mapThermalLevel(thermal.ThermalLevel.COOL)).assertEqual('NORMAL');
+      expect(ThermalMonitor.mapThermalLevel(thermal.ThermalLevel.NORMAL)).assertEqual('NORMAL');
+      expect(ThermalMonitor.mapThermalLevel(thermal.ThermalLevel.WARM)).assertEqual('WARM');
+      expect(ThermalMonitor.mapThermalLevel(thermal.ThermalLevel.HOT)).assertEqual('HOT');
+
+      const ctx: RunContext = new RunContext();
+      expect(ctx.isThermalWarm()).assertFalse();
+      expect(ctx.isThermalHot()).assertFalse();
+      ctx.setThermalTier('WARM');
+      expect(ctx.isThermalWarm()).assertTrue();
+      expect(ctx.isThermalHot()).assertFalse();
+      ctx.setThermalTier('HOT');
+      expect(ctx.isThermalWarm()).assertFalse();
+      expect(ctx.isThermalHot()).assertTrue();
     });
   });
 }

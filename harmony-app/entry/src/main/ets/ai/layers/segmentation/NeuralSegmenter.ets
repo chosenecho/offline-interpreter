@@ -10,7 +10,7 @@ import { LocalTurnSegmentItem } from '../../../model/InterpreterModels';
 const DOMAIN: number = 0x3211;
 const TAG: string = 'NeuralSegmenter';
 const SAMPLE_RATE: number = 16000;
-const MIN_TURN_SAMPLES: number = 6400;  // 0.40 s @ 16 kHz
+const MIN_TURN_SAMPLES: number = 3200;  // 0.20 s @ 16 kHz
 
 export interface SegmenterOutput {
   turns: LocalTurnSegmentItem[];
@@ -99,6 +99,16 @@ export class NeuralSegmenter implements NeuralSegmenterLike {
           capturedAtMs: nowMs,
         });
       }
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'Segment in=%{public}dms probe=%{public}s turns=%{public}d cut=%{public}dms ms=%{public}d',
+        Math.round((samples.length / SAMPLE_RATE) * 1000),
+        String(streamingProbe),
+        out.length,
+        Math.round((res.cutSample / SAMPLE_RATE) * 1000),
+        res.latencyMs
+      );
       return { turns: out, cutSample: res.cutSample };
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'segmentTurnsAsync exception: %{public}s', JSON.stringify(err));

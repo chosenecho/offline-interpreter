@@ -56,3 +56,7 @@ harmony-app/entry/oh-package-lock.json5
 *.hsp
 *.app
 
+# Replay benchmark audio fixtures and local run metrics
+tools/replay_fixtures/
+tools/replay_results/
+

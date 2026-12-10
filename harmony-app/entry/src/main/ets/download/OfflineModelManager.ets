@@ -55,20 +55,20 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'FUN_ASR_MLT_NANO',
-      id: 'funasr_mlt_nano_2512',
-      name: '多语种听写',
-      description: '将现场语音离线识别为文字（中/英/日/韩/粤）',
+      kind: 'QWEN3_ASR_0_6B',
+      id: 'qwen3_asr_0_6b',
+      name: '多语种听写（Qwen3-ASR）',
+      description: '离线识别 30 种语言与 22 种中文方言',
       sizeMb: 995,
       required: true,
       files: [
         {
-          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/encoder_adaptor.int8.onnx`,
-          relativePath: 'funasr-mlt-nano/encoder_adaptor.int8.onnx',
+          url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3_asr_encoder.int8.onnx`,
+          relativePath: 'qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx',
         },
         {
-          url: `${MS_BASE}/chosenecho/funasr-mlt-nano-2512-hybrid/resolve/master/funasr-qwen3-0.6b-q8_0.gguf`,
-          relativePath: 'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
+          url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3-asr-0.6b-q8_0.gguf`,
+          relativePath: 'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf',
         },
       ],
     },
@@ -144,7 +144,37 @@ export class OfflineModelManager {
     this.context = context;
     this.modelsRoot = `${context.filesDir}/models`;
     this.ensureDir(this.modelsRoot);
+    this.cleanupLegacyFunAsrDir();
     this.refreshStates();
+  }
+
+  private cleanupLegacyFunAsrDir(): void {
+    if (this.modelsRoot.length === 0) {
+      return;
+    }
+    const legacyDir: string = `${this.modelsRoot}/funasr-mlt-nano`;
+    try {
+      if (!fileIo.accessSync(legacyDir)) {
+        return;
+      }
+      this.removePathRecursive(legacyDir);
+      hilog.info(DOMAIN, TAG, 'Cleaned up legacy Fun-ASR model directory');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'cleanupLegacyFunAsrDir warning: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private removePathRecursive(target: string): void {
+    const st: fileIo.Stat = fileIo.statSync(target);
+    if (!st.isDirectory()) {
+      fileIo.unlinkSync(target);
+      return;
+    }
+    const entries: string[] = fileIo.listFileSync(target);
+    for (let i = 0; i < entries.length; i++) {
+      this.removePathRecursive(`${target}/${entries[i]}`);
+    }
+    fileIo.rmdirSync(target);
   }
 
   getModelsRoot(): string {
@@ -180,10 +210,19 @@ export class OfflineModelManager {
     return null;
   }
 
-  getFunAsrEncoderOnnxPath(): string | null {
+  getQwen3AsrEncoderOmcPath(): string | null {
+    const rel: string = 'qwen3-asr-0.6b/qwen3_asr_encoder_2s.omc';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getQwen3AsrEncoderCacheDir(): string {
+    return this.filePath('qwen3-asr-0.6b/omc_cache');
+  }
+
+  getQwen3AsrEncoderOnnxPath(): string | null {
     const candidates: string[] = [
-      'funasr-mlt-nano/encoder_adaptor.int8.onnx',
-      'funasr-mlt-nano/encoder_adaptor.onnx',
+      'qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx',
+      'qwen3-asr-0.6b/qwen3_asr_encoder.onnx',
     ];
     for (let i = 0; i < candidates.length; i++) {
       if (this.hasFile(candidates[i])) {
@@ -193,10 +232,10 @@ export class OfflineModelManager {
     return null;
   }
 
-  getFunAsrLlmGgufPath(): string | null {
+  getQwen3AsrLlmGgufPath(): string | null {
     const candidates: string[] = [
-      'funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf',
-      'funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf',
+      'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf',
+      'qwen3-asr-0.6b/qwen3-asr-0.6b-q4_0.gguf',
     ];
     for (let i = 0; i < candidates.length; i++) {
       if (this.hasFile(candidates[i])) {
@@ -236,8 +275,8 @@ export class OfflineModelManager {
       let ready: boolean = false;
       if (spec.kind === 'SPEAKER_SEGMENTATION') {
         ready = this.getSegmenterOnnxPath() !== null;
-      } else if (spec.kind === 'FUN_ASR_MLT_NANO') {
-        ready = this.getFunAsrEncoderOnnxPath() !== null && this.getFunAsrLlmGgufPath() !== null;
+      } else if (spec.kind === 'QWEN3_ASR_0_6B') {
+        ready = this.getQwen3AsrEncoderOnnxPath() !== null && this.getQwen3AsrLlmGgufPath() !== null;
       } else if (spec.kind === 'CAMPP_SPEAKER') {
         ready = this.getCamppOmcPath() !== null || this.getCamppOnnxPath() !== null;
       } else if (spec.kind === 'HY_MT3_TRANSLATOR') {

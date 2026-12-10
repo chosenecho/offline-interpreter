@@ -1,9 +1,9 @@
-﻿# Push Fun-ASR-MLT-Nano hybrid weights, Kirin 9030 .omc NPU files, and pc-poc/models into HarmonyOS sandbox via hdc
+﻿# Push Qwen3-ASR-0.6B hybrid weights, Kirin 9030 .omc NPU files, and pc-poc/models into HarmonyOS sandbox via hdc
 param(
     [string]$BundleName = "com.offline.interpreter",
     [string]$TargetSerial = "",
-    [string]$FunAsrOutDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\funasr-export\out",
-    [string]$OmcDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\funasr-export\omc_kirin9030",
+    [string]$Qwen3AsrOutDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\qwen3-asr-export\out",
+    [string]$OmcDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\qwen3-asr-export\omc_kirin9030",
     [switch]$IncludeFp32Encoder = $false
 )
 
@@ -15,7 +15,7 @@ $hdcPrefix = @()
 if ($TargetSerial -ne "") { $hdcPrefix = @("-t", $TargetSerial) }
 
 $remoteRoot = "data/storage/el2/base/haps/entry/files/models"
-& $hdc @hdcPrefix shell -b $BundleName "mkdir -p $remoteRoot/silero-vad-v5 $remoteRoot/funasr-mlt-nano $remoteRoot/campp $remoteRoot/hy-mt3-1.8b"
+& $hdc @hdcPrefix shell -b $BundleName "mkdir -p $remoteRoot/silero-vad-v5 $remoteRoot/qwen3-asr-0.6b $remoteRoot/campp $remoteRoot/hy-mt3-1.8b"
 
 function Send-IfExists([string]$src, [string]$remoteRel) {
     if (Test-Path $src) {
@@ -27,22 +27,19 @@ function Send-IfExists([string]$src, [string]$remoteRel) {
     }
 }
 
-# 1. Fun-ASR-MLT-Nano-2512 weights (ONNX CPU fallback + Qwen3-0.6B GGUF)
-if ($FunAsrOutDir -ne "" -and (Test-Path $FunAsrOutDir)) {
-    Send-IfExists (Join-Path $FunAsrOutDir "encoder_adaptor.int8.onnx") "funasr-mlt-nano/encoder_adaptor.int8.onnx"
-    if ($IncludeFp32Encoder -or (-not (Test-Path (Join-Path $FunAsrOutDir "encoder_adaptor.int8.onnx")))) {
-        Send-IfExists (Join-Path $FunAsrOutDir "encoder_adaptor.onnx") "funasr-mlt-nano/encoder_adaptor.onnx"
+# 1. Qwen3-ASR-0.6B weights (ORT INT8 encoder + Qwen3-0.6B Q8_0 GGUF)
+if ($Qwen3AsrOutDir -ne "" -and (Test-Path $Qwen3AsrOutDir)) {
+    Send-IfExists (Join-Path $Qwen3AsrOutDir "qwen3_asr_encoder.int8.onnx") "qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx"
+    if ($IncludeFp32Encoder -or (-not (Test-Path (Join-Path $Qwen3AsrOutDir "qwen3_asr_encoder.int8.onnx")))) {
+        Send-IfExists (Join-Path $Qwen3AsrOutDir "qwen3_asr_encoder.onnx") "qwen3-asr-0.6b/qwen3_asr_encoder.onnx"
     }
-    Send-IfExists (Join-Path $FunAsrOutDir "funasr-qwen3-0.6b-q8_0.gguf") "funasr-mlt-nano/funasr-qwen3-0.6b-q8_0.gguf"
-    Send-IfExists (Join-Path $FunAsrOutDir "funasr-qwen3-0.6b-q4_0.gguf") "funasr-mlt-nano/funasr-qwen3-0.6b-q4_0.gguf"
+    Send-IfExists (Join-Path $Qwen3AsrOutDir "qwen3-asr-0.6b-q8_0.gguf") "qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf"
+    Send-IfExists (Join-Path $Qwen3AsrOutDir "qwen3-asr-0.6b-q4_0.gguf") "qwen3-asr-0.6b/qwen3-asr-0.6b-q4_0.gguf"
 }
 
-# 2. Kirin 9030 CANN .omc NPU files (auto-detected with zero code change)
+# 2. Kirin 9030 CANN .omc NPU files (Qwen3-ASR 2s AudioEncoder + CAM++ 3s)
 if ($OmcDir -ne "" -and (Test-Path $OmcDir)) {
-    Send-IfExists (Join-Path $OmcDir "funasr-mlt-nano\encoder_adaptor.omc") "funasr-mlt-nano/encoder_adaptor.omc"
-    foreach ($tag in @("3s", "6s", "10s", "15s")) {
-        Send-IfExists (Join-Path $OmcDir "funasr-mlt-nano\encoder_adaptor_$tag.omc") "funasr-mlt-nano/encoder_adaptor_$tag.omc"
-    }
+    Send-IfExists (Join-Path $OmcDir "qwen3-asr-0.6b\qwen3_asr_encoder_2s.omc") "qwen3-asr-0.6b/qwen3_asr_encoder_2s.omc"
     Send-IfExists (Join-Path $OmcDir "campp\campplus_3s.omc") "campp/campplus_3s.omc"
 }
 

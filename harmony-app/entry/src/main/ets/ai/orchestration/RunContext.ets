@@ -28,6 +28,10 @@ export class RunContext {
     return this.muted;
   }
 
+  isThermalWarm(): boolean {
+    return this.thermalTier === 'WARM';
+  }
+
   isThermalHot(): boolean {
     return this.thermalTier === 'HOT';
   }

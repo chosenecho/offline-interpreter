@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -73,11 +75,43 @@ inline std::string strip_think_block(const std::string& raw) {
     return trim_ascii_ws(out);
 }
 
-// Shared CPU LLM execution mutex so Fun-ASR Qwen3-0.6B and Hy-MT3-1.8B do not thrash big-core RAM bandwidth
+// Shared CPU LLM execution mutex so Qwen3-ASR-0.6B and Hy-MT3-1.8B do not thrash big-core RAM bandwidth.
+// Cooperative preemption: ASR signals llama_asr_waiting() before locking; Translator checks it between
+// single decode tokens (~20ms) and yields llama_exec_mu() while keeping its KV cache intact.
 inline std::mutex& llama_exec_mu() {
     static std::mutex mu;
     return mu;
 }
+
+inline std::atomic<int>& llama_asr_waiting() {
+    static std::atomic<int> waiting{0};
+    return waiting;
+}
+
+inline std::condition_variable& llama_turn_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+
+class AsrExecLockGuard {
+public:
+    AsrExecLockGuard() {
+        llama_asr_waiting().fetch_add(1, std::memory_order_acq_rel);
+        lock_ = std::unique_lock<std::mutex>(llama_exec_mu());
+    }
+    ~AsrExecLockGuard() {
+        if (lock_.owns_lock()) {
+            llama_asr_waiting().fetch_sub(1, std::memory_order_acq_rel);
+            lock_.unlock();
+            llama_turn_cv().notify_all();
+        }
+    }
+    AsrExecLockGuard(const AsrExecLockGuard&) = delete;
+    AsrExecLockGuard& operator=(const AsrExecLockGuard&) = delete;
+
+private:
+    std::unique_lock<std::mutex> lock_;
+};
 
 #ifdef ENABLE_LLAMA_CPP
 inline void ensure_llama_backend_init() {
