@@ -250,4 +250,59 @@ export const clearTranslatorCache: (handle: number) => void;
 
 export const releaseTranslator: (handle: number) => void;
 
+export interface NativeQwen3TtsInitResult {
+  handle: number;
+  sampleRate: number;
+  backend: string;
+  errorMessage: string;
+}
+
+export interface NativeQwen3TtsResult {
+  sampleRate: number;
+  textTokens: number;
+  numFrames: number;
+  numSamples: number;
+  prefillMs: number;
+  talkerMs: number;
+  codePredictorMs: number;
+  decoderMs: number;
+  firstChunkMs: number;
+  totalMs: number;
+  cancelled: boolean;
+  backend: string;
+  errorMessage: string;
+}
+
+export const initQwen3TtsAsync: (
+  talkerGgufPath: string,
+  cpGgufPath: string,
+  tablesBinPath: string,
+  decoderOnnxPath: string,
+  vocabJsonPath: string,
+  mergesTxtPath: string,
+  decodeThreads: number,
+  prefillThreads: number,
+  decoderThreads: number,
+  decoderOmcPath?: string
+) => Promise<NativeQwen3TtsInitResult>;
+
+export const synthesizeQwen3TtsStreamAsync: (
+  handle: number,
+  text: string,
+  language: string,
+  speaker: string,
+  greedy: boolean,
+  onChunk?: (pcmInt16Buf: ArrayBuffer, chunkIndex: number, isFinal: boolean) => void
+) => Promise<NativeQwen3TtsResult>;
+
+export const cancelQwen3Tts: (handle: number) => void;
+
+export const setQwen3TtsThreads: (
+  handle: number,
+  decodeThreads: number,
+  prefillThreads: number
+) => void;
+
+export const releaseQwen3Tts: (handle: number) => void;
+
 export const getPerfSnapshot: () => NativePerfSnapshot;

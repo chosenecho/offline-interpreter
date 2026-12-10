@@ -1,18 +1,15 @@
-import { textToSpeech } from '@kit.CoreSpeechKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import {
-  OfflineTts,
-  OfflineTtsConfig,
-  OfflineTtsModelConfig,
-  OfflineTtsSupertonicModelConfig,
-  TtsGenerationConfig,
-  TtsInputWithConfig,
-  TtsOutput,
-} from 'sherpa_onnx';
+import nativeAi, {
+  NativeQwen3TtsInitResult,
+  NativeQwen3TtsResult,
+} from 'liboffline_ai_napi.so';
 import { OfflineModelManager } from '../../../download/OfflineModelManager';
-import { isSupertonicSupportedLang, LanguageOption, TtsVoiceOption } from '../../../model/InterpreterModels';
+import {
+  isQwen3TtsSupportedLang,
+  LanguageOption,
+  TtsVoiceOption,
+} from '../../../model/InterpreterModels';
 import { AudioRouteController, StreamingAudioSession } from '../../../system/AudioRouteController';
-import { TtsTextNormalizer } from './TtsTextNormalizer';
 
 const DOMAIN: number = 0x3210;
 const TAG: string = 'TtsEngine';
@@ -21,9 +18,9 @@ export interface TtsSynthesisBackend {
   setOnPlaybackModelPending(listener: () => void): void;
   getBackendLabel(): string;
   isReady(): boolean;
-  isSupertonicLoaded(): boolean;
   isReadyForLang(langCode: string): boolean;
-  setVoices(zhPerson: number, foreignSid: number): void;
+  setVoice(speakerKey: string): void;
+  cancelActiveSynthesis(): void;
   initialize(modelManager: OfflineModelManager): Promise<void>;
   streamSynthesizeAndPlay(
     text: string,
@@ -42,24 +39,21 @@ export interface TtsSynthesisBackend {
 }
 
 /**
- * 双轨离线 TTS 引擎：
- * - 中文（zh）：调用华为原生 @kit.CoreSpeechKit 离线 NPU（16kHz PCM onData 流式直推 AudioRenderer，0 下载）；
- * - 10 种外语（en/ja/ko/fr/de/es/ru/pt/it/vi）：调用 Supertonic 3 INT8（44.1kHz，10 音色，无 espeak 依赖）。
+ * 统一跨语种离线流式 TTS 引擎（Qwen3-TTS-12Hz-0.6B-CustomVoice）：
+ * - 全原生 C++17 推理链：Talker (28L Q4_0 KleidiAI) + CodePredictor (5L Q4_0) + 有状态因果 12Hz 解码器（优先 NPU .omc，自动回退 FastSnakeBeta MMINT8）；
+ * - 两阶段异步流水线边出码边解码，24kHz Int16 PCM 直推鸿蒙 AudioRenderer 硬件变速播报；
+ * - 原生 LLM 准确朗读中文/英文小数、百分比与中英混读（如“1.6亿”“23.5%”），彻底替代 CoreSpeechKit 与 Supertonic 3。
  */
 export class TtsEngine implements TtsSynthesisBackend {
-  private zhEngine: textToSpeech.TextToSpeechEngine | null = null;
-  private zhEnginePerson: number = -1;
-  private zhInitFlight: Promise<textToSpeech.TextToSpeechEngine | null> | null = null;
-  private supertonicTts: OfflineTts | null = null;
+  private nativeHandle: number = 0;
+  private sampleRateHz: number = 24000;
   private backendLabel: string = '未初始化';
   private modelEpoch: number = 0;
   private outputRoute: AudioRouteController | null = null;
   private onModelPending: (() => void) | null = null;
-  private nativeOwner: OfflineTts | null = null;
-  private nativeIdle: Promise<void> = Promise.resolve();
-  private zhPerson: number = 13;
-  private foreignVoiceSid: number = 0;
-  private reqCounter: number = 1;
+  private speakerKey: string = 'vivian';
+  private activeSynthIdle: Promise<void> = Promise.resolve();
+  private synthBusy: boolean = false;
 
   setOnPlaybackModelPending(listener: () => void): void {
     this.onModelPending = listener;
@@ -76,171 +70,97 @@ export class TtsEngine implements TtsSynthesisBackend {
   }
 
   isReady(): boolean {
-    return this.zhEngine !== null || this.supertonicTts !== null;
-  }
-
-  isSupertonicLoaded(): boolean {
-    return this.supertonicTts !== null;
+    return this.nativeHandle > 0;
   }
 
   isReadyForLang(langCode: string): boolean {
-    if (langCode === 'zh') {
-      return this.zhEngine !== null;
-    }
-    return isSupertonicSupportedLang(langCode) && this.supertonicTts !== null;
+    return this.nativeHandle > 0 && isQwen3TtsSupportedLang(langCode);
   }
 
-  setVoices(zhPerson: number, foreignSid: number): void {
-    this.zhPerson = zhPerson;
-    this.foreignVoiceSid = foreignSid;
-  }
-
-  private updateBackendLabel(): void {
-    const coreOk: boolean = this.zhEngine !== null;
-    const stOk: boolean = this.supertonicTts !== null;
-    if (coreOk && stOk) {
-      this.backendLabel = 'CoreSpeechKit NPU + Supertonic 3';
-    } else if (coreOk) {
-      this.backendLabel = 'CoreSpeechKit NPU (中文)';
-    } else if (stOk) {
-      this.backendLabel = 'Supertonic 3 (外语)';
-    } else {
-      this.backendLabel = '未初始化';
+  setVoice(speakerKey: string): void {
+    const clean: string = speakerKey.trim().toLowerCase();
+    if (clean.length > 0) {
+      this.speakerKey = clean;
     }
   }
 
-  private async ensureZhEngine(person: number): Promise<textToSpeech.TextToSpeechEngine | null> {
-    if (this.zhEngine !== null && this.zhEnginePerson === person) {
-      return this.zhEngine;
-    }
-    if (this.zhInitFlight !== null) {
-      await this.zhInitFlight;
-      if (this.zhEngine !== null && this.zhEnginePerson === person) {
-        return this.zhEngine;
-      }
-    }
-    const epoch: number = this.modelEpoch;
-    const job: Promise<textToSpeech.TextToSpeechEngine | null> = this.createZhEngineWithFallback(person, epoch);
-    this.zhInitFlight = job;
-    try {
-      return await job;
-    } finally {
-      if (this.zhInitFlight === job) {
-        this.zhInitFlight = null;
-      }
-    }
-  }
-
-  private async createZhEngineWithFallback(
-    person: number,
-    epoch: number
-  ): Promise<textToSpeech.TextToSpeechEngine | null> {
-    if (!canIUse('SystemCapability.AI.TextToSpeech')) {
-      return null;
-    }
-    if (this.zhEngine !== null) {
+  cancelActiveSynthesis(): void {
+    if (this.nativeHandle > 0) {
       try {
-        this.zhEngine.shutdown();
+        nativeAi.cancelQwen3Tts(this.nativeHandle);
       } catch (_e) {
-        // ignore shutdown error
-      }
-      this.zhEngine = null;
-      this.zhEnginePerson = -1;
-    }
-
-    const candidates: number[] = person === 13 ? [13] : [person, 13];
-    for (let i = 0; i < candidates.length; i++) {
-      if (epoch !== this.modelEpoch) {
-        return null;
-      }
-      const candidatePerson: number = candidates[i];
-      try {
-        const params: textToSpeech.CreateEngineParams = {
-          language: 'zh-CN',
-          person: candidatePerson,
-          online: 1,
-          extraParams: {
-            'style': 'interaction-broadcast',
-            'locate': 'CN',
-            'name': 'OfflineInterpreterZh',
-            'isBackStage': true,
-          },
-        };
-        const engine: textToSpeech.TextToSpeechEngine = await textToSpeech.createEngine(params);
-        if (epoch !== this.modelEpoch) {
-          try {
-            engine.shutdown();
-          } catch (_e) {
-            // ignore
-          }
-          return null;
-        }
-        this.zhEngine = engine;
-        this.zhEnginePerson = candidatePerson;
-        hilog.info(DOMAIN, TAG, 'CoreSpeechKit zh-CN initialized: person=%{public}d', candidatePerson);
-        return engine;
-      } catch (err) {
-        hilog.warn(
-          DOMAIN,
-          TAG,
-          'CoreSpeechKit zh-CN init failed (person=%{public}d): %{public}s',
-          candidatePerson,
-          JSON.stringify(err)
-        );
+        // ignore cancel error
       }
     }
-    return null;
   }
 
   async initialize(modelManager: OfflineModelManager): Promise<void> {
     this.release();
     const epoch: number = this.modelEpoch;
 
-    await this.ensureZhEngine(this.zhPerson);
-    if (epoch !== this.modelEpoch) {
+    const talkerPath: string | null = modelManager.getQwen3TtsTalkerGgufPath();
+    const cpPath: string | null = modelManager.getQwen3TtsCpGgufPath();
+    const tablesPath: string | null = modelManager.getQwen3TtsTablesPath();
+    const decoderOnnxPath: string | null = modelManager.getQwen3TtsDecoderOnnxPath();
+    const vocabPath: string | null = modelManager.getQwen3TtsVocabPath();
+    const mergesPath: string | null = modelManager.getQwen3TtsMergesPath();
+
+    if (
+      talkerPath === null ||
+      cpPath === null ||
+      tablesPath === null ||
+      decoderOnnxPath === null ||
+      vocabPath === null ||
+      mergesPath === null
+    ) {
+      this.backendLabel = '未下载（Qwen3-TTS）';
+      hilog.info(DOMAIN, TAG, 'Qwen3-TTS model files incomplete, awaiting push/download');
       return;
     }
 
-    if (modelManager.isKindReady('SUPERTONIC_MULTILINGUAL_TTS')) {
-      try {
-        const stCfg: OfflineTtsSupertonicModelConfig = new OfflineTtsSupertonicModelConfig();
-        stCfg.durationPredictor = modelManager.filePath('supertonic-tts/duration_predictor.int8.onnx');
-        stCfg.textEncoder = modelManager.filePath('supertonic-tts/text_encoder.int8.onnx');
-        stCfg.vectorEstimator = modelManager.filePath('supertonic-tts/vector_estimator.int8.onnx');
-        stCfg.vocoder = modelManager.filePath('supertonic-tts/vocoder.int8.onnx');
-        stCfg.ttsJson = modelManager.filePath('supertonic-tts/tts.json');
-        stCfg.unicodeIndexer = modelManager.filePath('supertonic-tts/unicode_indexer.bin');
-        stCfg.voiceStyle = modelManager.filePath('supertonic-tts/voice.bin');
-
-        const modelCfg: OfflineTtsModelConfig = new OfflineTtsModelConfig();
-        modelCfg.supertonic = stCfg;
-        modelCfg.numThreads = 2;
-        modelCfg.provider = 'cpu';
-
-        const ttsCfg: OfflineTtsConfig = new OfflineTtsConfig();
-        ttsCfg.model = modelCfg;
-        ttsCfg.maxNumSentences = 1;
-        ttsCfg.silenceScale = 0.2;
-
-        const loaded: OfflineTts = new OfflineTts(ttsCfg);
-        if (epoch !== this.modelEpoch) {
-          return;
+    const decoderOmcPath: string = modelManager.getQwen3TtsDecoderOmcPath() ?? '';
+    const t0: number = Date.now();
+    try {
+      // Kirin 9030 optimal 2-stage pipeline split: Talker+CP 3 threads || Stateful 12Hz Decoder 4 threads
+      const initRes: NativeQwen3TtsInitResult = await nativeAi.initQwen3TtsAsync(
+        talkerPath,
+        cpPath,
+        tablesPath,
+        decoderOnnxPath,
+        vocabPath,
+        mergesPath,
+        3,
+        4,
+        4,
+        decoderOmcPath
+      );
+      if (epoch !== this.modelEpoch) {
+        if (initRes.handle > 0) {
+          nativeAi.releaseQwen3Tts(initRes.handle);
         }
-        this.supertonicTts = loaded;
+        return;
+      }
+      if (initRes.handle > 0) {
+        this.nativeHandle = initRes.handle;
+        this.sampleRateHz = initRes.sampleRate > 0 ? initRes.sampleRate : 24000;
+        this.backendLabel = `Qwen3-TTS-12Hz-0.6B (${initRes.backend})`;
         hilog.info(
           DOMAIN,
           TAG,
-          'Supertonic 3 initialized: sampleRate=%{public}d, numSpeakers=%{public}d',
-          loaded.sampleRate,
-          loaded.numSpeakers
+          'Qwen3-TTS initialized in %{public}dms: handle=%{public}d sr=%{public}d backend=%{public}s',
+          Date.now() - t0,
+          initRes.handle,
+          this.sampleRateHz,
+          initRes.backend
         );
-      } catch (err) {
-        hilog.error(DOMAIN, TAG, 'Supertonic 3 init failed: %{public}s', JSON.stringify(err));
-        this.supertonicTts = null;
+      } else {
+        this.backendLabel = '初始化失败';
+        hilog.error(DOMAIN, TAG, 'Qwen3-TTS init failed: %{public}s', initRes.errorMessage);
       }
+    } catch (err) {
+      this.backendLabel = '初始化失败';
+      hilog.error(DOMAIN, TAG, 'Qwen3-TTS init exception: %{public}s', JSON.stringify(err));
     }
-
-    this.updateBackendLabel();
   }
 
   async streamSynthesizeAndPlay(
@@ -251,37 +171,15 @@ export class TtsEngine implements TtsSynthesisBackend {
     onFirstAudioByte?: () => void,
     manual: boolean = false
   ): Promise<boolean> {
-    const clean: string = TtsTextNormalizer.normalize(text.trim(), targetLang.code);
-    if (!targetLang.supportsTts || clean.length === 0 || routeCtrl === null) {
+    const clean: string = text.trim();
+    if (!targetLang.supportsTts || !isQwen3TtsSupportedLang(targetLang.code) || clean.length === 0 || routeCtrl === null) {
       return false;
     }
-
-    if (targetLang.code === 'zh') {
-      const core: textToSpeech.TextToSpeechEngine | null = await this.ensureZhEngine(this.zhPerson);
-      if (core === null) {
-        this.modelPending();
-        return false;
-      }
-      this.updateBackendLabel();
-      return this.streamCoreSpeech(core, clean, speed, routeCtrl, onFirstAudioByte, manual);
-    }
-
-    if (!isSupertonicSupportedLang(targetLang.code)) {
-      return false;
-    }
-    if (this.supertonicTts === null) {
+    if (this.nativeHandle <= 0) {
       this.modelPending();
       return false;
     }
-    return this.streamSupertonic(
-      clean,
-      targetLang.code,
-      this.foreignVoiceSid,
-      speed,
-      routeCtrl,
-      onFirstAudioByte,
-      manual
-    );
+    return this.streamQwen3Tts(clean, targetLang.code, this.speakerKey, speed, routeCtrl, onFirstAudioByte, manual);
   }
 
   async previewVoice(
@@ -293,70 +191,117 @@ export class TtsEngine implements TtsSynthesisBackend {
     if (clean.length === 0 || routeCtrl === null) {
       return false;
     }
-    if (voice.langGroup === 'zh') {
-      this.zhPerson = voice.sid;
-      const core: textToSpeech.TextToSpeechEngine | null = await this.ensureZhEngine(this.zhPerson);
-      if (core === null) {
-        this.modelPending();
-        return false;
-      }
-      this.updateBackendLabel();
-      return this.streamCoreSpeech(core, clean, speed, routeCtrl, undefined, true);
-    }
-    if (this.supertonicTts === null) {
+    this.setVoice(voice.speakerKey);
+    if (this.nativeHandle <= 0) {
       this.modelPending();
       return false;
     }
-    return this.streamSupertonic(clean, 'en', voice.sid, speed, routeCtrl, undefined, true);
+    return this.streamQwen3Tts(clean, voice.sampleLang, voice.speakerKey, speed, routeCtrl, undefined, true);
   }
 
-  private async streamCoreSpeech(
-    engine: textToSpeech.TextToSpeechEngine,
+  private mapLangCodeToQwen3Name(langCode: string): string {
+    const c: string = langCode.trim().toLowerCase();
+    if (c === 'zh') {
+      return 'chinese';
+    }
+    if (c === 'en') {
+      return 'english';
+    }
+    if (c === 'ja') {
+      return 'japanese';
+    }
+    if (c === 'ko') {
+      return 'korean';
+    }
+    if (c === 'fr') {
+      return 'french';
+    }
+    if (c === 'de') {
+      return 'german';
+    }
+    if (c === 'es') {
+      return 'spanish';
+    }
+    if (c === 'ru') {
+      return 'russian';
+    }
+    if (c === 'pt') {
+      return 'portuguese';
+    }
+    if (c === 'it') {
+      return 'italian';
+    }
+    return 'auto';
+  }
+
+  private async streamQwen3Tts(
     text: string,
+    langCode: string,
+    speaker: string,
     speed: number,
     routeCtrl: AudioRouteController,
     onFirstAudioByte?: () => void,
     manual: boolean = false
   ): Promise<boolean> {
+    const handle: number = this.nativeHandle;
+    if (handle <= 0) {
+      return false;
+    }
+
+    const safeSpeed: number = Math.max(0.7, Math.min(1.6, speed));
     this.outputRoute = routeCtrl;
-    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(16000, 1.0, manual);
+    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(
+      this.sampleRateHz,
+      safeSpeed,
+      manual
+    );
     if (session === null) {
       return false;
     }
 
-    const reqId: string = `tts_${Date.now()}_${this.reqCounter++}`;
+    // Wait briefly if a previous cancelled native synth is still unwinding (< 30ms).
+    if (this.synthBusy) {
+      this.cancelActiveSynthesis();
+      let waitTimer: number = -1;
+      const limit: Promise<void> = new Promise<void>((resolve: () => void) => {
+        waitTimer = setTimeout(resolve, 1500);
+      });
+      try {
+        await Promise.race<void>([this.activeSynthIdle, session.whenCancelled(), limit]);
+      } finally {
+        clearTimeout(waitTimer);
+      }
+    }
+    if (session.isAborted() || this.nativeHandle !== handle || this.synthBusy) {
+      await session.release();
+      return false;
+    }
+
+    void session.whenCancelled().then((): void => {
+      if (this.nativeHandle === handle) {
+        try {
+          nativeAi.cancelQwen3Tts(handle);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    });
+
     let gotAnyAudio: boolean = false;
     let firstFired: boolean = false;
+    const qwenLang: string = this.mapLangCodeToQwen3Name(langCode);
 
-    const synthDone: Promise<boolean> = new Promise<boolean>((resolve: (ok: boolean) => void) => {
-      let settled: boolean = false;
-      let timerId: number = -1;
-      const done = (ok: boolean): void => {
-        if (!settled) {
-          settled = true;
-          if (timerId !== -1) {
-            clearTimeout(timerId);
-            timerId = -1;
-          }
-          resolve(ok);
-        }
-      };
-
-      void session.whenCancelled().then((): void => {
-        if (!settled) {
-          try {
-            engine.stop();
-          } catch (_e) {
-            // ignore stop error
-          }
-          done(false);
-        }
-      });
-
-      const listener: textToSpeech.SpeakListener = {
-        onStart: (_requestId: string, _response: textToSpeech.StartResponse): void => {},
-        onData: (_requestId: string, audioData: ArrayBuffer, _response: textToSpeech.SynthesisResponse): void => {
-          if (settled || session.isAborted() || audioData.byteLength === 0) {
+    this.synthBusy = true;
+    let synthRes: NativeQwen3TtsResult | null = null;
+    try {
+      const work: Promise<NativeQwen3TtsResult> = nativeAi.synthesizeQwen3TtsStreamAsync(
+        handle,
+        text,
+        qwenLang,
+        speaker,
+        false,
+        (pcmBuf: ArrayBuffer, _chunkIdx: number, _isFinal: boolean): void => {
+          if (session.isAborted() || pcmBuf.byteLength === 0) {
             return;
           }
           gotAnyAudio = true;
@@ -366,169 +311,50 @@ export class TtsEngine implements TtsSynthesisBackend {
               onFirstAudioByte();
             }
           }
-          const copy: Uint8Array = new Uint8Array(audioData.byteLength);
-          copy.set(new Uint8Array(audioData));
-          session.pushPcmBytes(copy);
-        },
-        onComplete: (_requestId: string, _response: textToSpeech.CompleteResponse): void => {
-          done(gotAnyAudio && !session.isAborted());
-        },
-        onStop: (_requestId: string, _response: textToSpeech.StopResponse): void => {
-          done(gotAnyAudio && !session.isAborted());
-        },
-        onError: (_requestId: string, errCode: number, errMsg: string): void => {
-          hilog.warn(DOMAIN, TAG, 'CoreSpeechKit error %{public}d: %{public}s', errCode, errMsg);
-          done(false);
-        },
-      };
+          session.pushPcmBytes(new Uint8Array(pcmBuf));
+        }
+      );
+      this.activeSynthIdle = work.then((): void => {}, (): void => {});
+      synthRes = await work;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Qwen3-TTS synth exception: %{public}s', JSON.stringify(err));
+      await session.release();
+      return false;
+    } finally {
+      this.synthBusy = false;
+    }
 
-      timerId = setTimeout((): void => {
-        done(gotAnyAudio && !session.isAborted());
-      }, 15000);
-
-      try {
-        engine.setListener(listener);
-        const speakParams: textToSpeech.SpeakParams = {
-          requestId: reqId,
-          extraParams: {
-            'speed': Math.max(0.5, Math.min(2.0, speed)),
-            'volume': 1.0,
-            'pitch': 1.0,
-            'languageContext': 'zh-CN',
-            'audioType': 'pcm',
-            'playType': 0,
-            'queueMode': 1,
-          },
-        };
-        engine.speak(text, speakParams);
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'CoreSpeechKit speak exception: %{public}s', JSON.stringify(err));
-        done(false);
+    if (
+      synthRes === null ||
+      synthRes.cancelled ||
+      synthRes.errorMessage.length > 0 ||
+      !gotAnyAudio ||
+      session.isAborted()
+    ) {
+      if (synthRes !== null && synthRes.errorMessage.length > 0) {
+        hilog.warn(DOMAIN, TAG, 'Qwen3-TTS synth error: %{public}s', synthRes.errorMessage);
       }
-    });
-
-    const synthOk: boolean = await synthDone;
-    if (!synthOk || session.isAborted()) {
       await session.release();
       return false;
     }
+
+    const audioSec: number = synthRes.numSamples > 0 ? synthRes.numSamples / Math.max(8000, synthRes.sampleRate) : 0;
+    const rtf: number = audioSec > 0 ? (synthRes.totalMs / 1000.0) / audioSec : 0;
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Qwen3-TTS done: lang=%{public}s spk=%{public}s frames=%{public}d audio=%{public}ss ttfa=%{public}dms total=%{public}dms rtf=%{public}sx',
+      qwenLang,
+      speaker,
+      synthRes.numFrames,
+      audioSec.toFixed(2),
+      synthRes.firstChunkMs,
+      synthRes.totalMs,
+      rtf.toFixed(2)
+    );
+
     session.endInput();
     return await session.waitAndRelease();
-  }
-
-  private float32ToPcm16Bytes(samples: Float32Array): Uint8Array {
-    const pcm16: Int16Array = new Int16Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-      const clamped: number = Math.max(-1.0, Math.min(1.0, samples[i]));
-      pcm16[i] = Math.round(clamped * 32767);
-    }
-    return new Uint8Array(pcm16.buffer);
-  }
-
-  private async generateExclusiveWithConfig(
-    engine: OfflineTts,
-    input: TtsInputWithConfig,
-    session: StreamingAudioSession
-  ): Promise<TtsOutput | null> {
-    if (this.nativeOwner !== null) {
-      let timerId: number = -1;
-      const limit: Promise<void> = new Promise<void>((resolve: () => void) => {
-        timerId = setTimeout(resolve, 2500);
-      });
-      try {
-        await Promise.race<void>([this.nativeIdle, session.whenCancelled(), limit]);
-      } finally {
-        clearTimeout(timerId);
-      }
-    }
-    if (session.isAborted() || this.supertonicTts !== engine || this.nativeOwner !== null) {
-      return null;
-    }
-    this.nativeOwner = engine;
-    try {
-      const work: Promise<TtsOutput> = engine.generateAsyncWithConfig(input);
-      this.nativeIdle = work.then((): void => {}, (): void => {});
-      return await work;
-    } finally {
-      this.nativeOwner = null;
-    }
-  }
-
-  private async streamSupertonic(
-    text: string,
-    langCode: string,
-    sid: number,
-    speed: number,
-    routeCtrl: AudioRouteController,
-    onFirstAudioByte?: () => void,
-    manual: boolean = false
-  ): Promise<boolean> {
-    const engine: OfflineTts | null = this.supertonicTts;
-    if (engine === null) {
-      return false;
-    }
-    const clean: string = text.trim();
-    if (clean.length === 0) {
-      return false;
-    }
-
-    const safeSid: number = Math.max(0, Math.min(Math.max(0, engine.numSpeakers - 1), sid));
-    const safeSpeed: number = Math.max(0.7, Math.min(1.6, speed));
-    const sampleRate: number = engine.sampleRate > 0 ? engine.sampleRate : 44100;
-    this.outputRoute = routeCtrl;
-    const session: StreamingAudioSession | null = await routeCtrl.createStreamingPlayback(sampleRate, 1.0, manual);
-    if (session === null) {
-      return false;
-    }
-
-    try {
-      const genCfg: TtsGenerationConfig = new TtsGenerationConfig();
-      genCfg.sid = safeSid;
-      genCfg.speed = safeSpeed;
-      genCfg.numSteps = 5;
-      genCfg.silenceScale = 0.2;
-      const extra: Record<string, string> = {};
-      extra['lang'] = langCode;
-      genCfg.extra = extra;
-
-      const input: TtsInputWithConfig = new TtsInputWithConfig();
-      input.text = clean;
-      input.generationConfig = genCfg;
-      input.enableExternalBuffer = false;
-
-      const cancelled: Promise<TtsOutput | null> = session.whenCancelled().then((): null => null);
-      const out: TtsOutput | null = await Promise.race<TtsOutput | null>([
-        this.generateExclusiveWithConfig(engine, input, session),
-        cancelled,
-      ]);
-      if (out === null || session.isAborted() || out.samples.length === 0) {
-        if (out !== null && out.samples.length === 0) {
-          hilog.warn(DOMAIN, TAG, 'Supertonic synth empty: lang=%{public}s, chars=%{public}d, sid=%{public}d', langCode, clean.length, safeSid);
-        }
-        await session.release();
-        return false;
-      }
-
-      hilog.info(
-        DOMAIN,
-        TAG,
-        'Supertonic synth done: lang=%{public}s, chars=%{public}d, outSamples=%{public}d, sr=%{public}d',
-        langCode,
-        clean.length,
-        out.samples.length,
-        sampleRate
-      );
-      if (onFirstAudioByte !== undefined) {
-        onFirstAudioByte();
-      }
-      session.pushPcmBytes(this.float32ToPcm16Bytes(out.samples));
-      session.endInput();
-      return await session.waitAndRelease();
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'Supertonic synth failed (lang=%{public}s, sid=%{public}d): %{public}s', langCode, safeSid, JSON.stringify(err));
-      await session.release();
-      return false;
-    }
   }
 
   release(): void {
@@ -537,16 +363,16 @@ export class TtsEngine implements TtsSynthesisBackend {
       this.outputRoute.abortPlayback();
       this.outputRoute = null;
     }
-    if (this.zhEngine !== null) {
+    if (this.nativeHandle > 0) {
+      const h: number = this.nativeHandle;
+      this.nativeHandle = 0;
       try {
-        this.zhEngine.shutdown();
+        nativeAi.cancelQwen3Tts(h);
+        nativeAi.releaseQwen3Tts(h);
       } catch (_e) {
-        // ignore shutdown error
+        // ignore release error
       }
-      this.zhEngine = null;
-      this.zhEnginePerson = -1;
     }
-    this.supertonicTts = null;
     this.backendLabel = '未初始化';
   }
 }

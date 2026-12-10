@@ -11,6 +11,7 @@ add_library(offline_ai_core STATIC
     src/campp_engine.cpp
     src/inference_scheduler.cpp
     src/qwen3asr_engine.cpp
+    src/qwen3tts_engine.cpp
     src/segmenter_engine.cpp
     src/silero_vad_engine.cpp
     src/translator_engine.cpp

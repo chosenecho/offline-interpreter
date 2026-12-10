@@ -16,6 +16,7 @@
 #include "offline_ai/inference_scheduler.h"
 #include "offline_ai/platform_hooks.h"
 #include "offline_ai/qwen3asr_engine.h"
+#include "offline_ai/qwen3tts_engine.h"
 #include "offline_ai/segmenter_engine.h"
 #include "offline_ai/silero_vad_engine.h"
 #include "offline_ai/translator_engine.h"
@@ -53,11 +54,17 @@ private:
     std::unordered_map<int64_t, std::shared_ptr<T>> map_;
 };
 
+struct Qwen3TtsBox {
+    std::shared_ptr<offline_ai::Qwen3TtsEngine> engine;
+    std::atomic<bool> cancel_flag{false};
+};
+
 HandleRegistry<offline_ai::LocalSegmenterEngine> g_segmenters;
 HandleRegistry<offline_ai::Qwen3AsrEngine> g_qwen3asrs;
 HandleRegistry<offline_ai::CamppEngine> g_speakers;
 HandleRegistry<offline_ai::TranslatorEngine> g_translators;
 HandleRegistry<offline_ai::SileroVadEngine> g_vads;
+HandleRegistry<Qwen3TtsBox> g_qwen3tts;
 
 // --- Minimal N-API marshaling helpers ---
 
@@ -214,6 +221,47 @@ void call_js_partial_pair_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void
         napi_call_function(env, undef, js_cb, 2, argv, &ret);
     }
     delete pair;
+}
+
+struct PcmChunkPayload {
+    std::vector<int16_t> pcm;
+    int chunk_index = 0;
+    bool is_final = false;
+};
+
+void call_js_pcm_chunk_cb(napi_env env, napi_value js_cb, void* /*ctx*/, void* data) {
+    auto* payload = static_cast<PcmChunkPayload*>(data);
+    if (env && js_cb && payload) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        napi_value ab = nullptr;
+        void* ab_data = nullptr;
+        const size_t bytes = payload->pcm.size() * sizeof(int16_t);
+        napi_create_arraybuffer(env, bytes, &ab_data, &ab);
+        if (bytes > 0 && ab_data) {
+            std::memcpy(ab_data, payload->pcm.data(), bytes);
+        }
+        napi_value argv[3] = {ab, nullptr, nullptr};
+        napi_create_int32(env, payload->chunk_index, &argv[1]);
+        napi_get_boolean(env, payload->is_final, &argv[2]);
+        napi_value ret = nullptr;
+        napi_call_function(env, undef, js_cb, 3, argv, &ret);
+    }
+    delete payload;
+}
+
+napi_threadsafe_function make_optional_pcm_chunk_tsfn(napi_env env, napi_value maybe_fn, const char* name) {
+    if (!maybe_fn) return nullptr;
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, maybe_fn, &t) != napi_ok || t != napi_function) return nullptr;
+    napi_value res_name = nullptr;
+    napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &res_name);
+    napi_threadsafe_function tsfn = nullptr;
+    if (napi_create_threadsafe_function(env, maybe_fn, nullptr, res_name, 0, 1,
+                                        nullptr, nullptr, nullptr, call_js_pcm_chunk_cb, &tsfn) != napi_ok) {
+        return nullptr;
+    }
+    return tsfn;
 }
 
 napi_threadsafe_function make_optional_pair_tsfn(napi_env env, napi_value maybe_fn, const char* name) {
@@ -994,6 +1042,175 @@ napi_value ReleaseTranslator(napi_env env, napi_callback_info info) {
     return release_handle_impl(env, info, [](int64_t id) { g_translators.erase(id); });
 }
 
+// --- 4b. Qwen3-TTS-12Hz-0.6B-CustomVoice (lowest priority streaming TTS lane) ---
+
+napi_value InitQwen3TtsAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 10;
+    napi_value args[10] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const std::string talker_path = argc >= 1 ? read_str(env, args[0]) : "";
+    const std::string cp_path = argc >= 2 ? read_str(env, args[1]) : "";
+    const std::string tables_path = argc >= 3 ? read_str(env, args[2]) : "";
+    const std::string dec_onnx_path = argc >= 4 ? read_str(env, args[3]) : "";
+    const std::string vocab_path = argc >= 5 ? read_str(env, args[4]) : "";
+    const std::string merges_path = argc >= 6 ? read_str(env, args[5]) : "";
+    int32_t dec_t = 4;
+    int32_t pf_t = 4;
+    int32_t ort_t = 4;
+    std::string dec_omc_path;
+    if (argc >= 7) napi_get_value_int32(env, args[6], &dec_t);
+    if (argc >= 8) napi_get_value_int32(env, args[7], &pf_t);
+    if (argc >= 9) napi_get_value_int32(env, args[8], &ort_t);
+    if (argc >= 10) dec_omc_path = read_str(env, args[9]);
+
+    struct Out { int64_t handle = 0; int32_t sample_rate = 24000; std::string backend; std::string err; };
+    return submit_scheduled<Out>(
+        env, InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Low,
+        "InitQwen3Tts", nullptr,
+        [talker_path, cp_path, tables_path, dec_onnx_path, vocab_path, merges_path,
+         dec_t, pf_t, ort_t, dec_omc_path](const InferenceScheduler::TaskContext&, napi_threadsafe_function) -> Out {
+            Out o;
+            auto box = std::make_shared<Qwen3TtsBox>();
+            box->engine = std::make_shared<offline_ai::Qwen3TtsEngine>();
+            if (box->engine->init(talker_path, cp_path, tables_path, dec_onnx_path,
+                                  vocab_path, merges_path, dec_t, pf_t, ort_t, o.err, dec_omc_path)) {
+                o.sample_rate = box->engine->sample_rate();
+                o.backend = box->engine->backend_label();
+                o.handle = g_qwen3tts.insert(std::move(box));
+            }
+            return o;
+        },
+        [](napi_env e, const Out& o) -> napi_value {
+            napi_value obj = nullptr;
+            napi_create_object(e, &obj);
+            set_i64(e, obj, "handle", o.handle);
+            set_i64(e, obj, "sampleRate", o.sample_rate);
+            set_str(e, obj, "backend", o.backend);
+            set_str(e, obj, "errorMessage", o.err);
+            return obj;
+        }
+    );
+}
+
+napi_value SynthesizeQwen3TtsStreamAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    std::string text;
+    std::string language = "auto";
+    std::string speaker = "vivian";
+    bool greedy = false;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) text = read_str(env, args[1]);
+    if (argc >= 3) language = read_str(env, args[2]);
+    if (argc >= 4) speaker = read_str(env, args[3]);
+    if (argc >= 5) napi_get_value_bool(env, args[4], &greedy);
+    napi_threadsafe_function tsfn = argc >= 6 ? make_optional_pcm_chunk_tsfn(env, args[5], "Qwen3TtsChunk") : nullptr;
+
+    return submit_scheduled<offline_ai::Qwen3TtsResult>(
+        env, InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::Low,
+        "Qwen3TtsSynth", tsfn,
+        [handle, text, language, speaker, greedy](const InferenceScheduler::TaskContext& ctx, napi_threadsafe_function cb) {
+            offline_ai::Qwen3TtsResult r;
+            if (ctx.cancelled) {
+                r.cancelled = true;
+                return r;
+            }
+            auto box = g_qwen3tts.get(handle);
+            if (!box || !box->engine) {
+                r.error = "Invalid Qwen3-TTS handle";
+                return r;
+            }
+            box->cancel_flag.store(false, std::memory_order_relaxed);
+            offline_ai::Qwen3TtsOptions opts;
+            if (greedy) {
+                opts.do_sample = false;
+                opts.subtalker_do_sample = false;
+            }
+            offline_ai::Qwen3TtsChunkCallback on_chunk;
+            if (cb) {
+                on_chunk = [cb, &box](const float* pcm, size_t n, int cidx, bool is_final) -> bool {
+                    if (box->cancel_flag.load(std::memory_order_relaxed)) return false;
+                    auto* p = new PcmChunkPayload();
+                    p->chunk_index = cidx;
+                    p->is_final = is_final;
+                    if (pcm && n > 0) {
+                        p->pcm.resize(n);
+                        for (size_t i = 0; i < n; ++i) {
+                            float v = pcm[i];
+                            if (v > 1.0f) v = 1.0f;
+                            else if (v < -1.0f) v = -1.0f;
+                            p->pcm[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
+                        }
+                    }
+                    napi_call_threadsafe_function(cb, p, napi_tsfn_nonblocking);
+                    return true;
+                };
+            }
+            return box->engine->synthesize_stream(text, language, speaker, opts, on_chunk, &box->cancel_flag, false);
+        },
+        [](napi_env e, const offline_ai::Qwen3TtsResult& r) -> napi_value {
+            napi_value obj = nullptr;
+            napi_create_object(e, &obj);
+            set_i64(e, obj, "sampleRate", r.sample_rate);
+            set_i64(e, obj, "textTokens", r.text_tokens);
+            set_i64(e, obj, "numFrames", r.num_frames);
+            set_i64(e, obj, "numSamples", r.num_samples);
+            set_i64(e, obj, "prefillMs", r.prefill_ms);
+            set_i64(e, obj, "talkerMs", r.talker_ms);
+            set_i64(e, obj, "codePredictorMs", r.code_predictor_ms);
+            set_i64(e, obj, "decoderMs", r.decoder_ms);
+            set_i64(e, obj, "firstChunkMs", r.first_chunk_ms);
+            set_i64(e, obj, "totalMs", r.total_ms);
+            set_bool(e, obj, "cancelled", r.cancelled);
+            set_str(e, obj, "backend", r.backend);
+            set_str(e, obj, "errorMessage", r.error);
+            return obj;
+        }
+    );
+}
+
+napi_value CancelQwen3Tts(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (auto box = g_qwen3tts.get(handle)) {
+        box->cancel_flag.store(true, std::memory_order_relaxed);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value SetQwen3TtsThreads(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handle = 0;
+    int32_t dec_t = 4, pf_t = 4;
+    if (argc >= 1) napi_get_value_int64(env, args[0], &handle);
+    if (argc >= 2) napi_get_value_int32(env, args[1], &dec_t);
+    if (argc >= 3) napi_get_value_int32(env, args[2], &pf_t);
+    if (auto box = g_qwen3tts.get(handle)) {
+        if (box->engine) box->engine->set_threads(dec_t, pf_t);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value ReleaseQwen3Tts(napi_env env, napi_callback_info info) {
+    return release_handle_impl(env, info, [](int64_t id) {
+        if (auto box = g_qwen3tts.get(id)) {
+            box->cancel_flag.store(true, std::memory_order_relaxed);
+        }
+        g_qwen3tts.erase(id);
+    });
+}
+
 // --- 5. Runtime Performance & Scheduler Telemetry ---
 
 napi_value GetPerfSnapshot(napi_env env, napi_callback_info /*info*/) {
@@ -1041,6 +1258,11 @@ napi_value InitModule(napi_env env, napi_value exports) {
         {"setTranslatorThreads", nullptr, SetTranslatorThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clearTranslatorCache", nullptr, ClearTranslatorCache, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseTranslator", nullptr, ReleaseTranslator, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"initQwen3TtsAsync", nullptr, InitQwen3TtsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"synthesizeQwen3TtsStreamAsync", nullptr, SynthesizeQwen3TtsStreamAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelQwen3Tts", nullptr, CancelQwen3Tts, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setQwen3TtsThreads", nullptr, SetQwen3TtsThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"releaseQwen3Tts", nullptr, ReleaseQwen3Tts, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPerfSnapshot", nullptr, GetPerfSnapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

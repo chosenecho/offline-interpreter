@@ -111,6 +111,7 @@ bool TranslatorEngine::init(
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
     model_ = llama_model_load_from_file(gguf_path.c_str(), mparams);
     if (!model_) {
         err = "Failed to load GGUF model: " + gguf_path;

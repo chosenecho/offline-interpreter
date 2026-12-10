@@ -1,14 +1,12 @@
 import {
+  QWEN3_TTS_VOICES,
   SENSITIVITY_PRESETS,
   SensitivityConfig,
   SPEECH_SPEED_OPTIONS,
   SpeechSpeedConfig,
-  SUPERTONIC_VOICES,
-  TtsVoiceLangGroup,
   TtsVoiceOption,
   VAD_SEGMENTATION_PRESETS,
   VadSegmentationConfig,
-  ZH_CORE_VOICES,
 } from '../model/InterpreterModels';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
@@ -23,7 +21,6 @@ export struct SettingsPageView {
 
   @Local hotwordsDraft: string = '';
   @Local advancedExpanded: boolean = false;
-  @Local activeVoiceTab: TtsVoiceLangGroup = 'zh';
 
   private readonly storeRef = interpreterStore;
 
@@ -47,19 +44,12 @@ export struct SettingsPageView {
   }
 
   private isVoiceSelected(voice: TtsVoiceOption): boolean {
-    if (voice.langGroup === 'foreign') {
-      return this.storeRef.enVoice.id === voice.id;
-    }
-    return this.storeRef.zhVoice.id === voice.id;
+    return this.storeRef.ttsVoice.id === voice.id;
   }
 
   private handleSelectVoice(voice: TtsVoiceOption): void {
     this.storeRef.triggerHaptic(10);
-    if (voice.langGroup === 'foreign') {
-      void this.storeRef.selectEnVoice(voice.id);
-    } else {
-      void this.storeRef.selectZhVoice(voice.id);
-    }
+    void this.storeRef.selectTtsVoice(voice.id);
   }
 
   @Builder
@@ -219,7 +209,7 @@ export struct SettingsPageView {
 
             Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
 
-            // 播报音色（中文系统 NPU + Supertonic 3 离线外语音色）
+            // 播报音色（Qwen3-TTS 统一 10 语种真人 CustomVoice 音色）
             Column({ space: 10 }) {
               Row() {
                 Text('播报音色')
@@ -227,7 +217,7 @@ export struct SettingsPageView {
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_primary'))
                 Blank()
-                Text(`${this.storeRef.zhVoice.name} · ${this.storeRef.enVoice.name}`)
+                Text(this.storeRef.ttsVoice.name)
                   .fontSize(12)
                   .fontColor($r('app.color.fluid_blue'))
                   .maxLines(1)
@@ -235,34 +225,9 @@ export struct SettingsPageView {
               .width('100%')
 
               Row({ space: 8 }) {
-                Row({ space: 4 }) {
-                  Button('中文 (NPU)')
-                    .height(30)
-                    .padding({ left: 12, right: 12 })
-                    .type(ButtonType.Capsule)
-                    .fontSize(12)
-                    .fontWeight(this.activeVoiceTab === 'zh' ? FontWeight.Medium : FontWeight.Regular)
-                    .fontColor(this.activeVoiceTab === 'zh' ? Color.White : $r('sys.color.font_primary'))
-                    .backgroundColor(this.activeVoiceTab === 'zh' ? $r('app.color.fluid_blue') : Color.Transparent)
-                    .onClick(() => {
-                      this.activeVoiceTab = 'zh';
-                    })
-
-                  Button('外语 (Supertonic)')
-                    .height(30)
-                    .padding({ left: 12, right: 12 })
-                    .type(ButtonType.Capsule)
-                    .fontSize(12)
-                    .fontWeight(this.activeVoiceTab === 'foreign' ? FontWeight.Medium : FontWeight.Regular)
-                    .fontColor(this.activeVoiceTab === 'foreign' ? Color.White : $r('sys.color.font_primary'))
-                    .backgroundColor(this.activeVoiceTab === 'foreign' ? $r('app.color.fluid_blue') : Color.Transparent)
-                    .onClick(() => {
-                      this.activeVoiceTab = 'foreign';
-                    })
-                }
-                .padding(3)
-                .borderRadius(18)
-                .backgroundColor($r('app.color.surface_elevated'))
+                Text('中/英/日/韩/欧 10 语种通用')
+                  .fontSize(11)
+                  .fontColor($r('sys.color.font_tertiary'))
 
                 Blank()
 
@@ -275,7 +240,7 @@ export struct SettingsPageView {
 
               Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
                 ForEach(
-                  this.activeVoiceTab === 'zh' ? ZH_CORE_VOICES : SUPERTONIC_VOICES,
+                  QWEN3_TTS_VOICES,
                   (voice: TtsVoiceOption) => {
                     this.buildVoiceChip(voice)
                   },

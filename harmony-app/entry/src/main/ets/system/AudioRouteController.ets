@@ -373,9 +373,10 @@ export class AudioRouteController {
       if (owner.cancelled) {
         return null;
       }
-      try { rend.setSpeed(Math.max(0.5, Math.min(2.0, speed))); } catch (_err) { /* optional */ }
+      const clampedSpeed: number = Math.max(0.5, Math.min(2.0, speed));
+      try { rend.setSpeed(clampedSpeed); } catch (_err) { /* optional */ }
       const actualSampleRateHz: number = this.resolveSampleRateHz(sampleRate);
-      const session = new StreamingAudioSession(rend, owner, actualSampleRateHz, (): void => {
+      const session = new StreamingAudioSession(rend, owner, actualSampleRateHz, clampedSpeed, (): void => {
         owner.session = null;
         if (this.playback === owner) {
           this.playback = null;
@@ -430,6 +431,7 @@ export class StreamingAudioSession {
   private rend: audio.AudioRenderer;
   private owner: PlaybackLease;
   private readonly sampleRateHz: number;
+  private readonly playbackSpeed: number;
   private cleanup: Promise<void> | null = null;
   private failed: boolean = false;
   private onReleased: () => void;
@@ -449,10 +451,17 @@ export class StreamingAudioSession {
   private finishResolve: (() => void) | null = null;
   private finishedPromise: Promise<void>;
 
-  constructor(rend: audio.AudioRenderer, owner: PlaybackLease, sampleRateHz: number, onReleased: () => void) {
+  constructor(
+    rend: audio.AudioRenderer,
+    owner: PlaybackLease,
+    sampleRateHz: number,
+    playbackSpeed: number,
+    onReleased: () => void
+  ) {
     this.rend = rend;
     this.owner = owner;
     this.sampleRateHz = sampleRateHz;
+    this.playbackSpeed = Math.max(0.5, Math.min(2.0, playbackSpeed));
     this.onReleased = onReleased;
     this.finishedPromise = new Promise<void>((resolve: () => void) => {
       this.finishResolve = resolve;
@@ -550,7 +559,9 @@ export class StreamingAudioSession {
       this.markFinished();
       return;
     }
-    const audioDurationMs: number = Math.ceil((this.totalAudioFrames * 1000) / Math.max(8000, this.sampleRateHz));
+    const audioDurationMs: number = Math.ceil(
+      (this.totalAudioFrames * 1000) / Math.max(8000, this.sampleRateHz * this.playbackSpeed)
+    );
     const drainStartMs: number = Date.now();
     const elapsedMs: number = this.firstAudioWriteMs > 0 ? Math.max(0, drainStartMs - this.firstAudioWriteMs) : 0;
     const remainingMs: number = Math.max(0, audioDurationMs - elapsedMs);

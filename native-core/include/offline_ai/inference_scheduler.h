@@ -28,6 +28,7 @@ public:
         Translate = 1,
         Npu = 2,
         Io = 3,
+        Tts = 4,
     };
 
     // Lower numeric value = higher priority within a lane.
@@ -48,6 +49,7 @@ public:
         int64_t translate_queue_depth = 0;
         int64_t npu_queue_depth = 0;
         int64_t io_queue_depth = 0;
+        int64_t tts_queue_depth = 0;
     };
 
     struct TaskContext {
@@ -119,7 +121,7 @@ private:
 
     void run_lane(LaneState* lane);
 
-    LaneState lanes_[4];
+    LaneState lanes_[5];
     std::atomic<uint64_t> next_seq_{1};
     std::atomic<uint64_t> submitted_{0};
     std::atomic<uint64_t> completed_{0};

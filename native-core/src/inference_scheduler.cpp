@@ -14,8 +14,9 @@ InferenceScheduler::InferenceScheduler() {
     lanes_[static_cast<int>(Lane::Translate)].qos = ThreadQosClass::UserInitiated;
     lanes_[static_cast<int>(Lane::Npu)].qos = ThreadQosClass::UserInitiated;
     lanes_[static_cast<int>(Lane::Io)].qos = ThreadQosClass::Default;
+    lanes_[static_cast<int>(Lane::Tts)].qos = ThreadQosClass::UserInitiated;
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         lanes_[i].worker = std::thread([this, i]() {
             run_lane(&lanes_[i]);
         });
@@ -31,7 +32,7 @@ void InferenceScheduler::shutdown() {
     if (!stopped_.compare_exchange_strong(expected, true)) {
         return;
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         std::vector<std::shared_ptr<QueuedTask>> leftover;
         {
             std::lock_guard<std::mutex> lock(lanes_[i].mu);
@@ -181,6 +182,7 @@ InferenceScheduler::Stats InferenceScheduler::stats() const {
     s.translate_queue_depth = depth_of(Lane::Translate);
     s.npu_queue_depth = depth_of(Lane::Npu);
     s.io_queue_depth = depth_of(Lane::Io);
+    s.tts_queue_depth = depth_of(Lane::Tts);
     return s;
 }
 

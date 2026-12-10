@@ -87,40 +87,36 @@ export class OfflineModelManager {
       ],
     },
     {
-      kind: 'SUPERTONIC_MULTILINGUAL_TTS',
-      id: 'supertonic_3_multilingual_tts',
-      name: '多语种离线语音包（Supertonic 3）',
-      description: '英/日/韩/法/德/西/俄/葡/意/越 10 语种 44kHz 离线播报（中文直走系统 NPU）',
-      sizeMb: 145,
+      kind: 'QWEN3_TTS_0_6B',
+      id: 'qwen3_tts_0_6b',
+      name: '多语种真人播报（Qwen3-TTS）',
+      description: '中/英/日/韩/欧 10 语种 24kHz 真人级流式播报，原生正确读出小数与混读',
+      sizeMb: 841,
       required: true,
       files: [
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/duration_predictor.int8.onnx`,
-          relativePath: 'supertonic-tts/duration_predictor.int8.onnx',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/qwen3_tts_talker_q4_0.gguf',
         },
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/text_encoder.int8.onnx`,
-          relativePath: 'supertonic-tts/text_encoder.int8.onnx',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/qwen3_tts_cp_q4_0.gguf',
         },
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/vector_estimator.int8.onnx`,
-          relativePath: 'supertonic-tts/vector_estimator.int8.onnx',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/qwen3_tts_tables.bin',
         },
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/vocoder.int8.onnx`,
-          relativePath: 'supertonic-tts/vocoder.int8.onnx',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/qwen3_tts_decoder_stateful_fast_mmint8.onnx',
         },
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/tts.json`,
-          relativePath: 'supertonic-tts/tts.json',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/vocab.json',
         },
         {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/unicode_indexer.bin`,
-          relativePath: 'supertonic-tts/unicode_indexer.bin',
-        },
-        {
-          url: `${MS_BASE}/chosenecho/supertonic-3-tts-int8/resolve/master/voice.bin`,
-          relativePath: 'supertonic-tts/voice.bin',
+          url: '',
+          relativePath: 'qwen3-tts-0.6b/merges.txt',
         },
       ],
     },
@@ -250,6 +246,78 @@ export class OfflineModelManager {
     return this.hasFile(rel) ? this.filePath(rel) : null;
   }
 
+  getQwen3TtsTalkerGgufPath(): string | null {
+    const candidates: string[] = [
+      'qwen3-tts-0.6b/qwen3_tts_talker_q4_0.gguf',
+      'qwen3-tts-0.6b/qwen3_tts_talker_q4_k_m.gguf',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
+  getQwen3TtsCpGgufPath(): string | null {
+    const candidates: string[] = [
+      'qwen3-tts-0.6b/qwen3_tts_cp_q4_0.gguf',
+      'qwen3-tts-0.6b/qwen3_tts_cp_q4_k_m.gguf',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
+  getQwen3TtsTablesPath(): string | null {
+    const rel: string = 'qwen3-tts-0.6b/qwen3_tts_tables.bin';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getQwen3TtsDecoderOnnxPath(): string | null {
+    const candidates: string[] = [
+      'qwen3-tts-0.6b/qwen3_tts_decoder_stateful_fast_mmint8.onnx',
+      'qwen3-tts-0.6b/qwen3_tts_decoder_stateful_mmint8.onnx',
+      'qwen3-tts-0.6b/qwen3_tts_decoder_stateful.onnx',
+      'qwen3-tts-0.6b/qwen3_tts_decoder_dyn.onnx',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.hasFile(candidates[i])) {
+        return this.filePath(candidates[i]);
+      }
+    }
+    return null;
+  }
+
+  getQwen3TtsDecoderOmcPath(): string | null {
+    const rel: string = 'qwen3-tts-0.6b/qwen3_tts_decoder_24f.omc';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getQwen3TtsVocabPath(): string | null {
+    const rel: string = 'qwen3-tts-0.6b/vocab.json';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  getQwen3TtsMergesPath(): string | null {
+    const rel: string = 'qwen3-tts-0.6b/merges.txt';
+    return this.hasFile(rel) ? this.filePath(rel) : null;
+  }
+
+  isQwen3TtsModelReady(): boolean {
+    return (
+      this.getQwen3TtsTalkerGgufPath() !== null &&
+      this.getQwen3TtsCpGgufPath() !== null &&
+      this.getQwen3TtsTablesPath() !== null &&
+      this.getQwen3TtsDecoderOnnxPath() !== null &&
+      this.getQwen3TtsVocabPath() !== null &&
+      this.getQwen3TtsMergesPath() !== null
+    );
+  }
+
   addListener(cb: ModelStatusChangeListener): void {
     this.listeners.push(cb);
     cb(this.states);
@@ -267,6 +335,8 @@ export class OfflineModelManager {
         ready = this.getCamppOmcPath() !== null || this.getCamppOnnxPath() !== null;
       } else if (spec.kind === 'HY_MT3_TRANSLATOR') {
         ready = this.getTranslatorGgufPath() !== null;
+      } else if (spec.kind === 'QWEN3_TTS_0_6B') {
+        ready = this.isQwen3TtsModelReady();
       } else {
         ready = true;
         for (let j = 0; j < spec.files.length; j++) {

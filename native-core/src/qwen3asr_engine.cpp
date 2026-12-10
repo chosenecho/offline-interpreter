@@ -250,7 +250,7 @@ bool Qwen3AsrEngine::init(
                 : ("Qwen3-ASR NPU OMC init failed (" + npu_err + ") and ONNX fallback missing: " + encoder_onnx_path);
             return false;
         }
-        if (!ort_encoder_.init(encoder_onnx_path, pf_t, err)) {
+        if (!ort_encoder_.init(encoder_onnx_path, pf_t, err, /*allow_spinning=*/false)) {
             return false;
         }
         encoder_backend_ = "qwen3-ort-int8";
@@ -259,6 +259,7 @@ bool Qwen3AsrEngine::init(
     ensure_llama_backend_init();
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
     llm_model_ = llama_model_load_from_file(llm_gguf_path.c_str(), mparams);
     if (!llm_model_) {
         if (npu_encoder_) { npu_encoder_->release(); npu_encoder_.reset(); }

@@ -237,6 +237,54 @@ public:
         return true;
     }
 
+    // Static 24-frame Qwen3-TTS 12Hz Codec Decoder on Kirin 9030 NPU:
+    //   Input:  latent [1, 512, 24] fp32
+    //   Output: wav    [1, 1, 46080] fp32
+    bool run_qwen3_tts_decoder_24f(
+        const float* latent_512x24,
+        std::vector<float>& out_wav,
+        std::string& err
+    ) const override {
+        std::lock_guard<std::mutex> lock(nnrt_global_mutex());
+        const auto& fns = api();
+        if (!executor_ || !fns.ready || !latent_512x24) {
+            err = "NNRt OMC Qwen3-TTS 24f decoder not ready";
+            return false;
+        }
+        constexpr size_t kInBytes = 512u * 24u * sizeof(float);
+        constexpr size_t kOutSamples = 24u * 1920u;
+        constexpr size_t kOutBytes = kOutSamples * sizeof(float);
+
+        if (static_inputs_.size() >= 1 && static_outputs_.size() >= 1 &&
+            static_inputs_[0] && static_outputs_[0]) {
+            size_t in_sz = 0, out_sz = 0;
+            (void)fns.tensor_get_size(static_inputs_[0], &in_sz);
+            (void)fns.tensor_get_size(static_outputs_[0], &out_sz);
+            void* in_buf = fns.tensor_get_data(static_inputs_[0]);
+            if (!in_buf || in_sz < kInBytes) {
+                err = "Qwen3-TTS OMC input tensor mismatch (" + std::to_string(in_sz) + ")";
+                return false;
+            }
+            std::memcpy(in_buf, latent_512x24, kInBytes);
+            NN_Tensor* ins[1] = {static_inputs_[0]};
+            NN_Tensor* outs[1] = {static_outputs_[0]};
+            const OH_NN_ReturnCode rc = fns.run_sync(executor_, ins, 1, outs, 1);
+            if (rc != OH_NN_SUCCESS) {
+                err = "OH_NNExecutor_RunSync(Qwen3-TTS-24f) failed (rc=" + std::to_string(rc) + ")";
+                return false;
+            }
+            const float* out_buf = static_cast<const float*>(fns.tensor_get_data(static_outputs_[0]));
+            if (!out_buf || out_sz < kOutBytes) {
+                err = "Qwen3-TTS OMC output tensor mismatch (" + std::to_string(out_sz) + ")";
+                return false;
+            }
+            out_wav.assign(out_buf, out_buf + kOutSamples);
+            return true;
+        }
+        err = "Qwen3-TTS OMC static tensors unavailable";
+        return false;
+    }
+
     // Static 2.0s Qwen3-ASR AudioEncoder on Kirin 9030 NPU:
     //   Inputs:  mel [1, 128, 200] fp32 + attn_mask [1, 1, 1, 26] fp32
     //   Output:  audio_embd [1, 26, 1024] fp32 (caller receives first valid_tokens rows)

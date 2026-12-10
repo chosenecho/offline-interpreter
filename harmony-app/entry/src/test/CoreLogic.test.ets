@@ -23,21 +23,19 @@ import { SentenceCommitter, SentenceCommitUpdate, SoftResetHint } from '../main/
 import { CommitSentenceResult, CommitTurnResult, TranscriptAssembler } from '../main/ets/ai/orchestration/TranscriptAssembler';
 import { OfflineModelManager } from '../main/ets/download/OfflineModelManager';
 import {
-  findForeignVoice,
   findLanguageOption,
   findSensitivityConfig,
-  findZhVoice,
+  findTtsVoice,
   InterpretationSessionMeta,
-  isSupertonicSupportedLang,
+  isQwen3TtsSupportedLang,
   LanguageOption,
   normalizeSourceLangLock,
+  QWEN3_TTS_VOICES,
   SessionGroupSection,
   SpeakerExtractOutput,
   StoredSessionPayload,
   SubtitleRecord,
-  SUPERTONIC_VOICES,
   TtsVoiceOption,
-  ZH_CORE_VOICES,
 } from '../main/ets/model/InterpreterModels';
 import {
   buildExportFilename,
@@ -137,9 +135,9 @@ class FakeTtsBackend implements TtsSynthesisBackend {
   setOnPlaybackModelPending(_listener: () => void): void {}
   getBackendLabel(): string { return 'FakeTts'; }
   isReady(): boolean { return true; }
-  isSupertonicLoaded(): boolean { return true; }
   isReadyForLang(_langCode: string): boolean { return true; }
-  setVoices(_zhPerson: number, _foreignSid: number): void {}
+  setVoice(_speakerKey: string): void {}
+  cancelActiveSynthesis(): void {}
   async initialize(_modelManager: OfflineModelManager): Promise<void> {}
 
   async streamSynthesizeAndPlay(
@@ -449,25 +447,24 @@ export default function coreLogicTest(): void {
       expect(buildExportFilename('Q4/预算:评审?', 'md')).assertEqual('Q4_预算_评审_.md');
     });
 
-    it('supertonicAndCoreSpeechVoiceCatalogAndLanguageTtsFlagsAreConsistent', 0, () => {
-      expect(ZH_CORE_VOICES.length).assertEqual(2);
-      expect(SUPERTONIC_VOICES.length).assertEqual(10);
-      expect(findZhVoice('zh_xiaoshan').sid).assertEqual(13);
-      expect(findZhVoice('zh_feizhe').sid).assertEqual(21);
-      expect(findZhVoice('invalid_id').id).assertEqual('zh_xiaoshan');
-      expect(findForeignVoice('st_f1').sid).assertEqual(0);
-      expect(findForeignVoice('st_m1').sid).assertEqual(5);
-      expect(findForeignVoice('invalid_id').id).assertEqual('st_f1');
+    it('qwen3TtsVoiceCatalogAndLanguageTtsFlagsAreConsistent', 0, () => {
+      expect(QWEN3_TTS_VOICES.length).assertEqual(9);
+      expect(findTtsVoice('vivian').speakerKey).assertEqual('vivian');
+      expect(findTtsVoice('ryan').speakerKey).assertEqual('ryan');
+      expect(findTtsVoice('uncle_fu').speakerKey).assertEqual('uncle_fu');
+      expect(findTtsVoice('invalid_id').id).assertEqual('vivian');
 
       expect(findLanguageOption('zh').supportsTts).assertTrue();
       expect(findLanguageOption('en').supportsTts).assertTrue();
       expect(findLanguageOption('ja').supportsTts).assertTrue();
       expect(findLanguageOption('ko').supportsTts).assertTrue();
-      expect(findLanguageOption('vi').supportsTts).assertTrue();
+      expect(findLanguageOption('it').supportsTts).assertTrue();
       expect(findLanguageOption('th').supportsTts).assertFalse();
-      expect(isSupertonicSupportedLang('ja')).assertTrue();
-      expect(isSupertonicSupportedLang('zh')).assertFalse();
-      expect(isSupertonicSupportedLang('th')).assertFalse();
+      expect(findLanguageOption('vi').supportsTts).assertFalse();
+      expect(isQwen3TtsSupportedLang('zh')).assertTrue();
+      expect(isQwen3TtsSupportedLang('ja')).assertTrue();
+      expect(isQwen3TtsSupportedLang('th')).assertFalse();
+      expect(isQwen3TtsSupportedLang('vi')).assertFalse();
     });
 
     it('segmentationLayerSyntheticPcmAndPauseTail', 0, async () => {

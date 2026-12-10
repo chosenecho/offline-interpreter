@@ -19,8 +19,7 @@ export interface PersistedUiSettings {
   asrHotwords: string;
   vadSegmentationId: string;
   lastSessionId: string;
-  zhVoiceId: string;
-  enVoiceId: string;
+  ttsVoiceId: string;
 }
 
 /**
@@ -102,8 +101,7 @@ export class VoiceprintStorage {
       asrHotwords: '',
       vadSegmentationId: 'BALANCED',
       lastSessionId: '',
-      zhVoiceId: 'zh_xiaoshan',
-      enVoiceId: 'st_f1',
+      ttsVoiceId: 'vivian',
     };
     if (this.pref === null) {
       return defaults;
@@ -121,8 +119,7 @@ export class VoiceprintStorage {
         asrHotwords: this.pref.getSync('asrHotwords', '') as string,
         vadSegmentationId: this.pref.getSync('vadSegmentationId', 'BALANCED') as string,
         lastSessionId: this.pref.getSync('lastSessionId', '') as string,
-        zhVoiceId: this.pref.getSync('zhVoiceId', 'zh_xiaoshan') as string,
-        enVoiceId: this.pref.getSync('enVoiceId', 'st_f1') as string,
+        ttsVoiceId: this.pref.getSync('ttsVoiceId', 'vivian') as string,
       };
     } catch (_e) {
       return defaults;

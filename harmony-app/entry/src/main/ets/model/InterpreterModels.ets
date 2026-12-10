@@ -57,89 +57,123 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: true },
   { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: true },
   { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', supportsTts: false },
-  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: true },
+  { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: false },
 ];
-
-export type TtsVoiceLangGroup = 'zh' | 'foreign';
 
 export interface TtsVoiceOption {
   id: string;
-  sid: number;
-  langGroup: TtsVoiceLangGroup;
+  speakerKey: string;
   gender: 'F' | 'M';
   name: string;
   tag: string;
+  sampleLang: TargetLangCode;
   sampleText: string;
 }
 
 /**
- * 华为 CoreSpeechKit 离线中文 NPU 音色（person: 13 内置聆小珊，21 凌飞哲）。
+ * Qwen3-TTS-12Hz-0.6B-CustomVoice 统一多语种离线音色（9 个内置说话人，均支持中/英/日/韩/法/德/西/俄/葡/意 10 语种）。
  */
-export const ZH_CORE_VOICES: TtsVoiceOption[] = [
+export const QWEN3_TTS_VOICES: TtsVoiceOption[] = [
   {
-    id: 'zh_xiaoshan',
-    sid: 13,
-    langGroup: 'zh',
+    id: 'vivian',
+    speakerKey: 'vivian',
     gender: 'F',
-    name: '聆小珊',
-    tag: '系统NPU·推荐',
-    sampleText: '你好，这是华为系统离线女声，正在麒麟芯片上流畅播报。',
+    name: 'Vivian',
+    tag: '明亮女声·推荐',
+    sampleLang: 'zh',
+    sampleText: '你好，我是 Vivian，今年营收增长了1.6亿，离线同声传译已就绪。',
   },
   {
-    id: 'zh_feizhe',
-    sid: 21,
-    langGroup: 'zh',
+    id: 'serena',
+    speakerKey: 'serena',
+    gender: 'F',
+    name: 'Serena',
+    tag: '温柔女声',
+    sampleLang: 'zh',
+    sampleText: '你好，我是 Serena，声音柔和清晰，适合会议长时间播报。',
+  },
+  {
+    id: 'uncle_fu',
+    speakerKey: 'uncle_fu',
     gender: 'M',
-    name: '凌飞哲',
-    tag: '系统NPU·男声',
-    sampleText: '你好，这是华为系统离线男声，适合会议实时同声传译。',
+    name: 'Uncle Fu',
+    tag: '沉稳男声·推荐',
+    sampleLang: 'zh',
+    sampleText: '你好，我是 Uncle Fu，沉稳播音腔，为你提供流畅离线同传。',
+  },
+  {
+    id: 'ryan',
+    speakerKey: 'ryan',
+    gender: 'M',
+    name: 'Ryan',
+    tag: '英文男声·推荐',
+    sampleLang: 'en',
+    sampleText: 'Hello, I am Ryan. Revenue reached 1.6 billion dollars this quarter.',
+  },
+  {
+    id: 'aiden',
+    speakerKey: 'aiden',
+    gender: 'M',
+    name: 'Aiden',
+    tag: '阳光美音',
+    sampleLang: 'en',
+    sampleText: 'Hello, I am Aiden. Natural multilingual offline voice synthesis is ready.',
+  },
+  {
+    id: 'ono_anna',
+    speakerKey: 'ono_anna',
+    gender: 'F',
+    name: 'Ono Anna',
+    tag: '轻快女声·日语',
+    sampleLang: 'ja',
+    sampleText: 'こんにちは、Ono Anna です。オフライン同時通訳の準備ができました。',
+  },
+  {
+    id: 'sohee',
+    speakerKey: 'sohee',
+    gender: 'F',
+    name: 'Sohee',
+    tag: '温暖女声·韩语',
+    sampleLang: 'ko',
+    sampleText: '안녕하세요, Sohee입니다. 오프라인 동시통역이 준비되었습니다.',
+  },
+  {
+    id: 'dylan',
+    speakerKey: 'dylan',
+    gender: 'M',
+    name: 'Dylan',
+    tag: '京味男声',
+    sampleLang: 'zh',
+    sampleText: '你好，我是 Dylan，带点北京腔的自然男声，随时可以开始同传。',
+  },
+  {
+    id: 'eric',
+    speakerKey: 'eric',
+    gender: 'M',
+    name: 'Eric',
+    tag: '川渝男声',
+    sampleLang: 'zh',
+    sampleText: '你好，我是 Eric，轻松自然的四川风味男声，离线播报已就绪。',
   },
 ];
 
-/**
- * Supertonic 3 多语种离线音色（sid 0~9 对应 voice.bin 中的 F1~F5, M1~M5）。
- */
-export const SUPERTONIC_VOICES: TtsVoiceOption[] = [
-  { id: 'st_f1', sid: 0, langGroup: 'foreign', gender: 'F', name: 'Aria (F1)', tag: '自然女声·推荐', sampleText: 'Hello, I am Aria. Supertonic offline voice synthesis is ready.' },
-  { id: 'st_f2', sid: 1, langGroup: 'foreign', gender: 'F', name: 'Luna (F2)', tag: '柔和女声', sampleText: 'Hello, I am Luna. Clear and gentle for live meetings.' },
-  { id: 'st_f3', sid: 2, langGroup: 'foreign', gender: 'F', name: 'Nora (F3)', tag: '清晰女声', sampleText: 'Hello, I am Nora. Natural multilingual interpretation is active.' },
-  { id: 'st_f4', sid: 3, langGroup: 'foreign', gender: 'F', name: 'Moka (F4)', tag: '明快女声', sampleText: 'Hello, I am Moka. Crisp pacing for real-time speech.' },
-  { id: 'st_f5', sid: 4, langGroup: 'foreign', gender: 'F', name: 'Clara (F5)', tag: '知性女声', sampleText: 'Hello, I am Clara. Ready for conferences and talks.' },
-  { id: 'st_m1', sid: 5, langGroup: 'foreign', gender: 'M', name: 'Leo (M1)', tag: '沉稳男声·推荐', sampleText: 'Hello, I am Leo. Supertonic offline voice synthesis is ready.' },
-  { id: 'st_m2', sid: 6, langGroup: 'foreign', gender: 'M', name: 'Keld (M2)', tag: '醇厚男声', sampleText: 'Hello, I am Keld. Warm and steady for simultaneous translation.' },
-  { id: 'st_m3', sid: 7, langGroup: 'foreign', gender: 'M', name: 'Watson (M3)', tag: '播音男声', sampleText: 'Hello, I am Watson. Speaking clearly with low latency.' },
-  { id: 'st_m4', sid: 8, langGroup: 'foreign', gender: 'M', name: 'Alphonse (M4)', tag: '温和男声', sampleText: 'Hello, I am Alphonse. Ready for face-to-face conversations.' },
-  { id: 'st_m5', sid: 9, langGroup: 'foreign', gender: 'M', name: 'Max (M5)', tag: '活力男声', sampleText: 'Hello, I am Max. Fast and natural offline speech output.' },
-];
-
-export function isSupertonicSupportedLang(code: string): boolean {
+export function isQwen3TtsSupportedLang(code: string): boolean {
   const c: string = code.trim().toLowerCase();
   return (
-    c === 'en' || c === 'ja' || c === 'ko' ||
+    c === 'zh' || c === 'en' || c === 'ja' || c === 'ko' ||
     c === 'fr' || c === 'de' || c === 'es' ||
-    c === 'ru' || c === 'pt' || c === 'it' ||
-    c === 'vi'
+    c === 'ru' || c === 'pt' || c === 'it'
   );
 }
 
-export function findZhVoice(id: string): TtsVoiceOption {
+export function findTtsVoice(id: string): TtsVoiceOption {
   const normalized: string = id.trim().toLowerCase();
-  for (let i = 0; i < ZH_CORE_VOICES.length; i++) {
-    if (ZH_CORE_VOICES[i].id === normalized) {
-      return ZH_CORE_VOICES[i];
+  for (let i = 0; i < QWEN3_TTS_VOICES.length; i++) {
+    if (QWEN3_TTS_VOICES[i].id === normalized) {
+      return QWEN3_TTS_VOICES[i];
     }
   }
-  return ZH_CORE_VOICES[0];
-}
-
-export function findForeignVoice(id: string): TtsVoiceOption {
-  const normalized: string = id.trim().toLowerCase();
-  for (let i = 0; i < SUPERTONIC_VOICES.length; i++) {
-    if (SUPERTONIC_VOICES[i].id === normalized) {
-      return SUPERTONIC_VOICES[i];
-    }
-  }
-  return SUPERTONIC_VOICES[0];
+  return QWEN3_TTS_VOICES[0];
 }
 
 export function findLanguageOption(code: string): LanguageOption {
@@ -388,7 +422,7 @@ export type OfflineModelKind =
   | 'QWEN3_ASR_0_6B'
   | 'CAMPP_SPEAKER'
   | 'HY_MT3_TRANSLATOR'
-  | 'SUPERTONIC_MULTILINGUAL_TTS';
+  | 'QWEN3_TTS_0_6B';
 
 export interface ModelRemoteFile {
   url: string;

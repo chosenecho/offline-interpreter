@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -13,6 +14,7 @@
 #include "offline_ai/inference_scheduler.h"
 #include "offline_ai/npu_backend.h"
 #include "offline_ai/platform_hooks.h"
+#include "offline_ai/qwen3_bpe_tokenizer.h"
 #include "offline_ai/silero_vad_engine.h"
 
 using namespace offline_ai;
@@ -254,6 +256,34 @@ void test_energy_valley_and_perf_snapshot() {
               << ", rss_kb=" << snap.rss_kb << ", cpu_ms=" << snap.proc_cpu_ms << ")\n";
 }
 
+void test_qwen3_bpe_tokenizer_basics() {
+    const std::string vpath = "/tmp/test_qwen3_vocab.json";
+    const std::string mpath = "/tmp/test_qwen3_merges.txt";
+    {
+        std::ofstream vf(vpath);
+        vf << R"({"H":1,"i":2,"Hi":3,"1":4,".":5,"6":6,"Ġ":7,"a":8,"Ġa":9})";
+    }
+    {
+        std::ofstream mf(mpath);
+        mf << "#version: 0.2\nH i\nĠ a\n";
+    }
+    Qwen3BpeTokenizer tok;
+    std::string err;
+    assert(tok.load(vpath, mpath, err));
+    const auto ids = tok.encode("<|im_start|>Hi 1.6 a<|im_end|>");
+    // Expect: <|im_start|>(151644), Hi(3), " "(7), 1(4), .(5), 6(6), " a"(9), <|im_end|>(151645)
+    assert(ids.size() == 8);
+    assert(ids[0] == 151644);
+    assert(ids[1] == 3);
+    assert(ids[2] == 7);
+    assert(ids[3] == 4);
+    assert(ids[4] == 5);
+    assert(ids[5] == 6);
+    assert(ids[6] == 9);
+    assert(ids[7] == 151645);
+    std::cout << "[PASS] test_qwen3_bpe_tokenizer_basics\n";
+}
+
 }  // namespace
 
 int main() {
@@ -262,6 +292,7 @@ int main() {
     test_scheduler_npu_parallel_to_cpu();
     test_vad_hysteresis();
     test_energy_valley_and_perf_snapshot();
+    test_qwen3_bpe_tokenizer_basics();
     std::cout << "ALL NATIVE-CORE UNIT TESTS PASSED\n";
     return 0;
 }

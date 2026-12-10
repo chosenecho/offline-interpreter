@@ -11,17 +11,17 @@ import { SpeakerLayer } from '../ai/layers/speaker/SpeakerLayer';
 import { TranslationLayer } from '../ai/layers/translation/TranslationLayer';
 import { TtsLayer } from '../ai/layers/tts/TtsLayer';
 import { PipelineCoordinator } from '../ai/orchestration/PipelineCoordinator';
+import { runQwen3TtsBenchSuite } from '../ai/orchestration/Qwen3TtsBenchRunner';
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo,
   EngineStatusSummary,
-  findForeignVoice,
   findLanguageOption,
   findSensitivityConfig,
   findSpeechSpeedConfig,
+  findTtsVoice,
   findVadSegmentationConfig,
-  findZhVoice,
   InterpretationSessionMeta,
   LanguageOption,
   ModelDownloadStatus,
@@ -86,8 +86,7 @@ export class InterpreterAppStore {
   @Trace public vadSegmentation: VadSegmentationConfig = findVadSegmentationConfig('BALANCED');
   @Trace public sensitivity: SensitivityConfig = findSensitivityConfig('STANDARD');
   @Trace public speechSpeed: SpeechSpeedConfig = findSpeechSpeedConfig('NORMAL');
-  @Trace public zhVoice: TtsVoiceOption = findZhVoice('zh_xiaoshan');
-  @Trace public enVoice: TtsVoiceOption = findForeignVoice('st_f1');
+  @Trace public ttsVoice: TtsVoiceOption = findTtsVoice('vivian');
   @Trace public previewingVoiceId: string = '';
   @Trace public largeSubtitleFont: boolean = false;
   @Trace public showLatencyDebug: boolean = false;
@@ -148,6 +147,7 @@ export class InterpreterAppStore {
   private appFilesDir: string = '';
   private pendingAutoReplayFilter: string = '';
   private pendingAutoReplayTargetLang: string = '';
+  private pendingAutoTtsBenchMode: string = '';
   private pipeline: PipelineCoordinator | null = null;
   private lastClearSnapshot: SessionClearSnapshot | null = null;
   private undoTimerId: number = -1;
@@ -244,9 +244,8 @@ export class InterpreterAppStore {
     this.largeSubtitleFont = saved.largeSubtitleFont;
     this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId);
-    this.zhVoice = findZhVoice(saved.zhVoiceId);
-    this.enVoice = findForeignVoice(saved.enVoiceId);
-    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.ttsVoice = findTtsVoice(saved.ttsVoiceId);
+    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled;
     this.targetLang = findLanguageOption(saved.targetLangCode);
     this.lockedSourceLang = normalizeSourceLangLock(saved.lockedSourceLang);
@@ -334,12 +333,27 @@ export class InterpreterAppStore {
       this.pendingAutoReplayFilter = '';
       this.pendingAutoReplayTargetLang = '';
       void this.runOfflineReplayBenchmark(filter, targetOverride);
+    } else if (this.pendingAutoTtsBenchMode.length > 0 && epoch === this.abilityEpoch) {
+      const benchMode: string = this.pendingAutoTtsBenchMode;
+      this.pendingAutoTtsBenchMode = '';
+      void this.runQwen3TtsBenchmark(benchMode);
     }
   }
 
   handleLaunchWant(want: Want): void {
     const params: Record<string, Object> | undefined = want.parameters;
     if (params === undefined) {
+      return;
+    }
+    const rawTtsBench: Object | undefined = params['ttsBench'];
+    if (typeof rawTtsBench === 'string' && rawTtsBench.trim().length > 0) {
+      const benchMode: string = rawTtsBench.trim();
+      hilog.info(DOMAIN, TAG, 'Received launch ttsBench=%{public}s (ready=%{public}s)', benchMode, String(this.enginesReady));
+      if (this.initialized && this.enginesReady && !this.isReplayingBenchmark) {
+        void this.runQwen3TtsBenchmark(benchMode);
+      } else {
+        this.pendingAutoTtsBenchMode = benchMode;
+      }
       return;
     }
     const rawFilter: Object | undefined = params['replayFile'];
@@ -451,14 +465,17 @@ export class InterpreterAppStore {
     if (this.ttsFlight !== null) {
       return;
     }
-    const supertonicReady: boolean = this.modelManager.isKindReady('SUPERTONIC_MULTILINGUAL_TTS');
-    if (this.ttsLayer.isReady() && this.ttsLayer.isSupertonicLoaded() === supertonicReady) {
+    const ttsModelReady: boolean = this.modelManager.isKindReady('QWEN3_TTS_0_6B');
+    if (this.ttsLayer.isReady() && ttsModelReady) {
+      return;
+    }
+    if (!ttsModelReady) {
       return;
     }
     // Do not put heavy native TTS init on the microphone startup path.
-    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
+    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
     this.ttsFlight = this.ttsLayer.initialize(this.modelManager).then((): void => {
-      this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
+      this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
       if (this.ttsLayer.isReady()) {
         this.clearPlaybackNotice();
       }
@@ -776,16 +793,10 @@ export class InterpreterAppStore {
     await this.storage.saveString('speechSpeedId', id);
   }
 
-  async selectZhVoice(id: string): Promise<void> {
-    this.zhVoice = findZhVoice(id);
-    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
-    await this.storage.saveString('zhVoiceId', this.zhVoice.id);
-  }
-
-  async selectEnVoice(id: string): Promise<void> {
-    this.enVoice = findForeignVoice(id);
-    this.ttsLayer.setVoices(this.zhVoice.sid, this.enVoice.sid);
-    await this.storage.saveString('enVoiceId', this.enVoice.id);
+  async selectTtsVoice(id: string): Promise<void> {
+    this.ttsVoice = findTtsVoice(id);
+    this.ttsLayer.setVoice(this.ttsVoice.speakerKey);
+    await this.storage.saveString('ttsVoiceId', this.ttsVoice.id);
   }
 
   async previewVoice(voice: TtsVoiceOption): Promise<void> {
@@ -822,6 +833,9 @@ export class InterpreterAppStore {
     if (!this.enginesReady) {
       this.replayStatusText = '引擎尚未就绪，正在等待加载…';
       await this.reloadEngines();
+    }
+    if (this.ttsFlight !== null) {
+      await this.ttsFlight;
     }
     if (!this.enginesReady) {
       this.replayStatusText = '离线模型未就绪，无法运行回放';
@@ -885,6 +899,20 @@ export class InterpreterAppStore {
       }
       this.pipeline?.setMuted(prevMuted);
       this.suppressPersist = prevSuppress;
+      this.isReplayingBenchmark = false;
+    }
+  }
+
+  async runQwen3TtsBenchmark(mode: string = 'all'): Promise<void> {
+    if (this.isReplayingBenchmark || this.appFilesDir.length === 0) {
+      return;
+    }
+    this.isReplayingBenchmark = true;
+    try {
+      await runQwen3TtsBenchSuite(this.appFilesDir, this.asrLayer, mode);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Qwen3-TTS bench failed: %{public}s', JSON.stringify(err));
+    } finally {
       this.isReplayingBenchmark = false;
     }
   }

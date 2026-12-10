@@ -27,7 +27,7 @@ public:
         return api != nullptr;
     }
 
-    bool init(const std::string& onnx_path, int num_threads, std::string& err) {
+    bool init(const std::string& onnx_path, int num_threads, std::string& err, bool allow_spinning = true) {
         release();
         api_ = acquire_api();
         if (!api_) {
@@ -49,6 +49,10 @@ public:
         (void)api_->SetIntraOpNumThreads(opts_, std::max(1, num_threads));
         (void)api_->SetInterOpNumThreads(opts_, 1);
         (void)api_->SetSessionGraphOptimizationLevel(opts_, ORT_ENABLE_ALL);
+        if (!allow_spinning && api_->AddSessionConfigEntry) {
+            OrtStatus* spin_st = api_->AddSessionConfigEntry(opts_, "session.intra_op.allow_spinning", "0");
+            if (spin_st) api_->ReleaseStatus(spin_st);
+        }
 
         st = api_->CreateSession(env_, onnx_path.c_str(), opts_, &session_);
         if (!check_status(st, err)) {
@@ -270,6 +274,217 @@ public:
         return true;
     }
 
+    // Run Qwen3-TTS 12Hz Speech Tokenizer Decoder ONNX:
+    //   latent: [1, 512, num_frames] (f32, row-major)
+    //   wav:    [1, 1, num_frames * 1920] (f32 in [-1, 1], 24kHz)
+    bool run_qwen3_tts_decoder(
+        const float* latent_512xT,
+        int num_frames,
+        std::vector<float>& out_wav,
+        std::string& err
+    ) const {
+        if (!api_ || !session_ || !mem_info_ || !latent_512xT || num_frames <= 0) {
+            err = "ORT Qwen3-TTS decoder not initialized";
+            return false;
+        }
+        const int64_t in_shape[3] = {1, 512, static_cast<int64_t>(num_frames)};
+        const size_t in_bytes = 512u * static_cast<size_t>(num_frames) * sizeof(float);
+        OrtValue* in_tensor = nullptr;
+        OrtStatus* st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_,
+            const_cast<float*>(latent_512xT),
+            in_bytes,
+            in_shape,
+            3,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            &in_tensor
+        );
+        if (!check_status(st, err)) return false;
+
+        const char* in_ptr = input_names_[0].c_str();
+        const char* out_ptr = output_names_[0].c_str();
+        OrtValue* out_val = nullptr;
+        st = api_->Run(session_, nullptr, &in_ptr, &in_tensor, 1, &out_ptr, 1, &out_val);
+        api_->ReleaseValue(in_tensor);
+        if (!check_status(st, err) || !out_val) {
+            if (out_val) api_->ReleaseValue(out_val);
+            return false;
+        }
+
+        OrtTensorTypeAndShapeInfo* info = nullptr;
+        st = api_->GetTensorTypeAndShape(out_val, &info);
+        if (!check_status(st, err) || !info) {
+            api_->ReleaseValue(out_val);
+            return false;
+        }
+        size_t ndims = 0;
+        (void)api_->GetDimensionsCount(info, &ndims);
+        std::vector<int64_t> dims(ndims, 0);
+        if (ndims > 0) {
+            (void)api_->GetDimensions(info, dims.data(), ndims);
+        }
+        api_->ReleaseTensorTypeAndShapeInfo(info);
+
+        size_t total = 1;
+        for (int64_t d : dims) {
+            if (d <= 0) {
+                total = 0;
+                break;
+            }
+            total *= static_cast<size_t>(d);
+        }
+        if (total == 0) {
+            api_->ReleaseValue(out_val);
+            err = "Unexpected Qwen3-TTS decoder output shape";
+            return false;
+        }
+
+        float* raw = nullptr;
+        st = api_->GetTensorMutableData(out_val, reinterpret_cast<void**>(&raw));
+        if (!check_status(st, err) || !raw) {
+            api_->ReleaseValue(out_val);
+            return false;
+        }
+
+        out_wav.assign(raw, raw + total);
+        api_->ReleaseValue(out_val);
+        return true;
+    }
+
+    // Persistent state container for 100% bit-exact stateful causal streaming 12Hz TTS decoder (25 states, ~5 MB).
+    struct StatefulTtsState {
+        int64_t cache_len = 0;
+        int64_t pos_offset = 0;
+        std::vector<std::vector<float>> f32_states; // 23 float32 state tensors (indices 2..24)
+
+        static const std::vector<std::vector<int64_t>>& f32_shapes() {
+            static const std::vector<std::vector<int64_t>> kShapes = {
+                {8, 16, 72, 64}, // k_cache
+                {8, 16, 72, 64}, // v_cache
+                {1, 512, 2},     // s_pre_conv
+                {1, 1024, 6},    // s_up0_dw
+                {1, 1024, 6},    // s_up1_dw
+                {1, 1024, 6},    // s_dec_in
+                {1, 1536, 1}, {1, 768, 6}, {1, 768, 18}, {1, 768, 54},
+                {1, 768, 1},  {1, 384, 6}, {1, 384, 18}, {1, 384, 54},
+                {1, 384, 1},  {1, 192, 6}, {1, 192, 18}, {1, 192, 54},
+                {1, 192, 1},  {1, 96, 6},  {1, 96, 18},  {1, 96, 54},
+                {1, 96, 6},      // s_dec_out
+            };
+            return kShapes;
+        }
+
+        void reset() {
+            cache_len = 0;
+            pos_offset = 0;
+            const auto& shapes = f32_shapes();
+            f32_states.resize(shapes.size());
+            for (size_t i = 0; i < shapes.size(); ++i) {
+                size_t elems = 1;
+                for (int64_t d : shapes[i]) elems *= static_cast<size_t>(d);
+                f32_states[i].assign(elems, 0.0f);
+            }
+        }
+    };
+
+    bool run_qwen3_tts_decoder_stateful(
+        const float* latent_512xT,
+        int num_frames,
+        StatefulTtsState& state,
+        std::vector<float>& out_wav,
+        std::string& err
+    ) const {
+        if (!api_ || !session_ || !mem_info_ || !latent_512xT || num_frames <= 0) {
+            err = "ORT stateful Qwen3-TTS decoder not initialized";
+            return false;
+        }
+        if (input_names_.size() != 26 || output_names_.size() != 26) {
+            err = "Expected 26 inputs & 26 outputs for stateful Qwen3-TTS decoder";
+            return false;
+        }
+        const auto& shapes = StatefulTtsState::f32_shapes();
+        if (state.f32_states.size() != shapes.size()) {
+            state.reset();
+        }
+
+        std::vector<OrtValue*> in_vals(26, nullptr);
+        std::vector<const char*> in_ptrs(26, nullptr);
+        std::vector<const char*> out_ptrs(26, nullptr);
+        std::vector<OrtValue*> out_vals(26, nullptr);
+        for (size_t i = 0; i < 26; ++i) {
+            in_ptrs[i] = input_names_[i].c_str();
+            out_ptrs[i] = output_names_[i].c_str();
+        }
+        auto release_all = [&]() {
+            for (OrtValue* v : in_vals) if (v) api_->ReleaseValue(v);
+            for (OrtValue* v : out_vals) if (v) api_->ReleaseValue(v);
+        };
+
+        const int64_t lat_shape[3] = {1, 512, static_cast<int64_t>(num_frames)};
+        OrtStatus* st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, const_cast<float*>(latent_512xT),
+            512u * static_cast<size_t>(num_frames) * sizeof(float),
+            lat_shape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals[0]
+        );
+        if (!check_status(st, err)) { release_all(); return false; }
+
+        const int64_t s1_shape[1] = {1};
+        st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, &state.cache_len, sizeof(int64_t),
+            s1_shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_vals[1]
+        );
+        if (!check_status(st, err)) { release_all(); return false; }
+
+        st = api_->CreateTensorWithDataAsOrtValue(
+            mem_info_, &state.pos_offset, sizeof(int64_t),
+            s1_shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_vals[2]
+        );
+        if (!check_status(st, err)) { release_all(); return false; }
+
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            st = api_->CreateTensorWithDataAsOrtValue(
+                mem_info_, state.f32_states[i].data(),
+                state.f32_states[i].size() * sizeof(float),
+                shapes[i].data(), shapes[i].size(),
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals[3 + i]
+            );
+            if (!check_status(st, err)) { release_all(); return false; }
+        }
+
+        st = api_->Run(
+            session_, nullptr,
+            in_ptrs.data(), in_vals.data(), 26,
+            out_ptrs.data(), 26, out_vals.data()
+        );
+        if (!check_status(st, err)) { release_all(); return false; }
+
+        // Read output wav [1, 1, num_frames * 1920]
+        float* wav_raw = nullptr;
+        st = api_->GetTensorMutableData(out_vals[0], reinterpret_cast<void**>(&wav_raw));
+        if (!check_status(st, err) || !wav_raw) { release_all(); return false; }
+        out_wav.assign(wav_raw, wav_raw + static_cast<size_t>(num_frames) * 1920u);
+
+        // Update persistent states in place from outputs [1..25]
+        int64_t* next_cl = nullptr;
+        int64_t* next_po = nullptr;
+        st = api_->GetTensorMutableData(out_vals[1], reinterpret_cast<void**>(&next_cl));
+        if (!check_status(st, err) || !next_cl) { release_all(); return false; }
+        st = api_->GetTensorMutableData(out_vals[2], reinterpret_cast<void**>(&next_po));
+        if (!check_status(st, err) || !next_po) { release_all(); return false; }
+        state.cache_len = next_cl[0];
+        state.pos_offset = next_po[0];
+
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            float* s_raw = nullptr;
+            st = api_->GetTensorMutableData(out_vals[3 + i], reinterpret_cast<void**>(&s_raw));
+            if (!check_status(st, err) || !s_raw) { release_all(); return false; }
+            std::memcpy(state.f32_states[i].data(), s_raw, state.f32_states[i].size() * sizeof(float));
+        }
+
+        release_all();
+        return true;
+    }
+
     // Run 3D-Speaker CAM++ ONNX:
     //   input:  [1, num_frames, 80] (f32)
     //   output: [1, D] (f32)
@@ -416,6 +631,9 @@ public:
         input_names_.clear();
         output_names_.clear();
     }
+
+    size_t input_count() const { return input_names_.size(); }
+    size_t output_count() const { return output_names_.size(); }
 
 private:
     static const OrtApi* acquire_api() {

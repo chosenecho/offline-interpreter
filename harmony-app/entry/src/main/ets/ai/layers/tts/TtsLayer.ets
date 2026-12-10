@@ -37,7 +37,7 @@ interface PlaybackQueueItem {
 }
 
 /**
- * ⑤ TTS 语音合成与播报层（ClauseSplitter + CoreSpeechKit NPU / Supertonic 3 + AudioRouteController）：
+ * ⑤ TTS 语音合成与播报层（ClauseSplitter + Qwen3-TTS-12Hz-0.6B + AudioRouteController）：
  * 消费 TranslationChunk 流，独立判定何时断句开口、管理播报队列和背压丢弃，不感知翻译模型实现。
  */
 export class TtsLayer {
@@ -68,8 +68,8 @@ export class TtsLayer {
     this.onPlayingSubtitleChanged = listener;
   }
 
-  setVoices(zhPerson: number, foreignSid: number): void {
-    this.engine.setVoices(zhPerson, foreignSid);
+  setVoice(speakerKey: string): void {
+    this.engine.setVoice(speakerKey);
   }
 
   setSpeechSpeed(speed: SpeechSpeedConfig): void {
@@ -98,10 +98,6 @@ export class TtsLayer {
     return this.engine.isReady();
   }
 
-  isSupertonicLoaded(): boolean {
-    return this.engine.isSupertonicLoaded();
-  }
-
   isReadyForLang(langCode: string): boolean {
     return this.engine.isReadyForLang(langCode);
   }
@@ -119,6 +115,7 @@ export class TtsLayer {
     this.manualPlayback = 0;
     this.playbackQueue = [];
     this.streamStates.clear();
+    this.engine.cancelActiveSynthesis();
     if (this.routeCtrl !== null) {
       this.routeCtrl.abortPlayback();
     }
