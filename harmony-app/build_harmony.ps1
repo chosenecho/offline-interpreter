@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('build','lint','run','test')][string]$Action = 'build',
+    [ValidateSet('arm64-v8a','all')][string]$Abi = 'arm64-v8a',
     [string]$Device = '',
     [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio',
     [string]$ShadowRoot = (Join-Path $env:USERPROFILE '.cache/offline-interpreter-harmony-build')
@@ -48,11 +49,12 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
 
 # Do not report a package ready if native libraries or standalone ORT runtime are missing.
 if ($Action -in @('build','run')) {
-    foreach ($abi in @('arm64-v8a','x86_64')) {
+    $requiredAbis = if ($Abi -eq 'all') { @('arm64-v8a','x86_64') } else { @('arm64-v8a') }
+    foreach ($abiName in $requiredAbis) {
         foreach ($libName in @('liboffline_ai_napi.so','libonnxruntime.so','libc++_shared.so')) {
-            $so = Join-Path $src "entry/libs/$abi/$libName"
+            $so = Join-Path $src "entry/libs/$abiName/$libName"
             if (-not (Test-Path -LiteralPath $so -PathType Leaf) -or (Get-Item -LiteralPath $so).Length -le 0) {
-                throw "Build both ABIs with build_native_ohos.ps1 first: missing or empty $so"
+                throw "Build required ABIs with build_native_ohos.ps1 first: missing or empty $so"
             }
         }
     }
@@ -60,6 +62,12 @@ if ($Action -in @('build','run')) {
 # Always take the checked-out profile. To sign, configure the source project in DevEco Studio locally.
 & robocopy $src $shadow /MIR /XJ /XD .hvigor .test .cxx build node_modules oh_modules /NFL /NDL /NJH /NJS /NC /NS | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE); did not start $Action" }
+if ($Abi -eq 'arm64-v8a') {
+    $shadowX86 = Join-Path $shadow 'entry/libs/x86_64'
+    if (Test-Path -LiteralPath $shadowX86) {
+        Remove-Item -LiteralPath $shadowX86 -Recurse -Force
+    }
+}
 Push-Location $shadow
 try {
     switch ($Action) {

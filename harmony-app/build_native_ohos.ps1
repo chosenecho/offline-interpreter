@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param(
     [ValidateSet('arm64-v8a','x86_64')][string[]]$Targets = @('arm64-v8a','x86_64'),
-    [switch]$WithBenchmark,
     [switch]$EnableVulkan,
     [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio',
     [string]$CacheRoot = (Join-Path $env:USERPROFILE '.cache/offline-interpreter-native')
@@ -54,7 +53,6 @@ try {
     Copy-Item (Join-Path $PSScriptRoot 'entry/src/main/cpp/*') $src -Recurse
     Copy-Item (Join-Path $PSScriptRoot '..\native-core\*') $coreDst -Recurse
     Copy-Item (Join-Path $PSScriptRoot 'tools/llama-revision.txt') $tools
-    Copy-Item (Join-Path $PSScriptRoot 'tools/bench_mate80.cpp') $tools
     $outputs = @()
     foreach ($abi in $Targets) {
         $argsAbi = if ($abi -eq 'arm64-v8a') {
@@ -65,24 +63,16 @@ try {
               '-DCMAKE_C_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE','-DCMAKE_CXX_FLAGS=-mavx2 -mfma -mf16c -D_GNU_SOURCE')
         }
         $dir = Join-Path $work "out-$abi"
-        $benchFlag = if ($WithBenchmark) { 'ON' } else { 'OFF' }
         Invoke-Checked $cmake (@('-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja",'-S',$src,'-B',$dir,
             "-DCMAKE_TOOLCHAIN_FILE=$toolchain","-DOHOS_ARCH=$abi",'-DOHOS_STL=c++_static',
-            '-DCMAKE_BUILD_TYPE=Release','-DENABLE_LLAMA_CPP=ON',"-DLLAMA_CPP_DIR=$llama",
-            "-DBUILD_MATE80_BENCH=$benchFlag") + $argsAbi)
-        $buildTargets = @('offline_ai_napi')
-        if ($WithBenchmark) { $buildTargets += 'bench_mate80' }
-        Invoke-Checked $cmake (@('--build',$dir,'--parallel',[string][Environment]::ProcessorCount,'--target') + $buildTargets)
-        foreach ($target in $buildTargets) {
-            $name = if ($target -eq 'offline_ai_napi') { 'liboffline_ai_napi.so' } else { 'bench_mate80' }
-            $p = Join-Path $dir $name
-            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item $p).Length -le 0) {
-                throw "Missing or empty $abi output: $p"
-            }
-            Invoke-Checked $strip @('--strip-unneeded',$p)
-            $dest = if ($target -eq 'offline_ai_napi') { "entry/libs/$abi/$name" } else { "build/native-bench/$abi/$name" }
-            $outputs += @{ Path=$p; Dest=(Join-Path $PSScriptRoot $dest) }
+            '-DCMAKE_BUILD_TYPE=Release','-DENABLE_LLAMA_CPP=ON',"-DLLAMA_CPP_DIR=$llama") + $argsAbi)
+        Invoke-Checked $cmake @('--build',$dir,'--parallel',[string][Environment]::ProcessorCount,'--target','offline_ai_napi')
+        $p = Join-Path $dir 'liboffline_ai_napi.so'
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item $p).Length -le 0) {
+            throw "Missing or empty $abi output: $p"
         }
+        Invoke-Checked $strip @('--strip-unneeded',$p)
+        $outputs += @{ Path=$p; Dest=(Join-Path $PSScriptRoot "entry/libs/$abi/liboffline_ai_napi.so") }
     }
     foreach ($f in $outputs) {
         New-Item -ItemType Directory -Force (Split-Path $f.Dest) | Out-Null

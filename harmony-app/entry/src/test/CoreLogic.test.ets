@@ -8,6 +8,7 @@ import {
 import {
   parseEngineStatusFromJson,
   parseSpeakersFromJson,
+  reconcileSingleSubtitlePatch,
   reconcileSubtitlesFromJson,
   toAudioRouteInfo,
   toEngineStatusSummary,
@@ -52,11 +53,15 @@ export default function coreLogicTest(): void {
       expect(normalizeSourceLangLock('DE')).assertEqual('de');
       expect(normalizeSourceLangLock('unknown')).assertEqual('auto');
 
-      expect(QWEN3_TTS_VOICES.length).assertEqual(9);
-      expect(findTtsVoice('vivian').speakerKey).assertEqual('vivian');
-      expect(findTtsVoice('ryan').speakerKey).assertEqual('ryan');
-      expect(findTtsVoice('uncle_fu').speakerKey).assertEqual('uncle_fu');
-      expect(findTtsVoice('invalid_id').id).assertEqual('vivian');
+      expect(QWEN3_TTS_VOICES.length).assertEqual(8);
+      expect(findTtsVoice('zf_001').speakerKey).assertEqual('zf_001');
+      expect(findTtsVoice('zm_009').speakerKey).assertEqual('zm_009');
+      expect(findTtsVoice('af_maple').speakerKey).assertEqual('af_maple');
+      // Legacy Qwen3 voice IDs migrate seamlessly to Kokoro voices
+      expect(findTtsVoice('vivian').speakerKey).assertEqual('zf_001');
+      expect(findTtsVoice('ryan').speakerKey).assertEqual('af_maple');
+      expect(findTtsVoice('uncle_fu').speakerKey).assertEqual('zm_009');
+      expect(findTtsVoice('invalid_id').id).assertEqual('zf_001');
 
       expect(findLanguageOption('zh').supportsTts).assertTrue();
       expect(findLanguageOption('en').supportsTts).assertTrue();
@@ -198,6 +203,30 @@ export default function coreLogicTest(): void {
       expect(nativeSubs.length).assertEqual(1);
       expect(nativeSubs[0].sentences.length).assertEqual(2);
       expect(nativeSubs[0].speakerId).assertEqual('A');
+
+      // O(1) incremental single-card patch preserves exact card object identity and persist flag
+      const patchJson: string =
+        '{"persist":false,"card":{"id":101,"role":"OTHER","detectedLang":"en",' +
+        '"originalText":"Hello team. Let us begin.","translatedText":"大家好。我们开始吧。",' +
+        '"isTranslating":false,"speakerId":"A","latencyMs":640,"stageLatency":null,' +
+        '"timestampMs":1700000001000,"unstableTail":"next clause","isStreamingAsr":true,"sentences":[]}}';
+      const patched = reconcileSingleSubtitlePatch(second, patchJson);
+      expect(patched.persist).assertFalse();
+      expect(patched.structureChanged).assertFalse();
+      expect(patched.items === second).assertTrue();
+      expect(patched.items[0] === cardRef).assertTrue();
+      expect(patched.items[0].unstableTail).assertEqual('next clause');
+
+      const appendJson: string =
+        '{"persist":true,"card":{"id":102,"role":"OTHER","detectedLang":"en",' +
+        '"originalText":"Second card.","translatedText":"第二张卡片。",' +
+        '"isTranslating":false,"speakerId":"B","latencyMs":320,"stageLatency":null,' +
+        '"timestampMs":1700000005000,"unstableTail":"","isStreamingAsr":false,"sentences":[]}}';
+      const appended = reconcileSingleSubtitlePatch(patched.items, appendJson);
+      expect(appended.persist).assertTrue();
+      expect(appended.structureChanged).assertTrue();
+      expect(appended.items.length).assertEqual(2);
+      expect(appended.items[1].id).assertEqual(102);
     });
 
     it('nativeCoreBridgeParsesSpeakersStatusAndRouteInfo', 0, () => {

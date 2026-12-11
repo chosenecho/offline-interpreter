@@ -8,191 +8,105 @@ const TAG: string = 'VoiceprintStore';
 const PREF_NAME: string = 'offline_interpreter_prefs';
 
 export interface PersistedUiSettings {
-  largeSubtitleFont: boolean;
-  showLatencyDebug: boolean;
-  speechSpeedId: string;
-  multiSpeakerEnabled: boolean;
-  targetLangCode: string;
-  sensitivityId: string;
-  voiceprintEnabled: boolean;
-  lockedSourceLang: string;
-  asrHotwords: string;
-  vadSegmentationId: string;
-  lastSessionId: string;
-  ttsVoiceId: string;
+  largeSubtitleFont: boolean; showLatencyDebug: boolean; speechSpeedId: string; multiSpeakerEnabled: boolean;
+  targetLangCode: string; sensitivityId: string; voiceprintEnabled: boolean; lockedSourceLang: string;
+  asrHotwords: string; vadSegmentationId: string; lastSessionId: string; ttsVoiceId: string;
 }
 
-/**
- * 本地偏好与本人双语声纹存储：
- * - 支持保存 1 或 2 条 L2 归一化声纹锚点（如 7 秒双语录入分别提取中文/外语声纹，比对时取 max 相似度）。
- */
 export class VoiceprintStorage {
   private filesDir: string = '';
   private pref: preferences.Preferences | null = null;
 
   async init(context: common.UIAbilityContext): Promise<void> {
     this.filesDir = context.filesDir;
-    try {
-      this.pref = await preferences.getPreferences(context, PREF_NAME);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Failed to open preferences: %{public}s', JSON.stringify(err));
-    }
+    try { this.pref = await preferences.getPreferences(context, PREF_NAME); }
+    catch (err) { hilog.error(DOMAIN, TAG, 'Failed to open preferences: %{public}s', JSON.stringify(err)); }
   }
 
-  private voiceprintPath(): string {
-    return `${this.filesDir}/self_voiceprint.bin`;
-  }
-
-  private secondaryVoiceprintPath(): string {
-    return `${this.filesDir}/self_voiceprint_alt.bin`;
-  }
+  private vpPath(alt: boolean): string { return `${this.filesDir}/${alt ? 'self_voiceprint_alt.bin' : 'self_voiceprint.bin'}`; }
 
   hasVoiceprint(): boolean {
-    if (this.filesDir.length === 0) {
-      return false;
-    }
-    try {
-      return fileIo.accessSync(this.voiceprintPath());
-    } catch (_e) {
-      return false;
-    }
+    if (this.filesDir.length === 0) return false;
+    try { return fileIo.accessSync(this.vpPath(false)); } catch (_e) { return false; }
   }
 
   saveVoiceprints(anchors: Float32Array[]): void {
-    if (this.filesDir.length === 0 || anchors.length === 0) {
-      return;
-    }
-    this.writeFloat32File(this.voiceprintPath(), anchors[0]);
-    if (anchors.length >= 2 && anchors[1].length > 0) {
-      this.writeFloat32File(this.secondaryVoiceprintPath(), anchors[1]);
-    } else {
-      this.unlinkQuietly(this.secondaryVoiceprintPath());
-    }
+    if (this.filesDir.length === 0 || anchors.length === 0) return;
+    this.writeFloat32File(this.vpPath(false), anchors[0]);
+    if (anchors.length >= 2 && anchors[1].length > 0) this.writeFloat32File(this.vpPath(true), anchors[1]);
+    else this.unlinkQuietly(this.vpPath(true));
   }
 
   loadVoiceprints(): Float32Array[] {
     const out: Float32Array[] = [];
-    const primary: Float32Array | null = this.readFloat32File(this.voiceprintPath());
-    if (primary !== null && primary.length > 0) {
-      out.push(primary);
-    }
-    const secondary: Float32Array | null = this.readFloat32File(this.secondaryVoiceprintPath());
-    if (secondary !== null && secondary.length > 0) {
-      out.push(secondary);
-    }
+    const p1: Float32Array | null = this.readFloat32File(this.vpPath(false));
+    const p2: Float32Array | null = this.readFloat32File(this.vpPath(true));
+    if (p1 !== null && p1.length > 0) out.push(p1);
+    if (p2 !== null && p2.length > 0) out.push(p2);
     return out;
   }
 
-  deleteVoiceprint(): void {
-    this.unlinkQuietly(this.voiceprintPath());
-    this.unlinkQuietly(this.secondaryVoiceprintPath());
-  }
+  deleteVoiceprint(): void { this.unlinkQuietly(this.vpPath(false)); this.unlinkQuietly(this.vpPath(true)); }
 
   loadSettings(): PersistedUiSettings {
-    const defaults: PersistedUiSettings = {
-      largeSubtitleFont: false,
-      showLatencyDebug: false,
-      speechSpeedId: 'NORMAL',
-      multiSpeakerEnabled: true,
-      targetLangCode: 'zh',
-      sensitivityId: 'STANDARD',
-      voiceprintEnabled: true,
-      lockedSourceLang: 'auto',
-      asrHotwords: '',
-      vadSegmentationId: 'BALANCED',
-      lastSessionId: '',
-      ttsVoiceId: 'vivian',
+    const d: PersistedUiSettings = {
+      largeSubtitleFont: false, showLatencyDebug: false, speechSpeedId: 'NORMAL', multiSpeakerEnabled: true,
+      targetLangCode: 'zh', sensitivityId: 'STANDARD', voiceprintEnabled: true, lockedSourceLang: 'auto',
+      asrHotwords: '', vadSegmentationId: 'BALANCED', lastSessionId: '', ttsVoiceId: 'vivian',
     };
-    if (this.pref === null) {
-      return defaults;
-    }
+    if (this.pref === null) return d;
     try {
+      const p: preferences.Preferences = this.pref;
       return {
-        largeSubtitleFont: this.pref.getSync('largeSubtitleFont', false) as boolean,
-        showLatencyDebug: this.pref.getSync('showLatencyDebug', false) as boolean,
-        speechSpeedId: this.pref.getSync('speechSpeedId', 'NORMAL') as string,
-        multiSpeakerEnabled: this.pref.getSync('multiSpeakerEnabled', true) as boolean,
-        targetLangCode: this.pref.getSync('targetLangCode', 'zh') as string,
-        sensitivityId: this.pref.getSync('sensitivityId', 'STANDARD') as string,
-        voiceprintEnabled: this.pref.getSync('voiceprintEnabled', true) as boolean,
-        lockedSourceLang: this.pref.getSync('lockedSourceLang', 'auto') as string,
-        asrHotwords: this.pref.getSync('asrHotwords', '') as string,
-        vadSegmentationId: this.pref.getSync('vadSegmentationId', 'BALANCED') as string,
-        lastSessionId: this.pref.getSync('lastSessionId', '') as string,
-        ttsVoiceId: this.pref.getSync('ttsVoiceId', 'vivian') as string,
+        largeSubtitleFont: p.getSync('largeSubtitleFont', d.largeSubtitleFont) as boolean,
+        showLatencyDebug: p.getSync('showLatencyDebug', d.showLatencyDebug) as boolean,
+        speechSpeedId: p.getSync('speechSpeedId', d.speechSpeedId) as string,
+        multiSpeakerEnabled: p.getSync('multiSpeakerEnabled', d.multiSpeakerEnabled) as boolean,
+        targetLangCode: p.getSync('targetLangCode', d.targetLangCode) as string,
+        sensitivityId: p.getSync('sensitivityId', d.sensitivityId) as string,
+        voiceprintEnabled: p.getSync('voiceprintEnabled', d.voiceprintEnabled) as boolean,
+        lockedSourceLang: p.getSync('lockedSourceLang', d.lockedSourceLang) as string,
+        asrHotwords: p.getSync('asrHotwords', d.asrHotwords) as string,
+        vadSegmentationId: p.getSync('vadSegmentationId', d.vadSegmentationId) as string,
+        lastSessionId: p.getSync('lastSessionId', d.lastSessionId) as string,
+        ttsVoiceId: p.getSync('ttsVoiceId', d.ttsVoiceId) as string,
       };
-    } catch (_e) {
-      return defaults;
-    }
+    } catch (_e) { return d; }
   }
 
   async saveBool(key: string, val: boolean): Promise<void> {
-    if (this.pref === null) {
-      return;
-    }
-    try {
-      this.pref.putSync(key, val);
-      await this.pref.flush();
-    } catch (_e) {
-      // ignore
-    }
+    if (this.pref === null) return;
+    try { this.pref.putSync(key, val); await this.pref.flush(); } catch (_e) { /* ignore */ }
   }
 
   async saveString(key: string, val: string): Promise<void> {
-    if (this.pref === null) {
-      return;
-    }
-    try {
-      this.pref.putSync(key, val);
-      await this.pref.flush();
-    } catch (_e) {
-      // ignore
-    }
+    if (this.pref === null) return;
+    try { this.pref.putSync(key, val); await this.pref.flush(); } catch (_e) { /* ignore */ }
   }
 
   private writeFloat32File(path: string, vec: Float32Array): void {
-    if (vec.length === 0) {
-      return;
-    }
+    if (vec.length === 0) return;
     try {
-      const file: fileIo.File = fileIo.openSync(
-        path,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
-      const buf: ArrayBuffer = vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength);
-      fileIo.writeSync(file.fd, buf);
-      fileIo.closeSync(file);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'writeFloat32File failed: %{public}s', JSON.stringify(err));
-    }
+      const f: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      fileIo.writeSync(f.fd, vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength));
+      fileIo.closeSync(f);
+    } catch (err) { hilog.error(DOMAIN, TAG, 'writeFloat32File failed: %{public}s', JSON.stringify(err)); }
   }
 
   private readFloat32File(path: string): Float32Array | null {
     try {
-      if (!fileIo.accessSync(path)) {
-        return null;
-      }
-      const stat: fileIo.Stat = fileIo.statSync(path);
-      if (stat.size <= 0 || stat.size % 4 !== 0) {
-        return null;
-      }
-      const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
-      const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-      fileIo.readSync(file.fd, buf);
-      fileIo.closeSync(file);
+      if (!fileIo.accessSync(path)) return null;
+      const sz: number = fileIo.statSync(path).size;
+      if (sz <= 0 || sz % 4 !== 0) return null;
+      const f: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      const buf: ArrayBuffer = new ArrayBuffer(sz);
+      fileIo.readSync(f.fd, buf);
+      fileIo.closeSync(f);
       return new Float32Array(buf);
-    } catch (_e) {
-      return null;
-    }
+    } catch (_e) { return null; }
   }
 
   private unlinkQuietly(path: string): void {
-    try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
-      }
-    } catch (_e) {
-      // ignore
-    }
+    try { if (fileIo.accessSync(path)) fileIo.unlinkSync(path); } catch (_e) { /* ignore */ }
   }
 }

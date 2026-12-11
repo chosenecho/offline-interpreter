@@ -46,17 +46,6 @@ public:
         std::vector<float>& out_embd,
         std::string& err
     ) const = 0;
-
-    virtual bool run_qwen3_tts_decoder_24f(
-        const float* latent_512x24,
-        std::vector<float>& out_wav,
-        std::string& err
-    ) const {
-        (void)latent_512x24;
-        (void)out_wav;
-        err = "run_qwen3_tts_decoder_24f not implemented";
-        return false;
-    }
 };
 
 using NpuRunnerFactory = std::function<std::unique_ptr<NpuRunnerInterface>()>;

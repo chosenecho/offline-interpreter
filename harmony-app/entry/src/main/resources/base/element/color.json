@@ -4,7 +4,7 @@
     { "name": "canvas_bg", "value": "#F7F8FA" },
     { "name": "surface_card", "value": "#FFFFFF" },
     { "name": "surface_elevated", "value": "#EEF1F7" },
-    { "name": "glass_dock_bg", "value": "#D8FFFFFF" },
+    { "name": "glass_dock_bg", "value": "#EBFFFFFF" },
     { "name": "glass_dock_border", "value": "#1A0A59F7" },
     { "name": "hairline_divider", "value": "#12000000" },
     { "name": "fluid_blue", "value": "#0A59F7" },

@@ -1,15 +1,32 @@
-export type TargetLangCode =
-  | 'zh' | 'en' | 'ja' | 'ko'
-  | 'fr' | 'de' | 'es' | 'ru'
-  | 'pt' | 'it' | 'th' | 'vi';
+export type TargetLangCode = 'zh' | 'en' | 'ja' | 'ko' | 'fr' | 'de' | 'es' | 'ru' | 'pt' | 'it' | 'th' | 'vi';
 export type SourceLangLockCode = 'auto' | TargetLangCode;
+export type SpeakerRoleType = 'SELF' | 'OTHER';
+export type VadSegmentationPresetId = 'FAST' | 'BALANCED' | 'LONG';
+export type ThermalTier = 'NORMAL' | 'WARM' | 'HOT';
+export type SentenceTranslateState = 'translating' | 'done' | 'failed';
+export type OfflineModelKind = 'SILERO_VAD' | 'SPEAKER_SEGMENTATION' | 'QWEN3_ASR_0_6B' | 'CAMPP_SPEAKER' | 'HY_MT3_TRANSLATOR' | 'QWEN3_TTS_0_6B';
+export type ModelDownloadStatusType = 'NOT_DOWNLOADED' | 'DOWNLOADING' | 'VERIFYING' | 'READY' | 'ERROR';
+export type SessionExportFormat = 'TRANSLATION_ONLY' | 'BILINGUAL' | 'MARKDOWN_FULL';
 
-export interface SourceLangOption {
-  code: SourceLangLockCode;
-  flag: string;
-  shortLabel: string;
-  label: string;
-}
+export interface SourceLangOption { code: SourceLangLockCode; flag: string; shortLabel: string; label: string; }
+export interface LanguageOption { code: TargetLangCode; flag: string; displayName: string; shortLabel: string; supportsTts: boolean; }
+export interface TtsVoiceOption { id: string; speakerKey: string; gender: 'F' | 'M'; name: string; tag: string; sampleLang: TargetLangCode; sampleText: string; }
+export interface SensitivityConfig { id: 'LOOSE' | 'STANDARD' | 'STRICT'; label: string; highThreshold: number; lowThreshold: number; }
+export interface SpeechSpeedConfig { id: 'SLOW' | 'NORMAL' | 'FAST'; label: string; rateLabel: string; rate: number; }
+export interface VadSegmentationConfig { id: VadSegmentationPresetId; label: string; detail: string; threshold: number; minSpeechSec: number; minSilenceSec: number; maxSpeechSec: number; }
+export interface StageLatencyInfo { asrMs: number; speakerMs: number; translateMs: number; translateTokensPerSec: number | null; totalSubtitleMs: number; totalAudioTtfaMs: number | null; }
+export interface SessionSpeakerItem { id: string; defaultLabel: string; customName: string | null; colorIndex: number; sampleCount: number; }
+export interface AudioRouteInfo { builtInMicName: string | null; isBuiltInMicAvailable: boolean; isMicLocked: boolean; }
+export interface EngineStatusSummary { segmenterBackend: string; asrBackend: string; speakerBackend: string; translatorBackend: string; ttsBackend: string; }
+export interface ModelRemoteFile { url: string; relativePath: string; }
+export interface OfflineModelCatalogItem { kind: OfflineModelKind; id: string; name: string; description: string; sizeMb: number; required: boolean; files: ModelRemoteFile[]; }
+export interface ModelDownloadStatus { status: ModelDownloadStatusType; progress: number; errorMessage: string; }
+export interface SpeakerColorSwatch { accentHex: string; bgLightHex: string; bgDarkHex: string; }
+export interface InterpretationSessionMeta { id: string; title: string; createdAtMs: number; updatedAtMs: number; targetLangCode: TargetLangCode; itemCount: number; previewText: string; durationSec: number; }
+export interface SessionGroupSection { label: string; items: InterpretationSessionMeta[]; }
+export interface StoredSubtitleSentenceItem { idx: number; source: string; translation: string; speakerId: string | null; startSec: number; endSec: number; }
+export interface StoredSubtitleItem { id: number; role: SpeakerRoleType; detectedLang: string; originalText: string; translatedText: string | null; speakerId: string | null; timestampMs: number; sentences?: StoredSubtitleSentenceItem[]; }
+export interface StoredSessionPayload { meta: InterpretationSessionMeta; subtitles: StoredSubtitleItem[]; speakers: SessionSpeakerItem[]; }
 
 export const SOURCE_LANG_OPTIONS: SourceLangOption[] = [
   { code: 'auto', flag: '🌐', shortLabel: '自动', label: '自动识别' },
@@ -27,24 +44,6 @@ export const SOURCE_LANG_OPTIONS: SourceLangOption[] = [
   { code: 'vi', flag: '🇻🇳', shortLabel: '越', label: '越南语' },
 ];
 
-export function normalizeSourceLangLock(code: string): SourceLangLockCode {
-  const c: string = code.trim().toLowerCase();
-  for (let i = 0; i < SOURCE_LANG_OPTIONS.length; i++) {
-    if (SOURCE_LANG_OPTIONS[i].code === c) {
-      return SOURCE_LANG_OPTIONS[i].code;
-    }
-  }
-  return 'auto';
-}
-
-export interface LanguageOption {
-  code: TargetLangCode;
-  flag: string;
-  displayName: string;
-  shortLabel: string;
-  supportsTts: boolean;
-}
-
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', supportsTts: true },
   { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', supportsTts: true },
@@ -60,140 +59,16 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: false },
 ];
 
-export interface TtsVoiceOption {
-  id: string;
-  speakerKey: string;
-  gender: 'F' | 'M';
-  name: string;
-  tag: string;
-  sampleLang: TargetLangCode;
-  sampleText: string;
-}
-
-/**
- * Qwen3-TTS-12Hz-0.6B-CustomVoice 统一多语种离线音色（9 个内置说话人，均支持中/英/日/韩/法/德/西/俄/葡/意 10 语种）。
- */
 export const QWEN3_TTS_VOICES: TtsVoiceOption[] = [
-  {
-    id: 'vivian',
-    speakerKey: 'vivian',
-    gender: 'F',
-    name: 'Vivian',
-    tag: '明亮女声·推荐',
-    sampleLang: 'zh',
-    sampleText: '你好，我是 Vivian，今年营收增长了1.6亿，离线同声传译已就绪。',
-  },
-  {
-    id: 'serena',
-    speakerKey: 'serena',
-    gender: 'F',
-    name: 'Serena',
-    tag: '温柔女声',
-    sampleLang: 'zh',
-    sampleText: '你好，我是 Serena，声音柔和清晰，适合会议长时间播报。',
-  },
-  {
-    id: 'uncle_fu',
-    speakerKey: 'uncle_fu',
-    gender: 'M',
-    name: 'Uncle Fu',
-    tag: '沉稳男声·推荐',
-    sampleLang: 'zh',
-    sampleText: '你好，我是 Uncle Fu，沉稳播音腔，为你提供流畅离线同传。',
-  },
-  {
-    id: 'ryan',
-    speakerKey: 'ryan',
-    gender: 'M',
-    name: 'Ryan',
-    tag: '英文男声·推荐',
-    sampleLang: 'en',
-    sampleText: 'Hello, I am Ryan. Revenue reached 1.6 billion dollars this quarter.',
-  },
-  {
-    id: 'aiden',
-    speakerKey: 'aiden',
-    gender: 'M',
-    name: 'Aiden',
-    tag: '阳光美音',
-    sampleLang: 'en',
-    sampleText: 'Hello, I am Aiden. Natural multilingual offline voice synthesis is ready.',
-  },
-  {
-    id: 'ono_anna',
-    speakerKey: 'ono_anna',
-    gender: 'F',
-    name: 'Ono Anna',
-    tag: '轻快女声·日语',
-    sampleLang: 'ja',
-    sampleText: 'こんにちは、Ono Anna です。オフライン同時通訳の準備ができました。',
-  },
-  {
-    id: 'sohee',
-    speakerKey: 'sohee',
-    gender: 'F',
-    name: 'Sohee',
-    tag: '温暖女声·韩语',
-    sampleLang: 'ko',
-    sampleText: '안녕하세요, Sohee입니다. 오프라인 동시통역이 준비되었습니다.',
-  },
-  {
-    id: 'dylan',
-    speakerKey: 'dylan',
-    gender: 'M',
-    name: 'Dylan',
-    tag: '京味男声',
-    sampleLang: 'zh',
-    sampleText: '你好，我是 Dylan，带点北京腔的自然男声，随时可以开始同传。',
-  },
-  {
-    id: 'eric',
-    speakerKey: 'eric',
-    gender: 'M',
-    name: 'Eric',
-    tag: '川渝男声',
-    sampleLang: 'zh',
-    sampleText: '你好，我是 Eric，轻松自然的四川风味男声，离线播报已就绪。',
-  },
+  { id: 'zf_001', speakerKey: 'zf_001', gender: 'F', name: '清亮女声', tag: '普通话·推荐', sampleLang: 'zh', sampleText: '你好，今年营收增长了1.6亿，同比增长23.5%，离线同声传译已就绪。' },
+  { id: 'zf_002', speakerKey: 'zf_002', gender: 'F', name: '温柔女声', tag: '柔和清晰', sampleLang: 'zh', sampleText: '你好，声音柔和自然，适合长时间会议同声传译播报。' },
+  { id: 'zf_003', speakerKey: 'zf_003', gender: 'F', name: '知性女声', tag: '专业播音', sampleLang: 'zh', sampleText: '你好，端侧离线同声传译引擎运行平稳，实时响应流畅。' },
+  { id: 'zm_009', speakerKey: 'zm_009', gender: 'M', name: '沉稳男声', tag: '普通话·推荐', sampleLang: 'zh', sampleText: '你好，沉稳播音男声，为你提供低延迟离线同声传译。' },
+  { id: 'zm_010', speakerKey: 'zm_010', gender: 'M', name: '磁性男声', tag: '清晰有力', sampleLang: 'zh', sampleText: '你好，离线语音引擎已就绪，随时可以开始实时翻译。' },
+  { id: 'af_maple', speakerKey: 'af_maple', gender: 'F', name: 'Maple', tag: '美式女声·推荐', sampleLang: 'en', sampleText: 'Hello, I am Maple. Revenue reached 1.6 billion dollars this quarter, up 23.5%.' },
+  { id: 'af_sol', speakerKey: 'af_sol', gender: 'F', name: 'Sol', tag: '明快美音', sampleLang: 'en', sampleText: 'Hello, I am Sol. Fast offline simultaneous interpretation is ready.' },
+  { id: 'bf_vale', speakerKey: 'bf_vale', gender: 'F', name: 'Vale', tag: '英式女声', sampleLang: 'en', sampleText: 'Hello, I am Vale. Natural British offline voice synthesis is ready.' },
 ];
-
-export function isQwen3TtsSupportedLang(code: string): boolean {
-  const c: string = code.trim().toLowerCase();
-  return (
-    c === 'zh' || c === 'en' || c === 'ja' || c === 'ko' ||
-    c === 'fr' || c === 'de' || c === 'es' ||
-    c === 'ru' || c === 'pt' || c === 'it'
-  );
-}
-
-export function findTtsVoice(id: string): TtsVoiceOption {
-  const normalized: string = id.trim().toLowerCase();
-  for (let i = 0; i < QWEN3_TTS_VOICES.length; i++) {
-    if (QWEN3_TTS_VOICES[i].id === normalized) {
-      return QWEN3_TTS_VOICES[i];
-    }
-  }
-  return QWEN3_TTS_VOICES[0];
-}
-
-export function findLanguageOption(code: string): LanguageOption {
-  const normalized: string = code.trim().toLowerCase();
-  for (let i = 0; i < SUPPORTED_LANGUAGES.length; i++) {
-    if (SUPPORTED_LANGUAGES[i].code === normalized) {
-      return SUPPORTED_LANGUAGES[i];
-    }
-  }
-  return SUPPORTED_LANGUAGES[0];
-}
-
-export type SpeakerRoleType = 'SELF' | 'OTHER';
-
-export interface SensitivityConfig {
-  id: 'LOOSE' | 'STANDARD' | 'STRICT';
-  label: string;
-  highThreshold: number;
-  lowThreshold: number;
-}
 
 export const SENSITIVITY_PRESETS: SensitivityConfig[] = [
   { id: 'LOOSE', label: '宽松', highThreshold: 0.62, lowThreshold: 0.45 },
@@ -201,48 +76,11 @@ export const SENSITIVITY_PRESETS: SensitivityConfig[] = [
   { id: 'STRICT', label: '严格', highThreshold: 0.48, lowThreshold: 0.35 },
 ];
 
-export function findSensitivityConfig(id: string): SensitivityConfig {
-  for (let i = 0; i < SENSITIVITY_PRESETS.length; i++) {
-    if (SENSITIVITY_PRESETS[i].id === id) {
-      return SENSITIVITY_PRESETS[i];
-    }
-  }
-  return SENSITIVITY_PRESETS[1];
-}
-
-export interface SpeechSpeedConfig {
-  id: 'SLOW' | 'NORMAL' | 'FAST';
-  label: string;
-  rateLabel: string;
-  rate: number;
-}
-
 export const SPEECH_SPEED_OPTIONS: SpeechSpeedConfig[] = [
   { id: 'SLOW', label: '偏慢', rateLabel: '0.9x', rate: 0.90 },
   { id: 'NORMAL', label: '标准', rateLabel: '1.05x', rate: 1.05 },
   { id: 'FAST', label: '较快', rateLabel: '1.2x', rate: 1.20 },
 ];
-
-export function findSpeechSpeedConfig(id: string): SpeechSpeedConfig {
-  for (let i = 0; i < SPEECH_SPEED_OPTIONS.length; i++) {
-    if (SPEECH_SPEED_OPTIONS[i].id === id) {
-      return SPEECH_SPEED_OPTIONS[i];
-    }
-  }
-  return SPEECH_SPEED_OPTIONS[1];
-}
-
-export type VadSegmentationPresetId = 'FAST' | 'BALANCED' | 'LONG';
-
-export interface VadSegmentationConfig {
-  id: VadSegmentationPresetId;
-  label: string;
-  detail: string;
-  threshold: number;
-  minSpeechSec: number;
-  minSilenceSec: number;
-  maxSpeechSec: number;
-}
 
 export const VAD_SEGMENTATION_PRESETS: VadSegmentationConfig[] = [
   { id: 'FAST', label: '较快', detail: '0.65s 停顿', threshold: 0.42, minSpeechSec: 0.30, minSilenceSec: 0.65, maxSpeechSec: 28.0 },
@@ -250,84 +88,60 @@ export const VAD_SEGMENTATION_PRESETS: VadSegmentationConfig[] = [
   { id: 'LONG', label: '长句连贯', detail: '1.60s 停顿', threshold: 0.38, minSpeechSec: 0.45, minSilenceSec: 1.60, maxSpeechSec: 28.0 },
 ];
 
+export const SPEAKER_PALETTE: SpeakerColorSwatch[] = [
+  { accentHex: '#0A59F7', bgLightHex: '#EAF1FF', bgDarkHex: '#182848' },
+  { accentHex: '#008B8B', bgLightHex: '#E6F7F7', bgDarkHex: '#143336' },
+  { accentHex: '#D97706', bgLightHex: '#FEF3E2', bgDarkHex: '#3B2A14' },
+  { accentHex: '#7C3AED', bgLightHex: '#F2ECFE', bgDarkHex: '#2C1E4A' },
+  { accentHex: '#DB2777', bgLightHex: '#FCEAF3', bgDarkHex: '#421C31' },
+  { accentHex: '#16A34A', bgLightHex: '#E8F8EE', bgDarkHex: '#153823' },
+];
+
+const LEGACY_VOICE_MAP: Map<string, string> = new Map<string, string>([
+  ['vivian', 'zf_001'], ['serena', 'zf_002'], ['uncle_fu', 'zm_009'],
+  ['dylan', 'zm_010'], ['eric', 'zm_010'], ['ryan', 'af_maple'], ['aiden', 'af_sol'],
+]);
+
+export function normalizeSourceLangLock(code: string): SourceLangLockCode {
+  const c: string = code.trim().toLowerCase();
+  const found: SourceLangOption | undefined = SOURCE_LANG_OPTIONS.find((x: SourceLangOption): boolean => x.code === c);
+  return found !== undefined ? found.code : 'auto';
+}
+
+export function findLanguageOption(code: string): LanguageOption {
+  const c: string = code.trim().toLowerCase();
+  return SUPPORTED_LANGUAGES.find((x: LanguageOption): boolean => x.code === c) ?? SUPPORTED_LANGUAGES[0];
+}
+
+export function isQwen3TtsSupportedLang(code: string): boolean {
+  const c: string = code.trim().toLowerCase();
+  const found: LanguageOption | undefined = SUPPORTED_LANGUAGES.find((x: LanguageOption): boolean => x.code === c);
+  return found !== undefined && found.supportsTts;
+}
+
+export function findTtsVoice(id: string): TtsVoiceOption {
+  const raw: string = id.trim().toLowerCase();
+  const normalized: string = LEGACY_VOICE_MAP.get(raw) ?? raw;
+  return QWEN3_TTS_VOICES.find((v: TtsVoiceOption): boolean => v.id === normalized) ?? QWEN3_TTS_VOICES[0];
+}
+
+export function findSensitivityConfig(id: string): SensitivityConfig {
+  return SENSITIVITY_PRESETS.find((x: SensitivityConfig): boolean => x.id === id) ?? SENSITIVITY_PRESETS[1];
+}
+
+export function findSpeechSpeedConfig(id: string): SpeechSpeedConfig {
+  return SPEECH_SPEED_OPTIONS.find((x: SpeechSpeedConfig): boolean => x.id === id) ?? SPEECH_SPEED_OPTIONS[1];
+}
+
 export function findVadSegmentationConfig(id: string): VadSegmentationConfig {
-  for (let i = 0; i < VAD_SEGMENTATION_PRESETS.length; i++) {
-    if (VAD_SEGMENTATION_PRESETS[i].id === id) {
-      return VAD_SEGMENTATION_PRESETS[i];
-    }
-  }
-  return VAD_SEGMENTATION_PRESETS[1];
-}
-
-export type ThermalTier = 'NORMAL' | 'WARM' | 'HOT';
-
-export interface LocalTurnSegmentItem {
-  samples: Float32Array;
-  cleanMask: Uint8Array;
-  frameHopSamples: number;
-  cleanDurationSec: number;
-  overlapRatio: number;
-  capturedAtMs: number;
-}
-
-export interface AsrRecognizedOutput {
-  text: string;
-  detectedLang: string;
-  backend: string;
-  encoderMs?: number;
-  decodeMs?: number;
-  genTokens?: number;
-}
-
-export interface SpeakerExtractOutput {
-  embedding: Float32Array;
-  cleanDurationSec: number;
-  lowQuality: boolean;
-}
-
-export interface SpeakerDecisionResult {
-  role: SpeakerRoleType;
-  similarity: number | null;
-  reason: string;
-  shouldTranslate: boolean;
-}
-
-export interface TranslationMetricStats {
-  prefillMs: number;
-  decodeMs: number;
-  promptTokens: number;
-  cachedTokens: number;
-  genTokens: number;
-  totalMs: number;
-  tokensPerSec: number;
-  backend: string;
-}
-
-export interface StageLatencyInfo {
-  asrMs: number;
-  speakerMs: number;
-  translateMs: number;
-  translateTokensPerSec: number | null;
-  totalSubtitleMs: number;
-  totalAudioTtfaMs: number | null;
-}
-
-export interface SessionSpeakerItem {
-  id: string;
-  defaultLabel: string;
-  customName: string | null;
-  colorIndex: number;
-  sampleCount: number;
+  return VAD_SEGMENTATION_PRESETS.find((x: VadSegmentationConfig): boolean => x.id === id) ?? VAD_SEGMENTATION_PRESETS[1];
 }
 
 export function getSpeakerDisplayName(profile: SessionSpeakerItem): string {
-  if (profile.customName !== null && profile.customName.trim().length > 0) {
-    return profile.customName.trim();
-  }
-  return profile.defaultLabel;
+  return (profile.customName !== null && profile.customName.trim().length > 0)
+    ? profile.customName.trim()
+    : profile.defaultLabel;
 }
-
-export type SentenceTranslateState = 'translating' | 'done' | 'failed';
 
 @ObservedV2
 export class SubtitleSentenceItem {
@@ -341,23 +155,12 @@ export class SubtitleSentenceItem {
   public endSec: number;
 
   constructor(
-    idx: number,
-    source: string,
-    translation: string = '',
-    state: SentenceTranslateState = 'translating',
-    speakerId: string | null = null,
-    startSec: number = 0,
-    endSec: number = 0,
-    utteranceId: number = 0
+    idx: number, source: string, translation: string = '',
+    state: SentenceTranslateState = 'translating', speakerId: string | null = null,
+    startSec: number = 0, endSec: number = 0, utteranceId: number = 0
   ) {
-    this.idx = idx;
-    this.utteranceId = utteranceId;
-    this.source = source;
-    this.translation = translation;
-    this.state = state;
-    this.speakerId = speakerId;
-    this.startSec = startSec;
-    this.endSec = endSec;
+    this.idx = idx; this.utteranceId = utteranceId; this.source = source; this.translation = translation;
+    this.state = state; this.speakerId = speakerId; this.startSec = startSec; this.endSec = endSec;
   }
 }
 
@@ -378,130 +181,13 @@ export class SubtitleRecord {
   public timestampMs: number;
 
   constructor(
-    id: number,
-    role: SpeakerRoleType,
-    detectedLang: string,
-    originalText: string,
-    translatedText: string | null = null,
-    isTranslating: boolean = false,
-    speakerId: string | null = null,
-    latencyMs: number | null = null,
-    stageLatency: StageLatencyInfo | null = null,
-    timestampMs: number = Date.now()
+    id: number, role: SpeakerRoleType, detectedLang: string, originalText: string,
+    translatedText: string | null = null, isTranslating: boolean = false,
+    speakerId: string | null = null, latencyMs: number | null = null,
+    stageLatency: StageLatencyInfo | null = null, timestampMs: number = Date.now()
   ) {
-    this.id = id;
-    this.role = role;
-    this.detectedLang = detectedLang;
-    this.originalText = originalText;
-    this.translatedText = translatedText;
-    this.isTranslating = isTranslating;
-    this.speakerId = speakerId;
-    this.latencyMs = latencyMs;
-    this.stageLatency = stageLatency;
-    this.timestampMs = timestampMs;
+    this.id = id; this.role = role; this.detectedLang = detectedLang; this.originalText = originalText;
+    this.translatedText = translatedText; this.isTranslating = isTranslating; this.speakerId = speakerId;
+    this.latencyMs = latencyMs; this.stageLatency = stageLatency; this.timestampMs = timestampMs;
   }
 }
-
-export interface AudioRouteInfo {
-  builtInMicName: string | null;
-  isBuiltInMicAvailable: boolean;
-  isMicLocked: boolean;
-}
-
-export interface EngineStatusSummary {
-  segmenterBackend: string;
-  asrBackend: string;
-  speakerBackend: string;
-  translatorBackend: string;
-  ttsBackend: string;
-}
-
-export type OfflineModelKind =
-  | 'SILERO_VAD'
-  | 'SPEAKER_SEGMENTATION'
-  | 'QWEN3_ASR_0_6B'
-  | 'CAMPP_SPEAKER'
-  | 'HY_MT3_TRANSLATOR'
-  | 'QWEN3_TTS_0_6B';
-
-export interface ModelRemoteFile {
-  url: string;
-  relativePath: string;
-}
-
-export interface OfflineModelCatalogItem {
-  kind: OfflineModelKind;
-  id: string;
-  name: string;
-  description: string;
-  sizeMb: number;
-  required: boolean;
-  files: ModelRemoteFile[];
-}
-
-export type ModelDownloadStatusType = 'NOT_DOWNLOADED' | 'DOWNLOADING' | 'VERIFYING' | 'READY' | 'ERROR';
-
-export interface ModelDownloadStatus {
-  status: ModelDownloadStatusType;
-  progress: number;
-  errorMessage: string;
-}
-
-export interface SpeakerColorSwatch {
-  accentHex: string;
-  bgLightHex: string;
-  bgDarkHex: string;
-}
-
-export interface InterpretationSessionMeta {
-  id: string;
-  title: string;
-  createdAtMs: number;
-  updatedAtMs: number;
-  targetLangCode: TargetLangCode;
-  itemCount: number;
-  previewText: string;
-  durationSec: number;
-}
-
-export type SessionExportFormat = 'TRANSLATION_ONLY' | 'BILINGUAL' | 'MARKDOWN_FULL';
-
-export interface SessionGroupSection {
-  label: string;
-  items: InterpretationSessionMeta[];
-}
-
-export interface StoredSubtitleSentenceItem {
-  idx: number;
-  source: string;
-  translation: string;
-  speakerId: string | null;
-  startSec: number;
-  endSec: number;
-}
-
-export interface StoredSubtitleItem {
-  id: number;
-  role: SpeakerRoleType;
-  detectedLang: string;
-  originalText: string;
-  translatedText: string | null;
-  speakerId: string | null;
-  timestampMs: number;
-  sentences?: StoredSubtitleSentenceItem[];
-}
-
-export interface StoredSessionPayload {
-  meta: InterpretationSessionMeta;
-  subtitles: StoredSubtitleItem[];
-  speakers: SessionSpeakerItem[];
-}
-
-export const SPEAKER_PALETTE: SpeakerColorSwatch[] = [
-  { accentHex: '#0A59F7', bgLightHex: '#EAF1FF', bgDarkHex: '#182848' },
-  { accentHex: '#008B8B', bgLightHex: '#E6F7F7', bgDarkHex: '#143336' },
-  { accentHex: '#D97706', bgLightHex: '#FEF3E2', bgDarkHex: '#3B2A14' },
-  { accentHex: '#7C3AED', bgLightHex: '#F2ECFE', bgDarkHex: '#2C1E4A' },
-  { accentHex: '#DB2777', bgLightHex: '#FCEAF3', bgDarkHex: '#421C31' },
-  { accentHex: '#16A34A', bgLightHex: '#E8F8EE', bgDarkHex: '#153823' },
-];

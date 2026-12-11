@@ -4,9 +4,10 @@ project(offline_ai_napi LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffunction-sections -fdata-sections")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffunction-sections -fdata-sections")
 
 option(ENABLE_LLAMA_CPP "Link llama.cpp statically into liboffline_ai_napi.so" ON)
-option(BUILD_MATE80_BENCH "Build the standalone benchmark from the same inference sources" OFF)
 set(LLAMA_CPP_DIR "" CACHE PATH "Path to llama.cpp source directory")
 set(NATIVE_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../native-core" CACHE PATH "Path to cross-platform native-core")
 
@@ -17,10 +18,6 @@ if(NOT EXISTS "${NATIVE_CORE_DIR}/CMakeLists.txt")
     else()
         message(FATAL_ERROR "native-core not found at ${NATIVE_CORE_DIR}")
     endif()
-endif()
-
-if(BUILD_MATE80_BENCH AND NOT ENABLE_LLAMA_CPP)
-    message(FATAL_ERROR "BUILD_MATE80_BENCH requires ENABLE_LLAMA_CPP=ON")
 endif()
 
 if(ENABLE_LLAMA_CPP)
@@ -63,6 +60,8 @@ add_subdirectory("${NATIVE_CORE_DIR}" native_core_build EXCLUDE_FROM_ALL)
 add_library(offline_ai_napi SHARED
     napi_bridge.cpp
 )
+target_compile_options(offline_ai_napi PRIVATE -fvisibility=hidden)
+target_link_options(offline_ai_napi PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
 target_include_directories(offline_ai_napi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(offline_ai_napi PRIVATE
     offline_ai_core
@@ -70,9 +69,3 @@ target_link_libraries(offline_ai_napi PRIVATE
     ohaudio
     dl
 )
-
-if(ENABLE_LLAMA_CPP AND BUILD_MATE80_BENCH)
-    add_executable(bench_mate80 ../../../../tools/bench_mate80.cpp)
-    target_include_directories(bench_mate80 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(bench_mate80 PRIVATE offline_ai_core dl)
-endif()

@@ -14,7 +14,6 @@
 #include "offline_ai/inference_scheduler.h"
 #include "offline_ai/npu_backend.h"
 #include "offline_ai/platform_hooks.h"
-#include "offline_ai/qwen3_bpe_tokenizer.h"
 #include "offline_ai/silero_vad_engine.h"
 
 using namespace offline_ai;
@@ -221,6 +220,102 @@ void test_scheduler_npu_parallel_to_cpu() {
     std::cout << "[PASS] test_scheduler_npu_parallel_to_cpu\n";
 }
 
+void test_scheduler_control_and_npu_unblocked_by_io() {
+    InferenceScheduler sched;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool io_started = false;
+    bool io_release = false;
+    bool ctrl_done = false;
+    bool npu_done = false;
+
+    // Simulate a blocking wait_for_inference_idle() / enroll / replay holding Lane::Io.
+    sched.submit(InferenceScheduler::Lane::Io, InferenceScheduler::Priority::Normal, "io_blocker",
+        [&](const InferenceScheduler::TaskContext&) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                io_started = true;
+            }
+            cv.notify_all();
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return io_release; });
+        });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return io_started; });
+    }
+
+    // Both Lane::Control (stop/pause) and Lane::Npu (CAM++ CPU/NPU offload) must finish immediately!
+    sched.submit(InferenceScheduler::Lane::Control, InferenceScheduler::Priority::Critical, "ctrl_stop",
+        [&](const InferenceScheduler::TaskContext& ctx) {
+            assert(!ctx.cancelled);
+            std::lock_guard<std::mutex> lk(mu);
+            ctrl_done = true;
+            cv.notify_all();
+        });
+    sched.submit(InferenceScheduler::Lane::Npu, InferenceScheduler::Priority::Normal, "campp_cpu_offload",
+        [&](const InferenceScheduler::TaskContext& ctx) {
+            assert(!ctx.cancelled);
+            std::lock_guard<std::mutex> lk(mu);
+            npu_done = true;
+            cv.notify_all();
+        });
+
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(2), [&]() { return ctrl_done && npu_done; });
+        assert(ok);
+        io_release = true;
+    }
+    cv.notify_all();
+
+    // Verify manual_tts replacement cancels stale queued preview/replay tasks.
+    bool tts_gate_started = false;
+    bool tts_gate_open = false;
+    std::atomic<int> manual_cancelled{0};
+    std::atomic<int> manual_ran{0};
+    sched.submit(InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::Low, "tts_hold",
+        [&](const InferenceScheduler::TaskContext&) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                tts_gate_started = true;
+            }
+            cv.notify_all();
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return tts_gate_open; });
+        });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return tts_gate_started; });
+    }
+    for (int i = 1; i <= 3; ++i) {
+        sched.submit(InferenceScheduler::Lane::Tts, InferenceScheduler::Priority::High, "manual_tts",
+            [&, i](const InferenceScheduler::TaskContext& ctx) {
+                if (ctx.cancelled) {
+                    manual_cancelled.fetch_add(1);
+                } else {
+                    manual_ran.store(i);
+                    std::lock_guard<std::mutex> lk(mu);
+                    cv.notify_all();
+                }
+            },
+            "manual_tts_1");
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        tts_gate_open = true;
+    }
+    cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(2), [&]() { return manual_ran.load() == 3; });
+        assert(ok);
+    }
+    assert(manual_cancelled.load() == 2);
+    sched.shutdown();
+    std::cout << "[PASS] test_scheduler_control_and_npu_unblocked_by_io\n";
+}
+
 void test_vad_hysteresis() {
     // 512 samples/window: min_speech = 1600 (4 windows = 2048 >= 1600), min_silence = 1920 (4 windows)
     VadHysteresis h(0.5f, 1600, 1920);
@@ -234,7 +329,12 @@ void test_vad_hysteresis() {
     assert(h.update(0.1f, 512));
     assert(h.update(0.8f, 512));  // speech resumes -> resets silence counter
 
-    // 4 consecutive silence windows (2048 >= 1920) -> turns off
+    // Dual-threshold hysteresis: while triggered (threshold=0.5, neg=0.35), reverberant dips to 0.38 stay active
+    for (int i = 0; i < 6; ++i) {
+        assert(h.update(0.38f, 512));
+    }
+
+    // 4 consecutive silence windows below neg_threshold (2048 >= 1920) -> turns off
     assert(h.update(0.1f, 512));
     assert(h.update(0.1f, 512));
     assert(h.update(0.1f, 512));
@@ -256,43 +356,15 @@ void test_energy_valley_and_perf_snapshot() {
               << ", rss_kb=" << snap.rss_kb << ", cpu_ms=" << snap.proc_cpu_ms << ")\n";
 }
 
-void test_qwen3_bpe_tokenizer_basics() {
-    const std::string vpath = "/tmp/test_qwen3_vocab.json";
-    const std::string mpath = "/tmp/test_qwen3_merges.txt";
-    {
-        std::ofstream vf(vpath);
-        vf << R"({"H":1,"i":2,"Hi":3,"1":4,".":5,"6":6,"Ġ":7,"a":8,"Ġa":9})";
-    }
-    {
-        std::ofstream mf(mpath);
-        mf << "#version: 0.2\nH i\nĠ a\n";
-    }
-    Qwen3BpeTokenizer tok;
-    std::string err;
-    assert(tok.load(vpath, mpath, err));
-    const auto ids = tok.encode("<|im_start|>Hi 1.6 a<|im_end|>");
-    // Expect: <|im_start|>(151644), Hi(3), " "(7), 1(4), .(5), 6(6), " a"(9), <|im_end|>(151645)
-    assert(ids.size() == 8);
-    assert(ids[0] == 151644);
-    assert(ids[1] == 3);
-    assert(ids[2] == 7);
-    assert(ids[3] == 4);
-    assert(ids[4] == 5);
-    assert(ids[5] == 6);
-    assert(ids[6] == 9);
-    assert(ids[7] == 151645);
-    std::cout << "[PASS] test_qwen3_bpe_tokenizer_basics\n";
-}
-
 }  // namespace
 
 int main() {
     test_scheduler_priority_and_fifo();
     test_scheduler_lossless_translation_and_stale_replacement();
     test_scheduler_npu_parallel_to_cpu();
+    test_scheduler_control_and_npu_unblocked_by_io();
     test_vad_hysteresis();
     test_energy_valley_and_perf_snapshot();
-    test_qwen3_bpe_tokenizer_basics();
     std::cout << "ALL NATIVE-CORE UNIT TESTS PASSED\n";
     return 0;
 }

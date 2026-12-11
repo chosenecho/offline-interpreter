@@ -69,7 +69,11 @@ private:
 #ifdef ENABLE_LLAMA_CPP
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    bool tp_attached_ = false;
     const llama_vocab* vocab_ = nullptr;
+    llama_sampler* greedy_sampler_ = nullptr;
+    llama_sampler* temp_sampler_ = nullptr;
+    float temp_sampler_val_ = -1.0f;
     std::vector<llama_token> last_prompt_tokens_;
 #endif
 };

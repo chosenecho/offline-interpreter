@@ -152,6 +152,7 @@ struct SpeakerSegmentSlice {
     std::vector<float> samples;
     std::string cause;
     bool pause_tail = false;
+    size_t overlap_prefix_samples = 0;
 };
 
 using SpeakerExtractorFn = std::function<SpeakerExtractOut(const float* pcm, size_t n)>;
@@ -184,6 +185,13 @@ public:
         const float* pcm,
         size_t n_samples,
         const SpeakerExtractorFn& extractor
+    );
+
+    static float window_rms(
+        const float* pcm,
+        size_t n_samples,
+        size_t center_sample,
+        size_t half_win = 800
     );
 
     static size_t find_energy_valley(
