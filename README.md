@@ -1,30 +1,27 @@
-# Offline Interpreter — 全离线端侧同声传译系统（HarmonyOS + C++17）
+# 离线同传 · Offline Interpreter
 
-全链路 100% 离线运行的端侧同声传译系统，核心流式语音管线由跨平台 C++17 `native-core/` 驱动，HarmonyOS 7 (`harmony-app/`) 仅保留极薄的 ArkUI V2 壳层与 OHAudio/NNRt 适配。
+面向 HarmonyOS 7 的中英同传应用。准备好本地模型后，可在手机上查看双语字幕、区分说话人、过滤本人声音并用耳机收听译音。
 
-## 核心管线
-- **人声端点**：Silero-VAD v5（ONNX Runtime，双阈迟滞 + 慢语速自适应静音宽限）
-- **流式听写**：Qwen3-ASR-0.6B（Kirin 9030 NPU `.omc` 2s 声学编码器 / ORT INT8 回退 + `llama.cpp` Q8_0 解码器）
-- **声纹与多说话人**：3D-Speaker CAM++（Kirin 9030 NPU `.omc` 3s / ORT 回退，本人声纹过滤 + 零延迟在线多说话人聚类）
-- **离线翻译**：Hy-MT3-1.8B Q4_K_M（`llama.cpp` KleidiAI / AVX2，纯直译 Prompt + Prefix KV 缓存复用）
-- **离线播报**：Matcha-TTS 中英双语 + Vocos 16kHz 声码器（ONNX Runtime，0-underrun 流式 OHAudio 渲染与 2.2s 热保持）
+| 想做什么 | 入口 |
+| --- | --- |
+| 构建或调试鸿蒙 App | [应用构建指南](harmony-app/README.md) |
+| 在自己的应用中接入同传 | [offline-interpreter-engine](https://github.com/chosenecho/offline-interpreter-engine) 提供 HarmonyOS HAR、Android AAR 和 C 接口 |
+| 准备离线模型 | [模型来源和导出步骤](https://github.com/chosenecho/offline-interpreter-engine/blob/2246da851f2730ed886bc30f0049f54c1a9c9fcc/models/README.md) |
 
-## 目录结构
-```text
-.
-├── native-core/               # 跨平台 C++17 核心引擎（VAD / ASR / CAM++ / MT / Matcha-TTS / 调度器）
-│   └── tests/                 # 单元测试 + P1–P18 确定性种子属性测试（ASan/UBSan + TSan）
-├── harmony-app/               # HarmonyOS 7 原生应用（ArkUI V2 + OHAudio/NNRt N-API 桥接）
-│   ├── build_native_ohos.ps1  # 交叉编译 arm64-v8a + x86_64 liboffline_ai_napi.so
-│   ├── build_harmony.ps1      # 镜像构建 HAP / Hypium 本地单测 / Lint / 运行
-│   └── push_models_hdc.ps1    # 通过 hdc 将离线权重直推至设备沙箱
-└── tools/eval_replay.py       # 端侧回放基准评测脚本（WER / DER / 连贯性 / TTS 连续性 / 功耗）
-```
+## 构建鸿蒙应用
 
-## 构建与测试
+在 Windows 上安装 Git、Python 3.10+ 和带 SDK 26 的 DevEco Studio。在本仓库根目录打开 PowerShell，运行以下命令。
+
 ```powershell
-.\harmony-app\build_native_ohos.ps1
+.\harmony-app\build_native_ohos.ps1 -Targets arm64-v8a
 .\harmony-app\build_harmony.ps1 -Action build
 .\harmony-app\build_harmony.ps1 -Action test
-python tools\eval_replay.py run --filter all --target-lang zh --enable-tts
 ```
+
+首次构建需要联网获取引擎源码和依赖，无需连接手机或准备模型。构建产物位于 `harmony-app/entry/build/default/outputs/default/`，安装前需要在本地配置签名。
+
+## 两个仓库如何协作
+
+本仓库维护 ArkUI 界面、会话管理、模型管理和 App 回放工具。识别、翻译、语音合成及原生音频处理由独立引擎维护。App 通过 [engine.lock.json](engine.lock.json) 固定 SDK 版本和完整提交号，构建时只将生成的 HAR 接入应用。支持[指定本地引擎或已有 HAR](harmony-app/README.md#本地联调)。
+
+当前为开发预览阶段。耳机断连时是否会外放，以及手动重播中文时的发音问题仍待真机确认。需要确保隐私时请使用仅字幕模式。Android SDK 和示例在引擎仓库，本仓库目前提供鸿蒙 App。

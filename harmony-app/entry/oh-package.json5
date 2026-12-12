@@ -6,7 +6,7 @@
   "author": "",
   "license": "Apache-2.0",
   "dependencies": {
-    "liboffline_ai_napi.so": "file:./src/main/cpp/types/liboffline_ai_napi"
+    "offline-interpreter-engine": "file:./libs/offline-interpreter.har"
   },
   "devDependencies": {},
   "dynamicDependencies": {}

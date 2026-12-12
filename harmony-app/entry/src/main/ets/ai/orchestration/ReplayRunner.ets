@@ -2,7 +2,7 @@ import { batteryInfo, thermal } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { NativeReplayRunResult } from 'liboffline_ai_napi.so';
+import { NativeReplayRunResult } from 'offline-interpreter-engine';
 import { NativeCoreSessionBridge } from '../NativeCoreSessionBridge';
 
 const DOMAIN: number = 0x3212;

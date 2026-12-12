@@ -3,7 +3,7 @@ import nativeAi, {
   NativeAudioRouteInfo, NativeCoreEngineStatus, NativeCoreModelConfig, NativeEnrollResult,
   NativeReplayRunResult, NativeSentenceInput, NativeSessionConfig, NativeSpeakerInput,
   NativeSubtitleInput, NativeTtsModelConfig,
-} from 'liboffline_ai_napi.so';
+} from 'offline-interpreter-engine';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo, EngineStatusSummary, SentenceTranslateState, SessionSpeakerItem,
@@ -275,6 +275,8 @@ export class NativeCoreSessionBridge {
       } else if (eventType === 'notice') {
         const msg: string = JSON.parse(payloadJson) as string;
         if (typeof msg === 'string' && msg.length > 0) this.callbacks.onNotice(msg);
+      } else if (eventType === 'outputMuted' && payloadJson === 'true') {
+        this.callbacks.onNotice('播报中断，请检查耳机和媒体输出');
       } else if (eventType === 'playbackModelPending') {
         this.callbacks.onPlaybackModelPending();
       }

@@ -1,0 +1,53 @@
+"""Locate the pinned engine or an explicitly selected local development tree."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+LOCK = json.loads((Path(__file__).resolve().parents[1] / "engine.lock.json").read_text(encoding="utf-8"))
+REVISION = LOCK["revision"]
+if not re.fullmatch("[0-9a-f]{40}", REVISION):
+    raise ValueError("Expected a full engine commit ID")
+
+
+def git(directory, *args):
+    return subprocess.check_output(["git", "-C", str(directory), *args], encoding="utf-8").strip()
+
+
+def resolve_engine(root=None, *, fetch=False):
+    override = root or os.environ.get("OI_ENGINE_ROOT")
+    if override:
+        path = Path(override).expanduser().resolve(strict=True)
+    else:
+        cache = Path.home() / ".cache" / "oi-engine"
+        path = cache / REVISION
+        if not path.exists():
+            if not fetch:
+                raise FileNotFoundError("Run python tools/engine.py --fetch or set OI_ENGINE_ROOT")
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                stage = Path(tmp) / "source"
+                stage.mkdir()
+                git(stage, "init", "-q")
+                git(stage, "config", "core.autocrlf", "false")
+                git(stage, "fetch", "--quiet", "--depth=1", "--no-tags", LOCK["repository"], REVISION)
+                git(stage, "checkout", "--quiet", "--detach", REVISION)
+                stage.rename(path)
+        if (git(path, "rev-parse", "HEAD") != REVISION or
+                git(path, "status", "--porcelain", "--untracked-files=all")):
+            raise ValueError(f"Unexpected engine checkout at {path}. Use OI_ENGINE_ROOT for local edits.")
+    metadata = json.loads((path / "harmony/sdk/oh-package.json5").read_text(encoding="utf-8"))
+    if metadata["name"] != "offline-interpreter-engine" or metadata["version"] != LOCK["version"]:
+        raise ValueError(f"Unexpected SDK package or version at {path}. See engine.lock.json.")
+    return path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fetch", action="store_true", help="Fetch the exact commit if absent")
+    parser.add_argument("--root", type=Path, help="Use a local engine checkout, including uncommitted edits")
+    args = parser.parse_args()
+    print(resolve_engine(args.root, fetch=args.fetch))

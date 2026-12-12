@@ -2,16 +2,33 @@
 param(
     [string]$BundleName = "com.offline.interpreter",
     [string]$TargetSerial = "",
-    [string]$Qwen3AsrOutDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\qwen3-asr-export\out",
-    [string]$MatchaTtsDir = "C:\b\matcha-zh-en",
-    [string]$OmcDir = "\\wsl.localhost\Ubuntu-24.04\home\chosenecho\qwen3-asr-export\omc_kirin9030"
+    [string]$ModelsRoot = "",
+    [string]$Python = "python",
+    [string]$Qwen3AsrOutDir = "",
+    [string]$MatchaTtsDir = "",
+    [string]$OmcDir = "",
+    [string]$PcModels = "",
+    [switch]$VerifyOnly
 )
 $ErrorActionPreference = "Stop"
+if ($ModelsRoot) {
+    $ModelsRoot = (Resolve-Path -LiteralPath $ModelsRoot).Path
+    $engine = & $Python -B "$PSScriptRoot/../tools/engine.py"
+    if ($LASTEXITCODE -ne 0 -or !$engine) { throw 'Resolve engine.lock.json before pushing models.' }
+    & $Python -B "$engine/tools/check_models.py" $ModelsRoot --tts
+    if ($LASTEXITCODE -ne 0) { throw 'Model verification failed.' }
+    if ($VerifyOnly) { return }
+    $manifest = Get-Content -LiteralPath "$engine/models/manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+} elseif ($VerifyOnly -or !($Qwen3AsrOutDir -or $MatchaTtsDir -or $OmcDir -or $PcModels)) {
+    throw 'Specify -ModelsRoot with the complete CPU model set or provide explicit component paths.'
+}
 $hdc = "C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains\hdc.exe"
 if (-not (Test-Path $hdc)) { throw "hdc.exe not found at $hdc" }
 $hp = if ($TargetSerial -ne "") { @("-t", $TargetSerial) } else { @() }
 $root = "data/storage/el2/base/haps/entry/files/models"
 & $hdc @hp shell -b $BundleName "mkdir -p $root/silero-vad-v5 $root/qwen3-asr-0.6b $root/matcha-zh-en $root/campp $root/hy-mt3-1.8b"
+
+if ($LASTEXITCODE -ne 0) { throw "Could not create model directories" }
 
 function Send-IfExists([string]$src, [string]$rel) {
     if (-not (Test-Path $src)) { return }
@@ -21,6 +38,13 @@ function Send-IfExists([string]$src, [string]$rel) {
     if ($LASTEXITCODE -ne 0) { throw "hdc file send failed for $src" }
 }
 
+if ($ModelsRoot) {
+    foreach ($file in $manifest.files) {
+        Send-IfExists (Join-Path $ModelsRoot $file.path) $file.path
+    }
+    Write-Output 'Pushed verified CPU model set. Reload models in the app.'
+    return
+}
 foreach ($f in @("qwen3_asr_encoder.int8.onnx", "qwen3-asr-0.6b-q8_0.gguf", "qwen3-asr-0.6b-q4_0.gguf")) {
     if ($Qwen3AsrOutDir) { Send-IfExists (Join-Path $Qwen3AsrOutDir $f) "qwen3-asr-0.6b/$f" }
 }
@@ -31,7 +55,6 @@ if ($OmcDir) {
 foreach ($f in @("model-steps-3.onnx", "vocos-16khz-univ.onnx", "tokens.txt", "lexicon.txt", "lexicon-us-en.txt")) {
     if ($MatchaTtsDir) { Send-IfExists (Join-Path $MatchaTtsDir $f) "matcha-zh-en/$f" }
 }
-$pcModels = Resolve-Path (Join-Path $PSScriptRoot "..\pc-poc\models") -ErrorAction SilentlyContinue
 if ($pcModels) {
     foreach ($m in @(
         @("silero-vad-v5\silero_vad.onnx", "silero-vad-v5/silero_vad.onnx"),

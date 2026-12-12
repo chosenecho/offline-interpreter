@@ -1,20 +1,50 @@
 # 离线同传 · HarmonyOS
 
-HarmonyOS 7 (SDK 26.0.0) 原生离线同传应用。全部语音识别、声纹聚类、翻译与语音合成均在 `native-core/` C++17 引擎中完成，零云端上传、零录音落盘。
+本目录包含 HarmonyOS 7 应用。ArkTS 通过 `entry/libs/offline-interpreter.har` 调用[离线同传引擎](https://github.com/chosenecho/offline-interpreter-engine)。以下 PowerShell 命令在 App 仓库根目录执行。
 
-## 端侧后端
-- **VAD**：Silero-VAD v5 (`silero-vad-v5/silero_vad.onnx`)
-- **ASR**：Qwen3-ASR-0.6B（Kirin 9030 NNRt `qwen3_asr_encoder_2s.omc` / ORT INT8 + `qwen3-asr-0.6b-q8_0.gguf`）
-- **声纹**：CAM++（Kirin 9030 NNRt `campplus_3s.omc` / ORT `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`）
-- **翻译**：Hy-MT3-1.8B (`hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf`)
-- **播报**：Matcha-TTS 中英双语 + Vocos 16kHz (`matcha-zh-en/`)
-- **音频路由**：优先锁定内置麦克风 + LIVE AEC（自动回退 MIC）；OHAudio 媒体流输出
+## 从源码构建
 
-## 构建、单测与推送模型
+安装 Git、Python 3.10+、DevEco Studio 和 OpenHarmony Native SDK 26。脚本默认使用 `C:\Program Files\Huawei\DevEco Studio`，可通过 `-DevEcoRoot` 更改。将 Python 放入 PATH 或为构建 HAR 的脚本指定 `-Python`。
+
 ```powershell
-.\harmony-app\build_native_ohos.ps1            # 编译 arm64-v8a & x86_64 liboffline_ai_napi.so
-.\harmony-app\build_harmony.ps1 -Action build  # 构建 HAP（需本地 DevEco 调试签名）
-.\harmony-app\build_harmony.ps1 -Action test   # 运行 Hypium ArkTS 本地单测
-.\harmony-app\push_models_hdc.ps1              # 推送离线模型到设备沙箱
+.\harmony-app\build_native_ohos.ps1 -Targets arm64-v8a
+.\harmony-app\build_harmony.ps1 -Action build
+.\harmony-app\build_harmony.ps1 -Action test
 ```
-`llama.cpp` 锁定版本见 [tools/llama-revision.txt](tools/llama-revision.txt)。
+
+第一次运行会按 [engine.lock.json](../engine.lock.json) 下载指定提交到用户目录下的 `.cache/oi-engine/<提交号>`，再由引擎构建脚本获取 llama.cpp 和 ONNX Runtime。默认使用通用 CPU 配置。需要双 ABI 时省略 `-Targets`，构建 App 时传入 `-Abi all`。仅在确认 ARM64 设备支持 dotprod、FP16、i8mm 和 BF16 时使用 `-KleidiAI`。
+
+构建脚本在独立临时工程中执行 Hvigor。源路径含非 ASCII 字符时可指定纯英文路径作为 `-ShadowRoot`。安装到真机前请在 DevEco Studio 配置自己的调试签名，不要提交签名材料。
+
+## 本地联调
+
+选择一种方式准备 HAR，然后重新执行上面的 App 构建和测试命令。
+
+- **本地源码**。将 `OI_ENGINE_ROOT` 指向开发中的独立引擎目录。构建、模型检查和回放评分都会使用该目录。若只需覆盖一次构建，可使用 `-EngineRoot`。
+- **已有 HAR**。用 `-HarPath` 接入可信的同版本包。脚本检查包名、版本、目标 ABI、原生库和声明。自行核对来源及哈希，版本号无法证明包来自某个提交。使用模型及回放工具前另运行 `python tools/engine.py --fetch`，或设置本地源码路径。
+
+```powershell
+$env:OI_ENGINE_ROOT = (Resolve-Path ..\offline-interpreter-engine).Path
+.\harmony-app\build_native_ohos.ps1 -Targets arm64-v8a
+Remove-Item Env:OI_ENGINE_ROOT
+
+# 已有可信的 ARM64 HAR 时可直接执行这条命令
+.\harmony-app\build_native_ohos.ps1 -HarPath C:\SDK\offline-interpreter.har -Targets arm64-v8a
+```
+
+升级时同时检查锁文件中的版本和提交号，并重新生成 HAR。未设置本地覆盖时，脚本会拒绝有源码改动的缓存。引擎及 SDK 依赖的许可证见[第三方说明](https://github.com/chosenecho/offline-interpreter-engine/blob/main/THIRD_PARTY_NOTICES.md)。
+
+## 准备模型
+
+按锁定引擎目录中的 `models/README.md` 导出模型，保留清单中的相对路径。完整 CPU 模型约 2.36 GB，另需缓存空间。应用构建不包含权重。以下命令只做本地校验。
+
+```powershell
+python tools/engine.py --fetch
+.\harmony-app\push_models_hdc.ps1 -ModelsRoot C:\Models\Interpreter -VerifyOnly
+```
+
+在已安装调试应用、已授权调试的设备上，可去掉 `-VerifyOnly` 并指定 `-TargetSerial` 推送模型。该操作会写入应用沙箱的同名文件，之后在模型管理页重新加载。可选的 NPU 转换文件由开发者单独准备。
+
+## 回放测试
+
+`python tools/eval_replay.py --help` 列出生成、传输、回放及评分命令。评分逻辑来自同一版本引擎。使用 `slice-hearing` 时必须通过 `--source` 指定有权使用的音频。请勿提交录音、字幕、声纹、设备日志或模型缓存。

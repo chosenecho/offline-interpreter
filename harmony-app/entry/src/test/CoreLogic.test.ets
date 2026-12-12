@@ -4,7 +4,7 @@ import {
   NativeCoreEngineStatus,
   NativeSpeakerInput,
   NativeSubtitleInput,
-} from 'liboffline_ai_napi.so';
+} from 'offline-interpreter-engine';
 import {
   parseEngineStatusFromJson,
   parseSpeakersFromJson,
@@ -43,8 +43,7 @@ import { ThermalMonitor } from '../main/ets/system/ThermalMonitor';
 
 /**
  * ArkTS shell unit tests.
- * Core streaming/diarization/prompt/TTS/VAD pipeline logic lives in cross-platform C++17 `native-core/`
- * and is verified by `native-core/tests/test_core_logic.cpp` and `native-core/tests/test_native_core.cpp`.
+ * The offline-interpreter-engine repository tests the native speech pipeline.
  */
 export default function coreLogicTest(): void {
   describe('OfflineInterpreterShellLogic', () => {

@@ -60,3 +60,4 @@ harmony-app/entry/oh-package-lock.json5
 tools/replay_fixtures/
 tools/replay_results/
 
+harmony-app/entry/libs/*.har

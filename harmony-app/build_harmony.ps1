@@ -47,27 +47,22 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE): $($Arguments -join ' ')" }
 }
 
-# Do not report a package ready if native libraries or standalone ORT runtime are missing.
-if ($Action -in @('build','run')) {
-    $requiredAbis = if ($Abi -eq 'all') { @('arm64-v8a','x86_64') } else { @('arm64-v8a') }
-    foreach ($abiName in $requiredAbis) {
-        foreach ($libName in @('liboffline_ai_napi.so','libonnxruntime.so','libc++_shared.so')) {
-            $so = Join-Path $src "entry/libs/$abiName/$libName"
-            if (-not (Test-Path -LiteralPath $so -PathType Leaf) -or (Get-Item -LiteralPath $so).Length -le 0) {
-                throw "Build required ABIs with build_native_ohos.ps1 first: missing or empty $so"
-            }
-        }
-    }
-}
+$har = Join-Path $src 'entry/libs/offline-interpreter.har'
+$requiredAbis = if ($Abi -eq 'all') { @('arm64-v8a','x86_64') } else { @('arm64-v8a') }
+& "$PSScriptRoot/check_har.ps1" -Path $har -Targets $requiredAbis
 # Always take the checked-out profile. To sign, configure the source project in DevEco Studio locally.
-& robocopy $src $shadow /MIR /XJ /XD .hvigor .test .cxx build node_modules oh_modules /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+& robocopy $src $shadow /MIR /XJ /XD .hvigor .test .cxx build node_modules oh_modules libs /NFL /NDL /NJH /NJS /NC /NS | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE); did not start $Action" }
-if ($Abi -eq 'arm64-v8a') {
-    $shadowX86 = Join-Path $shadow 'entry/libs/x86_64'
-    if (Test-Path -LiteralPath $shadowX86) {
-        Remove-Item -LiteralPath $shadowX86 -Recurse -Force
+# Do not mix pre-migration native libraries with the packaged SDK in the shadow.
+$shadowLibs = Join-Path $shadow 'entry/libs'
+New-Item -ItemType Directory -Force $shadowLibs | Out-Null
+foreach ($abiName in @('arm64-v8a','x86_64')) {
+    foreach ($lib in @('liboffline_ai_napi.so','libonnxruntime.so','libc++_shared.so')) {
+        $legacy = Join-Path $shadowLibs "$abiName/$lib"
+        if (Test-Path -LiteralPath $legacy -PathType Leaf) { Remove-Item -LiteralPath $legacy -Force }
     }
 }
+Copy-Item -LiteralPath $har -Destination $shadowLibs -Force
 Push-Location $shadow
 try {
     switch ($Action) {
@@ -98,7 +93,9 @@ try {
             if (Test-Path -LiteralPath $hapOut) {
                 Get-ChildItem -LiteralPath $hapOut -Filter '*.hap' -File | Remove-Item -Force
             }
-            Invoke-Checked devecocli @('build')
+            Invoke-Checked ohpm @('install')
+            Invoke-Checked "$DevEcoRoot/tools/node/node.exe" @("$DevEcoRoot/tools/hvigor/bin/hvigorw.js",
+                'assembleHap','--mode','module','-p','module=entry@default','-p','buildMode=debug','--no-daemon')
             $haps = @(Get-ChildItem -LiteralPath $hapOut -Filter '*.hap' -File)
             if (-not $haps.Count -or @($haps | Where-Object { $_.Length -le 0 }).Count) { throw 'Build produced no fresh nonempty HAP.' }
             $dest = Join-Path $src 'entry/build/default/outputs/default'

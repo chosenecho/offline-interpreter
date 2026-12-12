@@ -1,0 +1,18 @@
+name: App engine integration
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve the pinned engine and load the replay CLI
+        run: |
+          python3 -B tools/engine.py --fetch
+          python3 -B tools/eval_replay.py score --help
+          test ! -d native-core

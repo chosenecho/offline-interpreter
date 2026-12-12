@@ -4,7 +4,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
-import { NativeCoreEngineStatus, NativeEnrollResult } from 'liboffline_ai_napi.so';
+import { NativeCoreEngineStatus, NativeEnrollResult } from 'offline-interpreter-engine';
 import { NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
