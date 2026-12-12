@@ -8,6 +8,22 @@ export struct VoiceprintEnrollSheet {
   private isFirstHalf(): boolean { return this.storeRef.enrolling && this.storeRef.enrollProgress < 0.5; }
   private isSecondHalf(): boolean { return this.storeRef.enrolling && this.storeRef.enrollProgress >= 0.5; }
 
+  private requestEnrollment(): void {
+    if (!this.storeRef.modelManager.isKindReady('CAMPP_SPEAKER')) {
+      this.getUIContext().getPromptAction().showToast({ message: '请先在离线语音包中安装声音识别组件' });
+      return;
+    }
+    if (!this.storeRef.isRunning) {
+      void this.handleStartEnroll();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '结束听译并录入声纹？', message: '当前会话将保存，录入结束后可手动继续听译。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '结束并录入', action: (): void => { void this.handleStartEnroll(); } },
+    });
+  }
+
   private async handleStartEnroll(): Promise<void> {
     if (await this.storeRef.enrollSelfVoiceprint()) this.storeRef.showTransientNotice('已记住你的声音，之后说话不重复翻译', 'ok', 2200);
   }
@@ -80,7 +96,8 @@ export struct VoiceprintEnrollSheet {
         Row({ space: 10 }) {
           Button(this.storeRef.enrolling ? `正在录制 ${this.remainingSec()}s…` : (this.storeRef.hasVoiceprint ? '重新录制 7 秒' : '开始录制 7 秒声音'))
             .layoutWeight(1).height(44).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Color.White)
-            .backgroundColor($r('app.color.fluid_blue')).enabled(!this.storeRef.enrolling).onClick((): void => { void this.handleStartEnroll(); })
+            .backgroundColor($r('app.color.fluid_blue')).enabled(!this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
+            .onClick((): void => { this.requestEnrollment(); })
 
           if (this.storeRef.hasVoiceprint && !this.storeRef.enrolling) {
             Button('删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontSize(14)

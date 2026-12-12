@@ -2,6 +2,7 @@
   "color": [
     { "name": "start_window_background", "value": "#F7F8FA" },
     { "name": "canvas_bg", "value": "#F7F8FA" },
+    { "name": "action_fill", "value": "#285BDC" },
     { "name": "surface_card", "value": "#FFFFFF" },
     { "name": "surface_elevated", "value": "#EEF1F7" },
     { "name": "glass_dock_bg", "value": "#EBFFFFFF" },
