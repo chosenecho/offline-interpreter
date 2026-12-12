@@ -1,29 +1,40 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
-  findLanguageOption, getSpeakerDisplayName, SessionSpeakerItem, SPEAKER_PALETTE,
+  SUPPORTED_LANGUAGES, LanguageOption, getSpeakerDisplayName, SessionSpeakerItem, SPEAKER_PALETTE,
   SpeakerColorSwatch, SubtitleRecord, SubtitleSentenceItem,
 } from '../model/InterpreterModels';
-import { InterpreterAppStore, interpreterStore } from '../viewmodel/InterpreterState';
 
 @ComponentV2
 export struct TranscriptStreamView {
   @Param onSelectSpeaker: (speakerId: string) => void = (_id: string): void => {};
-  @Param onOpenModels: () => void = (): void => {};
-  @Param onStartPrimary: () => void = (): void => {};
+  @Param streamId: string = '';
+  @Param records: SubtitleRecord[] = [];
+  @Param preview: boolean = false;
+  @Param speakerProfiles: SessionSpeakerItem[] = [];
+  @Param playingSubtitleId: number | null = null;
+  @Param largeSubtitleFont: boolean = false;
+  @Param showLatencyDebug: boolean = false;
+  @Param onReplay: (id: number, text: string) => void = (_id: number, _text: string): void => {};
 
-  @Local storeRef: InterpreterAppStore = interpreterStore;
   @Local isNearBottom: boolean = true;
   @Local shimmerTick: number = 0;
 
   private readonly scroller: Scroller = new Scroller();
+  private scrollTimerId: number = -1;
   private shimmerTimerId: number = -1;
 
-  aboutToAppear(): void { this.syncShimmerTimer(); }
-  aboutToDisappear(): void { this.stopShimmerTimer(); }
+  aboutToAppear(): void {
+    this.syncShimmerTimer();
+    if (this.records.length > 0) this.scrollToLatest();
+  }
+  aboutToDisappear(): void {
+    this.stopShimmerTimer();
+    if (this.scrollTimerId >= 0) clearTimeout(this.scrollTimerId);
+  }
 
   @Computed
   get hasTranslatingSkeleton(): boolean {
-    const items: SubtitleRecord[] = this.storeRef.subtitles;
+    const items: SubtitleRecord[] = this.records;
     if (items.length === 0) return false;
     const last: SubtitleRecord = items[items.length - 1];
     if (last.sentences.length > 0) {
@@ -50,36 +61,48 @@ export struct TranscriptStreamView {
 
   @Computed
   get streamTailSignature(): string {
-    const list: SubtitleRecord[] = this.storeRef.subtitles;
+    const list: SubtitleRecord[] = this.records;
     if (list.length === 0) return '0';
     const last: SubtitleRecord = list[list.length - 1];
     return `${list.length}_${last.id}_${last.sentences.length}_${last.originalText.length}_${last.unstableTail.length}_${last.translatedText !== null ? last.translatedText.length : 0}`;
   }
 
+  @Monitor('streamId')
+  onStreamChanged(): void {
+    this.isNearBottom = true;
+    if (this.records.length > 0) this.scrollToLatest();
+  }
+
   @Monitor('streamTailSignature')
-  onStreamTailChanged(): void { if (this.storeRef.subtitles.length > 0 && this.isNearBottom) this.scrollToLatest(); }
+  onStreamTailChanged(): void {
+    if (this.records.length === 0) this.isNearBottom = true;
+    else if (this.isNearBottom) this.scrollToLatest();
+  }
 
   private scrollToLatest(): void {
     this.isNearBottom = true;
-    setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom); }, 24);
+    if (this.scrollTimerId >= 0) return;
+    this.scrollTimerId = setTimeout((): void => {
+      this.scrollTimerId = -1;
+      if (this.records.length > 0 && this.isNearBottom) this.scroller.scrollEdge(Edge.Bottom);
+    }, 24);
   }
 
   private shimmerOpacity(): number { return 0.36 + (Math.sin((this.shimmerTick * Math.PI) / 4) + 1) * 0.22; }
-  private getDownloadPercent(): number { return this.storeRef.totalRequiredMb <= 0 ? 0 : Math.min(100, Math.round((this.storeRef.completedRequiredMb * 100) / this.storeRef.totalRequiredMb)); }
 
-  private getDirectionSubtitle(): string {
-    const src: string = this.storeRef.lockedSourceLang === 'auto' ? '自动识别语言' : findLanguageOption(this.storeRef.lockedSourceLang).displayName;
-    return `${src} → 译为${this.storeRef.targetLang.displayName}`;
+  private languageLabel(code: string): string {
+    const lang = SUPPORTED_LANGUAGES.find((item: LanguageOption): boolean => item.code === code.toLowerCase());
+    return lang === undefined ? '' : lang.displayName;
   }
 
   private findSpeakerProfile(speakerId: string | null): SessionSpeakerItem | null {
     if (speakerId === null) return null;
-    return this.storeRef.speakerProfiles.find((p: SessionSpeakerItem): boolean => p.id === speakerId) ?? null;
+    return this.speakerProfiles.find((p: SessionSpeakerItem): boolean => p.id === speakerId) ?? null;
   }
 
   private shouldShowSpeakerBadge(record: SubtitleRecord): boolean {
     if (record.role !== 'OTHER') return false;
-    if (this.storeRef.speakerProfiles.length >= 2) return true;
+    if (this.speakerProfiles.length >= 2) return true;
     const prof: SessionSpeakerItem | null = this.findSpeakerProfile(record.speakerId);
     return prof !== null && prof.customName !== null && prof.customName.trim().length > 0;
   }
@@ -105,8 +128,8 @@ export struct TranscriptStreamView {
     if (clean.length === 0) return;
     try {
       pasteboard.getSystemPasteboard().setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, clean));
-      this.storeRef.showTransientNotice('已复制到剪贴板', 'ok', 1500);
-    } catch (_e) { this.storeRef.showTransientNotice('复制失败', 'warn', 1500); }
+      this.getUIContext().getPromptAction().showToast({ message: '已复制到剪贴板' });
+    } catch (_e) { this.getUIContext().getPromptAction().showToast({ message: '复制失败' }); }
   }
 
   @Builder
@@ -118,70 +141,27 @@ export struct TranscriptStreamView {
   }
 
   @Builder
-  private buildModelSetupEmptyState(): void {
-    Column({ space: 18 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        Column().width(88).height(88).borderRadius(44).backgroundColor($r('app.color.fluid_aura_soft'))
-        Column().width(62).height(62).borderRadius(31).backgroundColor($r('app.color.surface_card'))
-          .border({ width: 0.6, color: $r('app.color.hairline_divider') }).shadow({ radius: 18, color: $r('app.color.fluid_aura_soft'), offsetY: 6 })
-        SymbolGlyph($r('sys.symbol.translate')).fontSize(26).fontColor([$r('app.color.fluid_blue')])
-      }.width(88).height(88)
-
-      Column({ space: 6 }) {
-        Text('准备离线语音与翻译包').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-        Text('下载后即可断网使用，录音仅在手机本地处理').fontSize(13).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
-      }.alignItems(HorizontalAlign.Center)
-
-      Column({ space: 10 }) {
-        Row() {
-          Text(this.storeRef.isDownloadingAny ? '正在下载必需语音包' : '必需语音包进度').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-          Blank()
-          Text(`${this.storeRef.completedRequiredMb} / ${this.storeRef.totalRequiredMb} MB`).fontSize(12).fontColor($r('sys.color.font_secondary'))
-        }.width('100%')
-        Progress({ value: this.getDownloadPercent(), total: 100, type: ProgressType.Linear })
-          .width('100%').height(6).color($r('app.color.fluid_blue')).backgroundColor($r('app.color.surface_elevated'))
-        Button(this.storeRef.isDownloadingAny ? `下载中 ${this.getDownloadPercent()}%…` : '下载必需语音包')
-          .width('100%').height(44).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Color.White)
-          .backgroundColor($r('app.color.fluid_blue')).enabled(!this.storeRef.isDownloadingAny).margin({ top: 4 })
-          .onClick((): void => { this.storeRef.downloadAllRequired(); })
-        Button('查看全部语音包').width('100%').height(38).type(ButtonType.Capsule).fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_secondary')).backgroundColor(Color.Transparent).onClick((): void => { this.onOpenModels(); })
-      }.width('100%').constraintSize({ maxWidth: 320 }).padding(18).borderRadius(22)
-        .backgroundColor($r('app.color.surface_card')).border({ width: 0.6, color: $r('app.color.hairline_divider') })
-    }.width('100%').height('100%').padding({ left: 28, right: 28, bottom: 88 }).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-  }
-
-  @Builder
-  private buildReadyEmptyState(): void {
-    Column({ space: 14 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        Column().width(88).height(88).borderRadius(44).backgroundColor($r('app.color.fluid_aura_soft'))
-          .opacity(this.storeRef.isRunning && !this.storeRef.isPaused ? 0.65 : 0.42)
-          .scale({
-            x: this.storeRef.isRunning && !this.storeRef.isPaused ? (1.0 + this.storeRef.liveAudioLevel * 0.35) : 1.0,
-            y: this.storeRef.isRunning && !this.storeRef.isPaused ? (1.0 + this.storeRef.liveAudioLevel * 0.35) : 1.0,
-          }).animation({ duration: 140, curve: Curve.EaseOut })
-        Column().width(60).height(60).borderRadius(30).backgroundColor($r('app.color.surface_card'))
-          .border({ width: 0.6, color: $r('app.color.glass_dock_border') }).shadow({ radius: 16, color: $r('app.color.fluid_aura_soft'), offsetY: 4 })
-        SymbolGlyph(this.storeRef.isRunning && !this.storeRef.isPaused ? $r('sys.symbol.waveform') : $r('sys.symbol.mic_fill'))
-          .fontSize(24).fontColor([$r('app.color.fluid_blue')])
-      }.width(88).height(88).onClick((): void => { this.onStartPrimary(); })
-
-      Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '已暂停' : '正在听译…') : '准备就绪').fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-      Text(this.getDirectionSubtitle()).fontSize(14).fontColor($r('sys.color.font_secondary'))
-      Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '点击下方播放按钮继续' : '对方说话时会自动显示字幕并播报') : '点击下方按钮开始，全程离线不联网')
-        .fontSize(12).fontColor($r('sys.color.font_tertiary')).margin({ top: 2 })
-    }.width('100%').height('100%').padding({ left: 32, right: 32, bottom: 96 }).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+  private copyMenu(record: SubtitleRecord): void {
+    Menu() {
+      if (record.role !== 'SELF' && record.translatedText !== null && record.translatedText.length > 0) {
+        MenuItem({ content: '复制译文' }).onClick((): void => { this.copyText(record.translatedText ?? ''); })
+      }
+      MenuItem({ content: '复制原文' }).onClick((): void => { this.copyText(record.originalText + record.unstableTail); })
+    }
   }
 
   @Builder
   private buildSelfNoteItem(record: SubtitleRecord): void {
-    Column({ space: 3 }) {
-      Text('我（不翻译）').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_tertiary'))
-      Text(record.originalText).fontSize(this.storeRef.largeSubtitleFont ? 17 : 14).fontColor($r('sys.color.font_secondary'))
-        .lineHeight(this.storeRef.largeSubtitleFont ? 25 : 21).width('100%')
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 12, right: 8, top: 6, bottom: 6 })
-      .border({ width: { left: 2 }, color: { left: $r('app.color.self_bar_color') } }).onClick((): void => { this.copyText(record.originalText); })
+    Row() {
+      Column({ space: 5 }) {
+        Text('我 · 已跳过播报').fontSize(12).fontColor($r('sys.color.font_secondary'))
+        Text(record.originalText + record.unstableTail).fontSize(this.largeSubtitleFont ? 18 : 15)
+          .fontColor($r('sys.color.font_primary')).lineHeight(this.largeSubtitleFont ? 26 : 22)
+      }.constraintSize({ maxWidth: '84%' }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        .alignItems(HorizontalAlign.End).borderRadius({ topLeft: 20, topRight: 6, bottomLeft: 20, bottomRight: 20 })
+        .backgroundColor($r('app.color.surface_elevated'))
+        .bindContextMenu(this.copyMenu(record), ResponseType.LongPress)
+    }.width('100%').justifyContent(FlexAlign.End)
   }
 
   @Builder
@@ -191,25 +171,28 @@ export struct TranscriptStreamView {
         if (this.shouldShowSpeakerBadge(record) && record.speakerId !== null) {
           Row({ space: 6 }) {
             Column().width(6).height(6).borderRadius(3).backgroundColor(this.getSpeakerSwatch(record).accentHex)
-            Text(this.getSpeakerLabel(record)).fontSize(this.storeRef.largeSubtitleFont ? 13 : 12).fontWeight(FontWeight.Medium).fontColor(this.getSpeakerSwatch(record).accentHex)
-          }.padding({ left: 8, right: 9, top: 3, bottom: 3 }).borderRadius(10).backgroundColor($r('app.color.surface_elevated'))
+            Text(this.getSpeakerLabel(record)).fontSize(this.largeSubtitleFont ? 13 : 12).fontWeight(FontWeight.Medium).fontColor(this.getSpeakerSwatch(record).accentHex)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          }.padding({ left: 8, right: 9, top: 3, bottom: 3 }).borderRadius(10).backgroundColor($r('app.color.surface_elevated')).flexShrink(1)
             .onClick((): void => { if (record.speakerId !== null) this.onSelectSpeaker(record.speakerId); })
         } else {
-          Text('对方').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_tertiary'))
+          Column().width(7).height(7).borderRadius(4).backgroundColor($r('app.color.fluid_cyan'))
+          Text('对方').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary'))
         }
 
+        if (this.languageLabel(record.detectedLang).length > 0) {
+          Text(this.languageLabel(record.detectedLang)).fontSize(12).fontColor($r('sys.color.font_secondary'))
+        }
         if (record.isStreamingAsr) Text('实时听写中').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.fluid_blue'))
-        else if (this.storeRef.playingSubtitleId === record.id) Text('播报中').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.fluid_blue'))
+        else if (!this.preview && this.playingSubtitleId === record.id) Text('播报中').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.fluid_blue'))
         Blank()
 
-        if (!record.isStreamingAsr && record.translatedText !== null && record.translatedText.length > 0) {
+        if (!this.preview && !record.isStreamingAsr && record.translatedText !== null && record.translatedText.length > 0) {
           Button() {
             SymbolGlyph($r('sys.symbol.speaker_wave_2')).fontSize(15)
-              .fontColor([this.storeRef.playingSubtitleId === record.id ? $r('app.color.fluid_blue') : $r('sys.color.icon_secondary')])
-          }.width(28).height(28).type(ButtonType.Circle).backgroundColor(Color.Transparent).onClick((): void => { this.storeRef.replaySubtitle(record); })
-
-          Button() { SymbolGlyph($r('sys.symbol.doc_text')).fontSize(14).fontColor([$r('sys.color.icon_secondary')]) }
-            .width(28).height(28).type(ButtonType.Circle).backgroundColor(Color.Transparent).onClick((): void => { this.copyText(record.translatedText ?? ''); })
+              .fontColor([!this.preview && this.playingSubtitleId === record.id ? $r('app.color.fluid_blue') : $r('sys.color.icon_secondary')])
+          }.width(36).height(36).type(ButtonType.Circle).backgroundColor(Color.Transparent).accessibilityText('重播译文')
+            .onClick((): void => { this.onReplay(record.id, record.translatedText ?? ''); })
         }
       }.width('100%').alignItems(VerticalAlign.Center)
 
@@ -217,72 +200,75 @@ export struct TranscriptStreamView {
         Column({ space: 10 }) {
           ForEach(record.sentences, (sent: SubtitleSentenceItem) => {
             Column({ space: 3 }) {
-              Text(sent.source).fontSize(this.storeRef.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_secondary'))
-                .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19).width('100%')
               if (sent.translation.length > 0) {
-                Text(sent.translation).fontSize(this.storeRef.largeSubtitleFont ? 24 : 19).fontWeight(FontWeight.Medium)
-                  .fontColor($r('sys.color.font_primary')).lineHeight(this.storeRef.largeSubtitleFont ? 35 : 28).width('100%')
+                Text(sent.translation).fontSize(this.largeSubtitleFont ? 23 : 18).fontWeight(FontWeight.Bold)
+                  .fontColor($r('sys.color.font_primary')).lineHeight(this.largeSubtitleFont ? 35 : 28).width('100%')
               } else if (sent.state === 'translating') {
                 this.buildShimmer('76%', '48%', 13)
               } else if (sent.state === 'failed') {
                 Text('翻译失败').fontSize(12).fontColor($r('sys.color.font_tertiary'))
               }
+              Text(sent.source).fontSize(this.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_secondary'))
+                .lineHeight(this.largeSubtitleFont ? 23 : 19).width('100%')
             }.width('100%').alignItems(HorizontalAlign.Start)
-              .onClick((): void => { if (sent.translation.length > 0) this.storeRef.replaySentenceText(record.id, sent.translation); })
+              .onClick((): void => { if (sent.translation.length > 0) this.onReplay(record.id, sent.translation); })
           }, (sent: SubtitleSentenceItem): string => `${record.id}_${sent.idx}`)
 
           if (record.isStreamingAsr && record.unstableTail.trim().length > 0) {
-            Text(record.unstableTail).fontSize(this.storeRef.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_tertiary'))
-              .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19).width('100%')
+            Text(record.unstableTail).fontSize(this.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(this.largeSubtitleFont ? 23 : 19).width('100%')
           }
         }.width('100%').alignItems(HorizontalAlign.Start)
       } else {
+        if (record.translatedText !== null && record.translatedText.length > 0) {
+          Text(record.translatedText).fontSize(this.largeSubtitleFont ? 23 : 18).fontWeight(FontWeight.Bold)
+            .fontColor(record.isStreamingAsr ? $r('sys.color.font_secondary') : $r('sys.color.font_primary'))
+            .lineHeight(this.largeSubtitleFont ? 35 : 28).width('100%')
+        } else if (record.isTranslating && !record.isStreamingAsr) {
+          this.buildShimmer('82%', '52%', 14)
+        }
         if (record.isStreamingAsr && record.unstableTail.length > 0) {
           Text() {
             if (record.originalText.length > 0) Span(record.originalText).fontColor($r('sys.color.font_secondary'))
             Span(record.unstableTail).fontColor($r('sys.color.font_tertiary'))
-          }.fontSize(this.storeRef.largeSubtitleFont ? 16 : 13).lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19).width('100%')
+          }.fontSize(this.largeSubtitleFont ? 16 : 13).lineHeight(this.largeSubtitleFont ? 23 : 19).width('100%')
         } else {
-          Text(record.originalText).fontSize(this.storeRef.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_secondary'))
-            .lineHeight(this.storeRef.largeSubtitleFont ? 23 : 19).width('100%')
-        }
-        if (record.translatedText !== null && record.translatedText.length > 0) {
-          Text(record.translatedText).fontSize(this.storeRef.largeSubtitleFont ? 24 : 19).fontWeight(FontWeight.Medium)
-            .fontColor(record.isStreamingAsr ? $r('sys.color.font_secondary') : $r('sys.color.font_primary'))
-            .lineHeight(this.storeRef.largeSubtitleFont ? 35 : 28).width('100%')
-        } else if (record.isTranslating && !record.isStreamingAsr) {
-          this.buildShimmer('82%', '52%', 14)
+          Text(record.originalText).fontSize(this.largeSubtitleFont ? 16 : 13).fontColor($r('sys.color.font_secondary'))
+            .lineHeight(this.largeSubtitleFont ? 23 : 19).width('100%')
         }
       }
 
-      if (this.storeRef.showLatencyDebug && this.formatLatencyLine(record).length > 0) {
+      if (this.showLatencyDebug && this.formatLatencyLine(record).length > 0) {
         Text(this.formatLatencyLine(record)).fontSize(11).fontColor($r('sys.color.font_tertiary')).margin({ top: 2 })
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 13, right: 10, top: 10, bottom: 10 })
-      .border({ width: { left: 3 }, color: { left: this.shouldShowSpeakerBadge(record) ? this.getSpeakerSwatch(record).accentHex : $r('app.color.fluid_blue') } })
-      .borderRadius({ topRight: 14, bottomRight: 14 })
-      .backgroundColor(this.storeRef.playingSubtitleId === record.id ? $r('app.color.playing_highlight_bg') : Color.Transparent)
-      .animation({ duration: 220, curve: Curve.EaseOut })
-      .onClick((): void => { if (record.translatedText !== null && record.translatedText.length > 0) this.storeRef.replaySubtitle(record); })
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 12, bottom: 16 })
+      .borderRadius({ topLeft: 6, topRight: 20, bottomLeft: 20, bottomRight: 20 })
+      .backgroundColor(!this.preview && this.playingSubtitleId === record.id ?
+        $r('app.color.playing_highlight_bg') : $r('app.color.surface_card'))
+      .border({ width: 0.5, color: $r('app.color.hairline_divider') })
+      .bindContextMenu(this.copyMenu(record), ResponseType.LongPress)
+      .onClick((): void => { if (record.translatedText !== null && record.translatedText.length > 0) this.onReplay(record.id, record.translatedText); })
   }
 
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (!this.storeRef.interpretationModelsInstalled && this.storeRef.subtitles.length === 0) {
-        this.buildModelSetupEmptyState()
-      } else if (this.storeRef.subtitles.length === 0) {
-        this.buildReadyEmptyState()
+      if (this.records.length === 0) {
+        Text('示例字幕已清空').fontSize(16).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
+          .width('100%').height('100%')
       } else {
         List({ space: 14, scroller: this.scroller }) {
-          ForEach(this.storeRef.subtitles, (record: SubtitleRecord) => {
+          ForEach(this.records, (record: SubtitleRecord) => {
             ListItem() { if (record.role === 'SELF') this.buildSelfNoteItem(record); else this.buildOtherTrackItem(record); }
-          }, (record: SubtitleRecord): string => String(record.id))
+          }, (record: SubtitleRecord): string => `${this.streamId}_${record.id}`)
         }.width('100%').height('100%').scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
-          .padding({ left: 16, right: 16, top: 104, bottom: 156 })
-          .onScrollIndex((_start: number, end: number): void => { const t: number = this.storeRef.subtitles.length; this.isNearBottom = t === 0 || end >= t - 2; })
+          .padding({ left: 16, right: 16, top: 10, bottom: 14 })
+          .onDidScroll((offset: number, state: ScrollState): void => {
+            if (state === ScrollState.Scroll && offset < 0) this.isNearBottom = false;
+          })
+          .onReachEnd((): void => { this.isNearBottom = true; })
       }
 
-      if (this.storeRef.subtitles.length > 0 && !this.isNearBottom) {
+      if (this.records.length > 0 && !this.isNearBottom) {
         Button() {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(13).fontColor([$r('app.color.fluid_blue')])
@@ -290,7 +276,7 @@ export struct TranscriptStreamView {
           }.padding({ left: 12, right: 14 })
         }.height(34).type(ButtonType.Capsule).backgroundColor($r('app.color.glass_dock_bg'))
           .border({ width: 0.6, color: $r('app.color.glass_dock_border') }).shadow({ radius: 14, color: '#18000000', offsetY: 4 })
-          .margin({ right: 20, bottom: 128 }).onClick((): void => { this.scrollToLatest(); })
+          .margin({ right: 20, bottom: 14 }).onClick((): void => { this.scrollToLatest(); })
       }
     }.width('100%').height('100%')
   }

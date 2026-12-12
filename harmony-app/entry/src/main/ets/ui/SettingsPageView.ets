@@ -2,17 +2,20 @@ import {
   QWEN3_TTS_VOICES, SENSITIVITY_PRESETS, SensitivityConfig, SPEECH_SPEED_OPTIONS, SpeechSpeedConfig,
   TtsVoiceOption, VAD_SEGMENTATION_PRESETS, VadSegmentationConfig,
 } from '../model/InterpreterModels';
+import { VoiceprintEnrollSheet } from './VoiceprintEnrollSheet';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
 @ComponentV2
 export struct SettingsPageView {
+  @Local voiceSheet: boolean = false;
+  @Param onPreview: () => void = (): void => {};
   @Param onOpenModels: () => void = (): void => {};
   @Local hotwordsDraft: string = '';
   @Local advancedExpanded: boolean = false;
   private readonly storeRef = interpreterStore;
 
   aboutToAppear(): void { this.hotwordsDraft = this.storeRef.asrHotwords; }
-  private getModelSummaryBadge(): string { return this.storeRef.requiredModelsReady ? '已就绪' : (this.storeRef.isDownloadingAny ? '下载中…' : '需下载'); }
+  private getModelSummaryBadge(): string { return this.storeRef.requiredModelsReady ? '已就绪' : (this.storeRef.isDownloadingAny ? '下载中…' : (this.storeRef.interpretationModelsInstalled ? '字幕可用' : '待准备')); }
   private isVoiceSelected(v: TtsVoiceOption): boolean { return this.storeRef.ttsVoice.id === v.id; }
   private handleSelectVoice(v: TtsVoiceOption): void { this.storeRef.triggerHaptic(10); void this.storeRef.selectTtsVoice(v.id); }
 
@@ -71,9 +74,30 @@ export struct SettingsPageView {
       .onClick(onTap)
   }
 
+  @Builder
+  private voiceSettings(): void { VoiceprintEnrollSheet() }
+
   build() {
     Scroll() {
       Column({ space: 16 }) {
+        Column({ space: 8 }) {
+          this.buildSectionHeader('我的声音')
+          Row({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.waveform')).fontSize(23).fontColor([$r('app.color.fluid_blue')])
+            Column({ space: 4 }) {
+              Text('声纹与多人区分').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+              Text(this.storeRef.hasVoiceprint ? (this.storeRef.voiceprintEnabled ? '已开启本人声音过滤' : '已录入，过滤已关闭') :
+                '朗读 7 秒，让听译跳过自己的声音').fontSize(12).fontColor($r('sys.color.font_secondary'))
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('sys.color.icon_secondary')])
+          }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card'))
+            .onClick((): void => { this.voiceSheet = true; })
+            .bindSheet(this.voiceSheet, this.voiceSettings(), {
+              detents: [SheetSize.LARGE], dragBar: true, title: { title: '我的声音与多人区分' },
+              backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.voiceSheet = false; },
+            })
+        }.width('100%')
+
         Column({ space: 8 }) {
           this.buildSectionHeader('听译体验')
           Column({ space: 16 }) {
@@ -148,7 +172,7 @@ export struct SettingsPageView {
           Row({ space: 10 }) {
             Column({ space: 3 }) {
               Text('离线语音与翻译包').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-              Text('管理必需翻译包、多人抢话增强与多语播报').fontSize(12).fontColor($r('sys.color.font_secondary'))
+              Text('管理听写、翻译、声音识别与播报组件').fontSize(12).fontColor($r('sys.color.font_secondary'))
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Text(this.getModelSummaryBadge()).fontSize(12).fontWeight(FontWeight.Medium)
               .fontColor(this.storeRef.requiredModelsReady ? $r('sys.color.confirm') : $r('app.color.fluid_blue'))
@@ -215,6 +239,11 @@ export struct SettingsPageView {
               }.width('100%')
 
               Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
+
+              Button('体验示例对话').width('100%').height(44).fontSize(15)
+                .fontColor($r('app.color.fluid_blue')).backgroundColor($r('app.color.playing_highlight_bg'))
+                .enabled(!this.storeRef.isRunning && !this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark)
+                .onClick(this.onPreview)
 
               Column({ space: 4 }) {
                 Row() {

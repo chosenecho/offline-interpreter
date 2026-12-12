@@ -14,7 +14,7 @@
     },
     {
       "name": "reason_microphone",
-      "value": "用于本地实时采集环境语音与 5 秒本人声纹注册，音频全程仅在设备内存处理、零落盘不上传。"
+      "value": "用于本地实时采集环境语音与 7 秒本人声纹注册，音频全程仅在设备内存处理、零落盘不上传。"
     },
     {
       "name": "reason_background_running",
