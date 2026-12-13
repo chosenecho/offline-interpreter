@@ -15,13 +15,21 @@ function isFiller(text: string): boolean { const core: string = text.trim().repl
 
 export function deriveSmartSessionTitle(subtitles: SubtitleRecord[], createdAtMs: number): string {
   let fallback: string = '';
+  let best: string = '';
+  let score: number = -1;
   for (let i = 0; i < subtitles.length; i++) {
     const sub: SubtitleRecord = subtitles[i];
     const cand: string = (sub.translatedText !== null && sub.translatedText.trim().length > 0) ? sub.translatedText.trim() : sub.originalText.trim();
     if (cand.length === 0) continue;
     if (cand.length > fallback.length) fallback = cand;
-    if (!isFiller(cand)) return clipTitle(cand);
+    if (isFiller(cand)) continue;
+    const topic: string = cand.replace(/^(您好|你好|不好意思|打扰一下|请问一下|请问|我想知道|excuse me|hello|hi\b)[，,。！!、\s]*/i, '').trim();
+    if (isFiller(topic)) continue;
+    const rank: number = Math.min(18, topic.length) + (/\d/.test(topic) ? 5 : 0);
+    if (rank > score) { score = rank; best = topic; }
+    if (i >= 5) break;
   }
+  if (best.length > 0) return clipTitle(best);
   if (fallback.length > 0) return clipTitle(fallback);
   const d: Date = new Date(createdAtMs);
   return `${d.getMonth() + 1}月${d.getDate()}日 ${padTwo(d.getHours())}:${padTwo(d.getMinutes())} 对话`;
@@ -107,4 +115,15 @@ export function formatSessionExport(payload: StoredSessionPayload, format: Sessi
 export function buildExportFilename(title: string, ext: 'txt' | 'md'): string {
   const safe: string = title.trim().replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, '_').slice(0, 32);
   return `${safe.length > 0 ? safe : '同传对话记录'}.${ext}`;
+}
+
+export function sessionSummary(items: StoredSubtitleItem[], title: string): string {
+  const parts: string[] = [];
+  for (let i = items.length - 1; i >= 0 && parts.length < 2; i--) {
+    const line: string = items[i].translatedText?.trim() || items[i].originalText.trim();
+    if (isFiller(line) || clipTitle(line) === title || parts.includes(line)) continue;
+    parts.unshift(line);
+  }
+  const summary: string = parts.join(' · ');
+  return summary.length > 72 ? summary.slice(0, 72) + '…' : summary;
 }

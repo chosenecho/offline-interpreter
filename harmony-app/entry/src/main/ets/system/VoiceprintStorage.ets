@@ -8,9 +8,10 @@ const TAG: string = 'VoiceprintStore';
 const PREF_NAME: string = 'offline_interpreter_prefs';
 
 export interface PersistedUiSettings {
-  showOriginal: boolean; largeSubtitleFont: boolean; showLatencyDebug: boolean; speechSpeedId: string; multiSpeakerEnabled: boolean;
+  preferHuggingFace: boolean;
+  muted: boolean; showOriginal: boolean; largeSubtitleFont: boolean; showLatencyDebug: boolean; speechSpeedId: string; multiSpeakerEnabled: boolean;
   targetLangCode: string; sensitivityId: string; voiceprintEnabled: boolean; lockedSourceLang: string;
-  asrHotwords: string; vadSegmentationId: string; lastSessionId: string; ttsVoiceId: string;
+  asrHotwords: string; vadSegmentationId: string; ttsVoiceId: string;
 }
 
 export class VoiceprintStorage {
@@ -50,14 +51,17 @@ export class VoiceprintStorage {
 
   loadSettings(): PersistedUiSettings {
     const d: PersistedUiSettings = {
-      showOriginal: true, largeSubtitleFont: false, showLatencyDebug: false, speechSpeedId: 'NORMAL', multiSpeakerEnabled: true,
+      preferHuggingFace: false,
+      muted: false, showOriginal: true, largeSubtitleFont: false, showLatencyDebug: false, speechSpeedId: 'NORMAL', multiSpeakerEnabled: true,
       targetLangCode: 'zh', sensitivityId: 'STANDARD', voiceprintEnabled: true, lockedSourceLang: 'auto',
-      asrHotwords: '', vadSegmentationId: 'BALANCED', lastSessionId: '', ttsVoiceId: 'vivian',
+      asrHotwords: '', vadSegmentationId: 'BALANCED', ttsVoiceId: 'vivian',
     };
     if (this.pref === null) return d;
     try {
       const p: preferences.Preferences = this.pref;
       return {
+        preferHuggingFace: p.getSync('preferHuggingFace', false) as boolean,
+        muted: p.getSync('muted', d.muted) as boolean,
         showOriginal: p.getSync('showOriginal', d.showOriginal) as boolean,
         largeSubtitleFont: p.getSync('largeSubtitleFont', d.largeSubtitleFont) as boolean,
         showLatencyDebug: p.getSync('showLatencyDebug', d.showLatencyDebug) as boolean,
@@ -69,7 +73,6 @@ export class VoiceprintStorage {
         lockedSourceLang: p.getSync('lockedSourceLang', d.lockedSourceLang) as string,
         asrHotwords: p.getSync('asrHotwords', d.asrHotwords) as string,
         vadSegmentationId: p.getSync('vadSegmentationId', d.vadSegmentationId) as string,
-        lastSessionId: p.getSync('lastSessionId', d.lastSessionId) as string,
         ttsVoiceId: p.getSync('ttsVoiceId', d.ttsVoiceId) as string,
       };
     } catch (_e) { return d; }

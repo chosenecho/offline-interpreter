@@ -14,6 +14,8 @@ export function showResumeControl(paused: boolean, action: SessionAction): boole
 
 @ObservedV2
 export class SessionControl {
+  requestSession: ((id: string, listen: boolean) => void) | null = null;
+  historyBack: (() => void) | null = null;
   @Trace reviewId: string = '';
 
   // Only the conversation explicitly opened in history may be continued.

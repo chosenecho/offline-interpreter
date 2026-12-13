@@ -1,5 +1,5 @@
 import { SegmentButtonV2Items, TabSegmentButtonV2 } from '@kit.ArkUI';
-import { LanguageOption, SOURCE_LANG_OPTIONS, SourceLangOption, SUPPORTED_LANGUAGES } from '../model/InterpreterModels';
+import { supportsOfflineSpeech, LanguageOption, SOURCE_LANG_OPTIONS, SourceLangOption, SUPPORTED_LANGUAGES } from '../model/InterpreterModels';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
 @ComponentV2
@@ -37,17 +37,20 @@ export struct LanguagePopover {
   @Builder
   private option(label: string, code: string, selected: boolean, onTap: () => void): void {
     Row({ space: 14 }) {
-      Text(code === 'auto' ? 'A' : code.toUpperCase()).fontSize(12).fontWeight(FontWeight.Bold)
+      Text(code === 'auto' ? 'A' : code.toUpperCase()).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontWeight(FontWeight.Bold)
         .fontColor(selected ? $r('app.color.accent') : $r('sys.color.font_secondary'))
         .textAlign(TextAlign.Center).width(38).height(32).borderRadius(10).backgroundColor($r('app.color.surface_elevated'))
-      Text(label).layoutWeight(1).fontSize(16).fontWeight(selected ? FontWeight.Bold : FontWeight.Regular)
+      Text(label).layoutWeight(1).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(selected ? FontWeight.Bold : FontWeight.Regular)
         .fontColor(selected ? $r('app.color.accent') : $r('sys.color.font_primary'))
+      if (!this.pickingSource && supportsOfflineSpeech(code)) {
+        Text('可播报').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted'))
+      }
       if (selected) {
         SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(20).fontColor([$r('app.color.accent')])
       }
     }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 14, right: 16, top: 8, bottom: 8 }).borderRadius(16)
       .backgroundColor(selected ? $r('app.color.playing_highlight_bg') : Color.Transparent)
-      .accessibilityGroup(true).accessibilityText(label + (selected ? '，已选中' : '')).onClick(onTap)
+      .accessibilityGroup(true).accessibilityText(label + (!this.pickingSource && supportsOfflineSpeech(code) ? '，可播报' : '') + (selected ? '，已选中' : '')).onClick(onTap)
   }
 
   build() {
@@ -57,6 +60,10 @@ export struct LanguagePopover {
         $selectedIndex: (index: number): void => { this.switchSide(index === 0); },
       }).width('100%')
 
+      if (!this.pickingSource) {
+        Text('未标注「可播报」的语言仅显示字幕。')
+          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted')).width('100%')
+      }
       List({ scroller: this.scroller, space: 2 }) {
         if (this.pickingSource) {
           ForEach(SOURCE_LANG_OPTIONS, (opt: SourceLangOption) => {

@@ -32,6 +32,7 @@ export struct TranscriptStreamView {
   @Param records: SubtitleRecord[] = [];
   @Param bilingual: boolean = true;
   @Param emptyLabel: string = '等待下一句…';
+  @Param speechSupported: boolean = false;
   @Param preview: boolean = false;
   @Param speakerProfiles: SessionSpeakerItem[] = [];
   @Param playingSubtitleId: number | null = null;
@@ -41,6 +42,7 @@ export struct TranscriptStreamView {
   @Param onStop: () => void = (): void => {};
   @Param onReplay: (id: number, text: string, key: string) => void = (_id: number, _text: string, _key: string): void => {};
 
+  @Local seenCount: number = 0;
   @Local isNearBottom: boolean = true;
   @Local opened: string = '';
   private firstVisible: number = 0;
@@ -235,7 +237,7 @@ export struct TranscriptStreamView {
             $r('app.color.playing_highlight_bg') : Color.Transparent)
           .onClick((): void => {
             if (this.playingSubtitleId === id && this.playingKey === key) this.onStop();
-            else this.onReplay(id, caption.translation, key);
+            else if (this.speechSupported) this.onReplay(id, caption.translation, key);
           })
       } else if (caption.pending) {
         this.buildShimmer('76%', '48%', 13)
@@ -296,7 +298,7 @@ export struct TranscriptStreamView {
             this.caption(new LiveCaption(record), record.id, record.id.toString())
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (!this.preview && this.replayText(record).length > 0) {
+        if (!this.preview && this.speechSupported && this.replayText(record).length > 0) {
           PlaybackButton({
             active: this.playingSubtitleId === record.id, controlId: 'replay_' + record.id.toString(),
             label: '播放译文，' + this.replayText(record),
@@ -320,7 +322,7 @@ export struct TranscriptStreamView {
   }
 
   build() {
-    Stack({ alignContent: Alignment.BottomEnd }) {
+    Column() {
       if (this.records.length === 0) {
         Text(this.emptyLabel).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
           .width('100%').height('100%')
@@ -329,11 +331,14 @@ export struct TranscriptStreamView {
           ForEach(this.records, (record: SubtitleRecord) => {
             ListItem() { if (record.role === 'SELF') this.buildSelfNoteItem(record); else this.buildOtherTrackItem(record); }
           }, (record: SubtitleRecord): string => `${this.streamId}_${record.id}`)
-        }.width('100%').height('100%').scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
           .padding({ left: 16, right: 16, top: 16, bottom: 22 })
           .onScrollIndex((first: number): void => { this.firstVisible = first; })
           .onDidScroll((offset: number, state: ScrollState): void => {
-            if (state === ScrollState.Scroll && offset < 0) this.isNearBottom = false;
+            if (state === ScrollState.Scroll && offset < 0 && this.isNearBottom) {
+              this.seenCount = this.records.length;
+              this.isNearBottom = false;
+            }
           })
           .onReachEnd((): void => { this.isNearBottom = true; })
       }
@@ -342,11 +347,11 @@ export struct TranscriptStreamView {
         Button() {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(13).fontColor([$r('app.color.accent')])
-            Text('回到最新').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+            Text(this.records.length > this.seenCount ? (this.records.length - this.seenCount) + ' 条新字幕' : '回到最新').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
           }.padding({ left: 12, right: 14 })
         }.height(44).type(ButtonType.Capsule).backgroundColor($r('app.color.floating_bg'))
           .border({ width: 0.6, color: $r('app.color.floating_border') }).shadow({ radius: 14, color: '#18000000', offsetY: 4 })
-          .margin({ right: 20, bottom: 14 }).onClick((): void => { this.scrollToLatest(); })
+          .margin({ top: 4, bottom: 6 }).onClick((): void => { this.scrollToLatest(); })
       }
     }.width('100%').height('100%')
   }

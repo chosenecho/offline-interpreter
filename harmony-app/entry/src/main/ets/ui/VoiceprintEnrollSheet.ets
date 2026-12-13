@@ -34,9 +34,9 @@ export struct VoiceprintEnrollSheet {
     Column({ space: 4 }) {
       Row({ space: 6 }) {
         Column().width(6).height(6).borderRadius(3).backgroundColor(active ? $r('app.color.accent') : $r('sys.color.font_tertiary'))
-        Text(badge).fontSize(13).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.accent') : $r('sys.color.font_secondary'))
+        Text(badge).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.accent') : $r('sys.color.font_secondary'))
       }
-      Text(sentence).fontSize(14).fontWeight(active ? FontWeight.Medium : FontWeight.Regular)
+      Text(sentence).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(active ? FontWeight.Medium : FontWeight.Regular)
         .fontColor(active ? $r('sys.color.font_primary') : $r('sys.color.font_secondary')).lineHeight(20).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 12, right: 12, top: 10, bottom: 10 }).borderRadius(14)
       .backgroundColor(active ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
@@ -48,8 +48,8 @@ export struct VoiceprintEnrollSheet {
   private buildSwitchRow(title: string, desc: string, isOn: boolean, onChange: (v: boolean) => void): void {
     Row({ space: 12 }) {
       Column({ space: 2 }) {
-        Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-        Text(desc).fontSize(13).fontColor($r('sys.color.font_secondary'))
+        Text(title).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+        Text(desc).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Toggle({ type: ToggleType.Switch, isOn: isOn }).selectedColor($r('app.color.accent')).onChange(onChange)
     }.width('100%')
@@ -58,7 +58,7 @@ export struct VoiceprintEnrollSheet {
   build() {
     Scroll() {
       Column({ space: 16 }) {
-        Text('录 7 秒你的声音，之后你说话时不会重复翻译和播报').fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
+        Text('录 7 秒你的声音，之后你说话时不会重复翻译和播报').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
 
         Stack({ alignContent: Alignment.Center }) {
           Column().width(114).height(114).borderRadius(57).backgroundColor($r('app.color.signal_glow'))
@@ -73,12 +73,12 @@ export struct VoiceprintEnrollSheet {
 
           Column({ space: 2 }) {
             if (this.storeRef.enrolling) {
-              Text(`${this.remainingSec()}s`).fontSize(26).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
-              Text(this.isSecondHalf() ? '请读英文' : '请读中文').fontSize(11).fontColor($r('sys.color.font_secondary'))
+              Text(`${this.remainingSec()}s`).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(26).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
+              Text(this.isSecondHalf() ? '请读英文' : '请读中文').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
             } else {
               SymbolGlyph(this.storeRef.hasVoiceprint ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.waveform'))
                 .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('sys.color.confirm') : $r('app.color.accent')])
-              Text(this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontSize(11).fontColor($r('sys.color.font_secondary'))
+              Text(this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
             }
           }.alignItems(HorizontalAlign.Center)
         }.width('100%').height(120)
@@ -89,21 +89,27 @@ export struct VoiceprintEnrollSheet {
         }.width('100%')
 
         if (this.storeRef.enrollError || this.storeRef.enrolling) {
-          Text(this.storeRef.enrollStatus).fontSize(13)
+          Text(this.storeRef.enrollStatus).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13)
             .fontColor(this.storeRef.enrollError ? $r('sys.color.warning') : $r('sys.color.font_secondary'))
             .textAlign(TextAlign.Center).width('100%')
         }
 
         Row({ space: 10 }) {
           Button(this.storeRef.enrolling ? `正在录制 ${this.remainingSec()}s…` : (this.storeRef.hasVoiceprint ? '重新录制 7 秒' : '开始录制 7 秒声音'))
-            .layoutWeight(1).height(44).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+            .layoutWeight(1).height(44).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
             .backgroundColor($r('app.color.action_fill')).enabled(!this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
             .onClick((): void => { this.requestEnrollment(); })
 
           if (this.storeRef.hasVoiceprint && !this.storeRef.enrolling) {
-            Button('删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontSize(14)
+            Button('删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
               .fontColor($r('app.color.danger_solid')).backgroundColor($r('app.color.danger_soft'))
-              .onClick((): void => { this.storeRef.deleteSelfVoiceprint(); this.storeRef.showTransientNotice('已删除你的声音记录', 'info', 1600); })
+              .onClick((): void => { this.getUIContext().showAlertDialog({
+                  title: '删除我的声纹？', message: '删除后将不再过滤你的声音。再次使用需要重新录入，已有对话不会删除。',
+                  primaryButton: { value: '取消', action: (): void => {} },
+                  secondaryButton: { value: '删除', fontColor: $r('sys.color.warning'), action: (): void => {
+                    this.storeRef.deleteSelfVoiceprint();
+                  } },
+                }); })
           }
         }.width('100%')
 

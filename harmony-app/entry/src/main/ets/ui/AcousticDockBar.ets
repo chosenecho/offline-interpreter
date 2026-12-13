@@ -137,7 +137,7 @@ export struct AcousticDockBar {
           pausable: this.storeRef.isRunning && !this.storeRef.isPaused && !this.storeRef.captureStopPending,
           output: this.storeRef.isRunning && this.storeRef.thermalTier !== 'HOT' &&
             !this.storeRef.playbackModelNoticeVisible && !this.storeRef.captureStopPending ?
-            (this.storeRef.isMuted ? '自动播报已关' : '自动播报已开') : '',
+            (!this.storeRef.targetLang.supportsTts ? '仅字幕' : (this.storeRef.isMuted ? '自动播报已关' : '自动播报已开')) : '',
         })
       } else {
         Button() {
@@ -151,7 +151,7 @@ export struct AcousticDockBar {
                 SymbolGlyph($r('sys.symbol.mic_fill')).fontSize(32).fontColor([Color.White])
               }
             }.width(94).height(94).borderRadius(47).backgroundColor($r('app.color.signal_glow'))
-            Text('开始听译').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
+            Text(this.storeRef.initialized && (!this.storeRef.hasMicPermission || !this.storeRef.interpretationModelsInstalled) ? '准备听译' : '开始听译').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
           }.padding(8)
         }.id('btn_interpret').type(ButtonType.Normal).borderRadius(52).backgroundColor(Color.Transparent)
           .enabled(this.storeRef.initialized && !this.busy && !this.storeRef.isReplayingBenchmark && !this.storeRef.enrolling)
