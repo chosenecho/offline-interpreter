@@ -1,4 +1,5 @@
 import { abilityAccessCtrl, AbilityConstant, bundleManager, common, Permissions, Want } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -10,7 +11,7 @@ import { CoreSessionEventCallbacks, NativeCoreSessionBridge, toEngineStatusSumma
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
-  AudioRouteInfo, EngineStatusSummary, findLanguageOption, findSensitivityConfig, findSpeechSpeedConfig,
+  AudioRouteInfo, EngineStatusSummary, supportsOfflineSpeech, findLanguageOption, findSensitivityConfig, findSpeechSpeedConfig,
   findTtsVoice, findVadSegmentationConfig, InterpretationSessionMeta, LanguageOption, ModelDownloadStatus,
   normalizeSourceLangLock, OfflineModelCatalogItem, SensitivityConfig, SessionExportFormat, SessionSpeakerItem,
   SourceLangLockCode, SpeechSpeedConfig, StoredSessionPayload, StoredSubtitleItem, StoredSubtitleSentenceItem,
@@ -18,7 +19,7 @@ import {
   VadSegmentationPresetId,
 } from '../model/InterpreterModels';
 import { BackgroundSessionController } from '../system/BackgroundSessionController';
-import { buildExportFilename, deriveSmartSessionTitle, formatSessionExport, SessionStorage } from '../system/SessionStorage';
+import { buildExportFilename, deriveSmartSessionTitle, formatSessionExport, SessionChange, SessionStorage } from '../system/SessionStorage';
 import { ThermalMonitor } from '../system/ThermalMonitor';
 import { PersistedUiSettings, VoiceprintStorage } from '../system/VoiceprintStorage';
 
@@ -32,6 +33,7 @@ export class InterpreterAppStore {
   @Trace public isRunning: boolean = false;
   @Trace public isPaused: boolean = false;
   @Trace public captureStopPending: boolean = false;
+  @Trace public preferHuggingFace: boolean = false;
   @Trace public isMuted: boolean = false;
   @Trace public liveAudioLevel: number = 0;
   @Trace public sessionElapsedSec: number = 0;
@@ -222,6 +224,8 @@ export class InterpreterAppStore {
     this.sessions = this.sessionStorage.listSessions();
 
     const saved: PersistedUiSettings = this.storage.loadSettings();
+    this.preferHuggingFace = saved.preferHuggingFace;
+    this.isMuted = saved.muted;
     this.showOriginal = saved.showOriginal;
     this.largeSubtitleFont = saved.largeSubtitleFont; this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId); this.ttsVoice = findTtsVoice(saved.ttsVoiceId);
@@ -234,7 +238,7 @@ export class InterpreterAppStore {
     this.pushConfigToCore();
     this.core.setSelfVoiceprints(this.storage.loadVoiceprints());
     this.routeInfo = this.core.queryRouteInfo();
-    this.restoreLastSessionOnColdStart(saved.lastSessionId);
+    this.startFreshSessionMeta();
 
     if (!this.modelListenerInstalled) {
       this.modelListenerInstalled = true;
@@ -511,7 +515,8 @@ export class InterpreterAppStore {
 
   toggleMute(): void {
     this.isMuted = !this.isMuted; this.pushConfigToCore();
-    this.showTransientNotice(this.isMuted ? '自动播报已关闭，可点译文重播' : '自动播报已开启', 'info', 1600);
+    void this.storage.saveBool('muted', this.isMuted);
+    this.showTransientNotice(this.isMuted ? '中英译文自动播报已关闭' : '中英译文自动播报已开启', 'info', 1600);
   }
 
   private syncElapsedSecondsNow(): void {
@@ -701,32 +706,42 @@ export class InterpreterAppStore {
     this.canUndoClear = false;
   }
 
-  renameSpeaker(speakerId: string, newName: string): void {
-    if (!this.core.renameSpeaker(speakerId, newName)) return;
+  renameSpeaker(speakerId: string, newName: string): boolean {
+    if (!this.core.renameSpeaker(speakerId, newName)) return false;
     this.unmodifiedReviewId = '';
     const trimmed: string = newName.trim();
     this.speakerProfiles = this.speakerProfiles.map((p: SessionSpeakerItem): SessionSpeakerItem =>
       p.id !== speakerId ? p : { id: p.id, defaultLabel: p.defaultLabel, customName: trimmed.length > 0 ? trimmed : null, colorIndex: p.colorIndex, sampleCount: p.sampleCount }
     );
-    this.persistCurrentSessionNow();
+    return this.persistCurrentSessionNow();
   }
 
-  mergeSpeakers(fromId: string, intoId: string): void { if (this.core.mergeSpeakers(fromId, intoId)) this.scheduleSessionPersist(); }
+  mergeSpeakers(fromId: string, intoId: string): boolean {
+    if (!this.core.mergeSpeakers(fromId, intoId)) return false;
+    this.scheduleSessionPersist();
+    return true;
+  }
 
-  async replaySentenceText(recordId: number, text: string, key: string): Promise<void> {
+  async replaySentenceText(recordId: number, text: string, key: string, lang: TargetLangCode = this.targetLang.code): Promise<void> {
     const clean = text.trim();
-    if (!clean) return;
+    if (!clean || !supportsOfflineSpeech(lang)) return;
     const owner = this.currentSessionId;
     const notice = await this.manualPlayback(recordId, key, '', (): NativeManualPlaybackRequest =>
-      this.core.replayText(clean, this.targetLang.code, recordId));
+      this.core.replayText(clean, lang, recordId));
     if (notice && owner === this.currentSessionId) {
       this.showTransientNotice(notice, 'warn');
       this.modelRepairActionVisible = !this.modelManager.isKindReady('QWEN3_TTS_0_6B') || notice === CHECK_VOICE_PACKAGE;
     }
   }
 
-  async downloadAllRequired(): Promise<void> { await this.modelManager.downloadAllRequired(); await this.reloadEngines(); }
-  async downloadSingleModel(spec: OfflineModelCatalogItem): Promise<void> { if (await this.modelManager.downloadModel(spec)) await this.reloadEngines(); }
+  setDownloadSource(preferHuggingFace: boolean): void {
+    if (this.isDownloadingAny || this.preferHuggingFace === preferHuggingFace) return;
+    this.preferHuggingFace = preferHuggingFace;
+    void this.storage.saveBool('preferHuggingFace', preferHuggingFace);
+  }
+
+  async downloadAllRequired(): Promise<void> { await this.modelManager.downloadAllRequired(this.preferHuggingFace); await this.reloadEngines(); }
+  async downloadSingleModel(spec: OfflineModelCatalogItem): Promise<void> { if (await this.modelManager.downloadModel(spec, this.preferHuggingFace)) await this.reloadEngines(); }
   deleteSingleModel(spec: OfflineModelCatalogItem): void { this.modelManager.deleteModel(spec); void this.reloadEngines(); }
 
   triggerHaptic(durationMs: number = 30): void {
@@ -742,13 +757,7 @@ export class InterpreterAppStore {
     this.currentSessionCreatedAtMs = Date.now(); this.currentSessionTitle = ''; this.hasCustomSessionTitle = false;
   }
 
-  private restoreLastSessionOnColdStart(savedLastId: string): void {
-    let loaded: StoredSessionPayload | null = savedLastId.trim().length > 0 ? this.sessionStorage.loadSession(savedLastId.trim()) : null;
-    if (loaded === null && this.sessions.length > 0) loaded = this.sessionStorage.loadSession(this.sessions[0].id);
-    if (loaded !== null) this.applyRestoredSession(loaded, false); else this.startFreshSessionMeta();
-  }
-
-  private applyRestoredSession(loaded: StoredSessionPayload, persistLangPref: boolean): void {
+  private applyRestoredSession(loaded: StoredSessionPayload): void {
     this.cancelScheduledPersist(); this.clearSessionUndo(); this.clearPlaybackNotice();
     this.unmodifiedReviewId = loaded.meta.id;
     this.currentSessionId = loaded.meta.id; this.currentSessionCreatedAtMs = loaded.meta.createdAtMs;
@@ -757,8 +766,7 @@ export class InterpreterAppStore {
     this.elapsedBaseSec = this.sessionElapsedSec; this.elapsedAnchorMs = 0;
     this.targetLang = findLanguageOption(loaded.meta.targetLangCode);
     this.pushConfigToCore();
-    if (persistLangPref) void this.storage.saveString('targetLangCode', this.targetLang.code);
-    void this.storage.saveString('lastSessionId', loaded.meta.id);
+    void this.storage.saveString('targetLangCode', this.targetLang.code);
 
     const restored: SubtitleRecord[] = loaded.subtitles.map((it: StoredSubtitleItem): SubtitleRecord => {
       const rec: SubtitleRecord = new SubtitleRecord(it.id, it.role, it.detectedLang, it.originalText, it.translatedText, false, it.speakerId, null, null, it.timestampMs);
@@ -801,7 +809,6 @@ export class InterpreterAppStore {
     try {
       this.sessionStorage.saveSession(owner, title, this.currentSessionCreatedAtMs, this.targetLang.code, this.subtitles, this.speakerProfiles, this.sessionElapsedSec);
       this.currentSessionTitle = title; this.sessions = this.sessionStorage.listSessions();
-      void this.storage.saveString('lastSessionId', owner);
       return true;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'Save session failed: %{public}s', JSON.stringify(err));
@@ -814,7 +821,6 @@ export class InterpreterAppStore {
     this.startFreshSessionMeta(); this.sessionElapsedSec = 0; this.elapsedBaseSec = 0; this.elapsedAnchorMs = 0;
     this.subtitles = []; this.speakerProfiles = []; this.skipSubtitlesPersistCount++; this.skipSpeakersPersistCount++;
     this.core.loadRecords([], []);
-    void this.storage.saveString('lastSessionId', '');
   }
 
   createNewSession(): Promise<boolean> {
@@ -830,10 +836,10 @@ export class InterpreterAppStore {
     this.revokeControlIntent();
     return this.sequence<boolean>(async (): Promise<boolean> => {
       if (sessionId === this.currentSessionId) return true;
-      if (!(await this.stopOwned(true))) return false;
       const loaded: StoredSessionPayload | null = this.sessionStorage.loadSession(sessionId);
-      if (loaded === null) { this.showTransientNotice('该对话记录已不存在', 'warn', 1600); this.sessions = this.sessionStorage.listSessions(); return false; }
-      this.applyRestoredSession(loaded, true); return true;
+      if (loaded === null || loaded.meta.trashed) { this.showTransientNotice('该对话记录已不存在', 'warn', 1600); this.sessions = this.sessionStorage.listSessions(); return false; }
+      if (!(await this.stopOwned(true))) return false;
+      this.applyRestoredSession(loaded); return true;
     });
   }
 
@@ -880,9 +886,30 @@ export class InterpreterAppStore {
     });
   }
 
-  searchSessions(query: string): InterpretationSessionMeta[] { return this.sessionStorage.searchSessions(query, this.sessions); }
+  organizeSessions(ids: string[], change: SessionChange): Promise<boolean> {
+    return this.sequence<boolean>(async (): Promise<boolean> => {
+      const active: boolean = ids.includes(this.currentSessionId) && change.trashed === true;
+      if (active && (this.isRunning || this.captureStopPending)) {
+        this.showTransientNotice('请先结束当前听译再移入回收站', 'warn');
+        return false;
+      }
+      if (active && !this.persistCurrentSessionNow()) return false;
+      try {
+        this.sessions = this.sessionStorage.organize(ids, change);
+        return true;
+      } catch (_err) {
+        this.sessions = this.sessionStorage.listSessions();
+        this.showTransientNotice('部分记录未能更新，请检查列表后重试', 'warn');
+        return false;
+      } finally {
+        if (active && this.sessions.some((m: InterpretationSessionMeta): boolean => m.id === this.currentSessionId && m.trashed === true)) {
+          this.applyEmptySession();
+        }
+      }
+    });
+  }
 
-  getSessionPayloadForExport(sessionId: string): StoredSessionPayload | null {
+  readSessionSnapshot(sessionId: string): StoredSessionPayload | null {
     if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
       const subs: StoredSubtitleItem[] = this.subtitles.map((s: SubtitleRecord): StoredSubtitleItem => ({
         id: s.id, role: s.role, detectedLang: s.detectedLang, originalText: s.originalText,
@@ -897,7 +924,7 @@ export class InterpreterAppStore {
   }
 
   async copySessionToClipboard(sessionId: string, format: SessionExportFormat): Promise<boolean> {
-    const payload: StoredSessionPayload | null = this.getSessionPayloadForExport(sessionId);
+    const payload: StoredSessionPayload | null = this.readSessionSnapshot(sessionId);
     const text: string = (payload !== null && payload.subtitles.length > 0) ? formatSessionExport(payload, format) : '';
     if (text.trim().length === 0) { this.showTransientNotice('该对话暂无可复制内容', 'warn', 1600); return false; }
     try {
@@ -911,10 +938,29 @@ export class InterpreterAppStore {
 
   async exportSessionToFile(sessionId: string, format: SessionExportFormat, ext: 'txt' | 'md'): Promise<boolean> {
     if (this.context === null) return false;
-    const payload: StoredSessionPayload | null = this.getSessionPayloadForExport(sessionId);
+    const payload: StoredSessionPayload | null = this.readSessionSnapshot(sessionId);
     if (payload === null || payload.subtitles.length === 0) { this.showTransientNotice('该对话暂无可导出内容', 'warn', 1600); return false; }
     const content: string = formatSessionExport(payload, format);
-    const filename: string = buildExportFilename(payload.meta.title, ext);
+    return this.saveDocument(content, buildExportFilename(payload.meta.title, ext), ext);
+  }
+
+  async exportSelection(ids: string[]): Promise<boolean> {
+    if (!ids.length) return false;
+    const sections: string[] = [];
+    for (const id of ids) {
+      const item: StoredSessionPayload | null = this.readSessionSnapshot(id);
+      if (!item || item.meta.trashed) {
+        this.showTransientNotice('有记录无法读取，未导出文件', 'warn');
+        return false;
+      }
+      sections.push(formatSessionExport(item, 'MARKDOWN_FULL'));
+      if (sections.length % 6 === 0) await new Promise<void>((resolve): void => { setTimeout(resolve, 1); });
+    }
+    return this.saveDocument(sections.join('\n\n---\n\n'), '听译记录-' + ids.length + '场.md', 'md');
+  }
+
+  private async saveDocument(content: string, filename: string, ext: 'txt' | 'md'): Promise<boolean> {
+    if (this.context === null) return false;
     try {
       const saveOpts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       saveOpts.newFileNames = [filename];
@@ -922,11 +968,15 @@ export class InterpreterAppStore {
       const uris: Array<string> = await new picker.DocumentViewPicker(this.context).save(saveOpts);
       if (uris.length === 0) return false;
       const file: fileIo.File = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      try { fileIo.writeSync(file.fd, content); } finally { fileIo.closeSync(file); }
+      try {
+        const bytes: Uint8Array = new util.TextEncoder().encodeInto(content);
+        const data: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        if (fileIo.writeSync(file.fd, data) !== bytes.byteLength) throw new Error('Incomplete export');
+      } finally { fileIo.closeSync(file); }
       this.triggerHaptic(14); this.showTransientNotice(`已导出 ${filename}`, 'ok', 2000); return true;
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'exportSessionToFile failed: %{public}s', JSON.stringify(err));
-      this.showTransientNotice('导出取消或写入失败', 'warn', 1800); return false;
+      this.showTransientNotice('未保存导出文件', 'info', 1800); return false;
     }
   }
 

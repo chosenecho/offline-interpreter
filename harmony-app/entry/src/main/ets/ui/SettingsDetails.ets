@@ -22,9 +22,9 @@ export struct HotwordsPage {
     Scroll() {
       Column({ space: 16 }) {
         Text('输入人名、公司名或行业词，多个词用逗号隔开。返回时自动保存，清空可移除全部词。')
-          .fontSize(14).fontColor($r('sys.color.font_secondary')).width('100%')
+          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.font_secondary')).width('100%')
         TextArea({ text: this.draft, placeholder: '例如，星辰科技，林晓' }).height(152).borderRadius(20)
-          .fontSize(16).padding(16).backgroundColor($r('app.color.surface_card')).enterKeyType(EnterKeyType.Done)
+          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).padding(16).backgroundColor($r('app.color.surface_card')).enterKeyType(EnterKeyType.Done)
           .onChange((value: string): void => { this.draft = value; })
           .onBlur((): void => { this.save(); }).onSubmit((): void => { this.save(); })
         Button('完成').height(48).width('100%').backgroundColor($r('app.color.action_fill')).fontColor($r('app.color.canvas_bg'))
@@ -50,8 +50,8 @@ export struct AdvancedSettingsPage {
       Column({ space: 20 }) {
         Column({ space: 8 }) {
           Column({ space: 6 }) {
-            Text('停顿多久算说完一句').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-            Text(this.storeRef.vadSegmentation.detail).fontSize(14).fontColor($r('app.color.accent'))
+            Text('停顿多久算说完一句').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+            Text(this.storeRef.vadSegmentation.detail).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('app.color.accent'))
           }.width('100%').alignItems(HorizontalAlign.Start)
           TabSegmentButtonV2({
             items: this.pauses, selectedIndex: VAD_SEGMENTATION_PRESETS.findIndex(
@@ -61,7 +61,7 @@ export struct AdvancedSettingsPage {
         }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card'))
 
         Column({ space: 8 }) {
-          Text('辨认我声音的严格度').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).width('100%')
+          Text('辨认我声音的严格度').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).width('100%')
           TabSegmentButtonV2({
             items: this.sensitivities, selectedIndex: SENSITIVITY_PRESETS.findIndex(
               (preset: SensitivityConfig): boolean => preset.id === this.storeRef.sensitivity.id),
@@ -80,9 +80,9 @@ export struct AdvancedSettingsPage {
   @Builder
   private buildStatusRow(label: string, valText: string): void {
     Row({ space: 10 }) {
-      Text(label).fontSize(13).fontColor($r('sys.color.font_secondary'))
+      Text(label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary'))
       Blank()
-      Text(valText).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+      Text(valText).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
         .textAlign(TextAlign.End).constraintSize({ maxWidth: '62%' })
     }.width('100%').padding({ top: 4, bottom: 4 })
   }
@@ -93,8 +93,8 @@ export struct AdvancedSettingsPage {
       Column({ space: 20 }) {
         Row({ space: 12 }) {
           Column({ space: 2 }) {
-            Text('显示翻译耗时').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-            Text('在每条字幕下方显示听写和翻译用时').fontSize(14).fontColor($r('sys.color.font_secondary'))
+            Text('显示翻译耗时').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+            Text('在每条字幕下方显示听写和翻译用时').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.font_secondary'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           Toggle({ type: ToggleType.Switch, isOn: this.storeRef.showLatencyDebug })
             .selectedColor($r('app.color.accent')).onChange((isOn: boolean): void => { this.storeRef.setShowLatencyDebug(isOn); })
@@ -102,10 +102,10 @@ export struct AdvancedSettingsPage {
 
         Column({ space: 12 }) {
           Column({ space: 2 }) {
-            Text('离线回放评测').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-            Text(this.storeRef.replayStatusText.length > 0 ? this.storeRef.replayStatusText : '回放 files/replay/*.pcm 并导出基线指标').fontSize(14).fontColor($r('sys.color.font_secondary'))
+            Text('离线回放评测').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+            Text(this.storeRef.replayStatusText.length > 0 ? this.storeRef.replayStatusText : '回放 files/replay/*.pcm 并导出基线指标').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.font_secondary'))
           }.width('100%').alignItems(HorizontalAlign.Start)
-          Button(this.storeRef.isReplayingBenchmark ? '回放中…' : '运行回放').width('100%').height(44).type(ButtonType.Capsule).fontSize(14)
+          Button(this.storeRef.isReplayingBenchmark ? '回放中…' : '运行回放').width('100%').height(44).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
             .fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg')).backgroundColor($r('app.color.action_fill'))
             .enabled(!this.storeRef.isRunning && !this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && (this.storeRef.enginesReady || this.storeRef.enginesSleepingForIdle))
             .padding({ left: 14, right: 14 }).onClick((): void => { this.storeRef.runOfflineReplayBenchmark('all'); })
@@ -113,10 +113,10 @@ export struct AdvancedSettingsPage {
 
         Column({ space: 4 }) {
           Row() {
-            Text('当前运行状态').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+            Text('当前运行状态').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
             Blank()
             Text(this.storeRef.enginesReady ? '正常' : (this.storeRef.enginesSleepingForIdle ? '休眠省电' : '未就绪'))
-              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.storeRef.enginesReady ? $r('sys.color.confirm') : $r('sys.color.font_secondary'))
+              .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.storeRef.enginesReady ? $r('sys.color.confirm') : $r('sys.color.font_secondary'))
           }.width('100%').margin({ bottom: 4 })
           this.buildStatusRow('收音麦克风', this.storeRef.routeInfo.isMicLocked ? '手机内置麦克风' : '系统默认')
           this.buildStatusRow('多人抢话切分', this.storeRef.engineStatus.segmenterBackend)

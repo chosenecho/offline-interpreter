@@ -22,6 +22,7 @@ export struct ListeningActions {
   @Param changingPause: boolean = false;
   @Param canClear: boolean = false;
   @Param bilingual: boolean = true;
+  @Param speechSupported: boolean = false;
   @Param muted: boolean = false;
   @Param onEnd: () => void = (): void => {};
   @Param onClear: () => boolean = (): boolean => false;
@@ -100,8 +101,10 @@ export struct ListeningActions {
     Scroll() {
       Column() {
         if (!this.preview) {
-          this.menuAction('speech', $r('sys.symbol.speaker_wave_2'), '自动播报', this.onMute)
-          Divider().color($r('app.color.hairline_divider')).margin({ top: 4, bottom: 4 }).width('88%')
+          if (this.speechSupported) {
+            this.menuAction('speech', $r('sys.symbol.speaker_wave_2'), '自动播报', this.onMute)
+            Divider().color($r('app.color.hairline_divider')).margin({ top: 4, bottom: 4 }).width('88%')
+          }
           this.menuAction('history', $r('sys.symbol.doc_text'), '会话记录', this.onHistory)
           this.menuAction('settings', $r('sys.symbol.gearshape'), '设置', this.onSettings)
         } else {

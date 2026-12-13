@@ -3,17 +3,25 @@ import { CoreSessionEventCallbacks, NativeCoreSessionBridge } from '../main/ets/
 import { AudioRouteInfo, InterpretationSessionMeta, SessionSpeakerItem, StoredSessionPayload,
   SubtitleRecord, TargetLangCode } from '../main/ets/model/InterpreterModels';
 import { SessionControl } from '../main/ets/model/SessionControl';
-import { SessionStorage } from '../main/ets/system/SessionStorage';
+import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, matchLines } from '../main/ets/model/SessionLibrary';
+import { deriveSmartSessionTitle, sessionSummary } from '../main/ets/model/SessionUtils';
+import { SessionChange, SessionStorage } from '../main/ets/system/SessionStorage';
 import { InterpreterAppStore } from '../main/ets/viewmodel/InterpreterState';
 
 class History extends SessionStorage {
   writes: string[] = [];
   failDelete: boolean = false;
   failSave: boolean = false;
+  trash: string[] = [];
+  organize(ids: string[], change: SessionChange): InterpretationSessionMeta[] {
+    if (change.trashed === true) this.trash = this.trash.concat(ids);
+    if (change.trashed === false) this.trash = this.trash.filter((id: string): boolean => !ids.includes(id));
+    return ids.map((id: string): InterpretationSessionMeta => this.loadSession(id).meta);
+  }
 
   loadSession(id: string): StoredSessionPayload {
     return {
-      meta: { id, title: 'Meeting', createdAtMs: 1, updatedAtMs: 2, durationSec: 180,
+      meta: { id, trashed: this.trash.includes(id), title: 'Meeting', createdAtMs: 1, updatedAtMs: 2, durationSec: 180,
         targetLangCode: 'zh', previewText: 'Hello', itemCount: 1 },
       subtitles: [{ id: 1, role: 'OTHER', detectedLang: 'en', originalText: 'Hello',
         translatedText: '你好', speakerId: null, timestampMs: 1 }],
@@ -71,6 +79,98 @@ function readyStore(history: History): InterpreterAppStore {
 
 export default function sessionLifecycleTest(): void {
   describe('SessionLifecycle', () => {
+    it('readsOtherHistoryWithoutChangingCaptureOrLanguage', 0, async () => {
+      const history = new History();
+      const store = readyStore(history);
+      await store.switchSession('A');
+      await store.selectTargetLang('en');
+      expect(await store.startInterpreting('A')).assertTrue();
+      const preview = store.readSessionSnapshot('B');
+      expect(preview?.meta.id).assertEqual('B');
+      expect(store.currentSessionId).assertEqual('A');
+      expect(store.targetLang.code).assertEqual('en');
+      expect(store.isRunning).assertTrue();
+      expect(await store.organizeSessions(['B', 'A'], { trashed: true })).assertFalse();
+      expect(history.trash.length).assertEqual(0);
+      expect(await store.organizeSessions(['B'], { trashed: true })).assertTrue();
+      expect(await store.switchSession('B')).assertFalse();
+      expect(store.isRunning).assertTrue();
+      await store.stopInterpreting();
+    });
+
+    it('restoresBatchWithoutAppendingToDeletedOwner', 0, async () => {
+      const history = new History();
+      const store = readyStore(history);
+      await store.switchSession('A');
+      expect(await store.organizeSessions(['A', 'B'], { trashed: true })).assertTrue();
+      expect(store.currentSessionId === 'A').assertFalse();
+      expect(store.subtitles.length).assertEqual(0);
+      expect(await store.switchSession('A')).assertFalse();
+      expect(await store.organizeSessions(['A', 'B'], { trashed: false })).assertTrue();
+      expect(await store.switchSession('A')).assertTrue();
+      expect(store.subtitles[0].originalText).assertEqual('Hello');
+    });
+
+    it('filtersLegacyFavoritesFoldersAndTrashWithTimeBoundaries', 0, () => {
+      const m = new History().loadSession('A').meta;
+      const f = new LibraryFilter();
+      expect(f.accepts(m)).assertTrue();
+      f.tab = '收藏';
+      expect(f.accepts(m)).assertFalse();
+      m.favorite = true;
+      m.folder = '出差';
+      f.folder = '出差';
+      f.language = 'zh';
+      f.days = 1;
+      f.duration = 2;
+      const today = new Date(2026, 11, 13).getTime();
+      m.updatedAtMs = today;
+      expect(f.accepts(m, today)).assertFalse();
+      m.durationSec = 300;
+      expect(f.accepts(m, today)).assertTrue();
+      expect(f.accepts(m, today + 86400000)).assertFalse();
+      m.trashed = true;
+      expect(f.accepts(m, today)).assertFalse();
+      f.tab = '回收站';
+      expect(f.accepts(m, today)).assertTrue();
+      f.language = 'ja';
+      expect(f.accepts(m, today)).assertFalse();
+    });
+
+    it('dragSelectsBothWaysAndPreservesEarlierPicksOnReverse', 0, () => {
+      const drag = new SessionRange(['a', 'b', 'c', 'd', 'e'], ['hidden', 'c', 'e'], 'c');
+      expect(drag.through('c').join()).assertEqual('hidden,c,e');
+      expect(drag.through('a').join()).assertEqual('hidden,c,e,a,b');
+      expect(drag.through('b').join()).assertEqual('hidden,c,e,b');
+      expect(drag.through('e').join()).assertEqual('hidden,c,e,d');
+      expect(drag.through('c').join()).assertEqual('hidden,c,e');
+    });
+
+    it('keepsSearchSnippetsButHidesLegacyDuplicatePreviews', 0, () => {
+      const m = new History().loadSession('A').meta;
+      m.title = '计划安排…';
+      m.previewText = '计划安排，明天上午见';
+      expect(libraryPreview(m)).assertEqual('');
+      expect(libraryPreview(m, '明天上午见')).assertEqual('明天上午见');
+      m.previewText = '确认交付时间';
+      expect(libraryPreview(m)).assertEqual('确认交付时间');
+      expect(libraryDuration(59)).assertEqual('59 秒');
+      expect(libraryDuration(60)).assertEqual('1 分钟');
+      expect(libraryDuration(3660)).assertEqual('1 小时 1 分钟');
+    });
+
+    it('matchesBothLanguagesAndSkipsFillerInSummary', 0, () => {
+      const lines = new History().loadSession('A').subtitles;
+      lines.push({ id: 2, originalText: 'Book a room', translatedText: '预订双人房', speakerId: null,
+        timestampMs: 2, detectedLang: 'en', role: 'OTHER' });
+      expect(matchLines(lines, ' ROOM ')[0].index).assertEqual(1);
+      expect(matchLines(lines, '双人')[0].index).assertEqual(1);
+      expect(matchLines(lines, '  ').length).assertEqual(0);
+      expect(sessionSummary(lines, '酒店')).assertEqual('预订双人房');
+      expect(deriveSmartSessionTitle([new SubtitleRecord(1, 'OTHER', 'en', 'Hello', '你好'),
+        new SubtitleRecord(2, 'OTHER', 'en', 'Where?', '请问一下，3号航站楼怎么走？')], 1)).assertEqual('3号航站楼怎么走？');
+    });
+
     it('startsIndependentlyAfterClearAndDone', 0, async () => {
       const history = new History();
       const store = readyStore(history);

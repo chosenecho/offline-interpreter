@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError, request } from '@kit.BasicServicesKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { SPEECH_FILES } from './SpeechFiles';
+import { modelDownloadUrls, validModelFile } from './ModelIntegrity';
+import { fileIo, hash } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ModelDownloadStatus, ModelRemoteFile, OfflineModelCatalogItem, OfflineModelKind } from '../model/InterpreterModels';
 
@@ -23,37 +25,41 @@ export class OfflineModelManager {
     {
       kind: 'SILERO_VAD', id: 'silero_vad_v5', name: '人声检测',
       description: '自动识别什么时候开始说话、什么时候停顿', sizeMb: 2, required: true,
-      files: [{ url: `${MS_BASE}/manyeyes/silero-vad-v5-onnx/resolve/master/silero_vad.onnx`, relativePath: 'silero-vad-v5/silero_vad.onnx' }],
+      files: [{ url: `${MS_BASE}/manyeyes/silero-vad-v5-onnx/resolve/master/silero_vad.onnx`,
+          huggingFaceUrl: 'https://huggingface.co/bsri350/silero_vad/resolve/main/silero_vad.onnx',
+          relativePath: 'silero-vad-v5/silero_vad.onnx',
+          bytes: 2313101, sha256: '6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396' }],
     },
     {
       kind: 'QWEN3_ASR_0_6B', id: 'qwen3_asr_0_6b', name: '多语种听写（Qwen3-ASR）',
-      description: '离线识别 30 种语言与 22 种中文方言', sizeMb: 995, required: true,
+      description: '离线识别语音并生成原文字幕', sizeMb: 801, required: true,
       files: [
-        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3_asr_encoder.int8.onnx`, relativePath: 'qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx' },
-        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3-asr-0.6b-q8_0.gguf`, relativePath: 'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf' },
+        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3_asr_encoder.int8.onnx`, relativePath: 'qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx',
+          bytes: 199926654, sha256: '73ee0b672abdcbd30a37dca75855bb17a98f9022ee96ba14f405a62fced69fe8' },
+        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3-asr-0.6b-q8_0.gguf`, relativePath: 'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf',
+          bytes: 639443456, sha256: '1a702a136edc769f20f56376f4c1aac0597e56b8518d6644bd700bad27ea45e7' },
       ],
     },
     {
       kind: 'CAMPP_SPEAKER', id: 'campp_3dspeaker', name: '声音识别',
       description: '识别你自己的声音，并在多人讨论时区分不同发言人', sizeMb: 27, required: true,
-      files: [{ url: `${MS_BASE}/fengge2024/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx/resolve/master/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`, relativePath: 'campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx' }],
+      files: [{ url: `${MS_BASE}/fengge2024/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx/resolve/master/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`,
+          huggingFaceUrl: 'https://huggingface.co/ldov/campplus-zh-en-onnx/resolve/main/campplus_zh_en_fp32.onnx',
+          relativePath: 'campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
+          bytes: 28281164, sha256: 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2' }],
     },
     {
       kind: 'HY_MT3_TRANSLATOR', id: 'hy_mt3_1_8b_q4_k_m', name: '离线翻译引擎',
       description: '将识别出的语音实时翻译为你选择的目标语言', sizeMb: 1286, required: true,
-      files: [{ url: `${MS_BASE}/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q4_K_M.gguf`, relativePath: 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf' }],
+      files: [{ url: `${MS_BASE}/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q4_K_M.gguf`,
+          huggingFaceUrl: 'https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf',
+          relativePath: 'hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf',
+          bytes: 1348432160, sha256: 'bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942' }],
     },
     {
       kind: 'QWEN3_TTS_0_6B', id: 'matcha_tts_zh_en', name: '超快自然播报（Matcha-TTS）',
       description: '中英双语流匹配 16kHz 语音合成（Vocos 声码器），CPU 实时率 ~0.12x、首音低延迟',
-      sizeMb: 112, required: true,
-      files: [
-        { url: '', relativePath: 'matcha-zh-en/model-steps-3.onnx' },
-        { url: '', relativePath: 'matcha-zh-en/vocos-16khz-univ.onnx' },
-        { url: '', relativePath: 'matcha-zh-en/tokens.txt' },
-        { url: '', relativePath: 'matcha-zh-en/lexicon.txt' },
-        { url: '', relativePath: 'matcha-zh-en/lexicon-us-en.txt' },
-      ],
+      sizeMb: 131, required: true, files: SPEECH_FILES,
     },
   ];
 
@@ -116,9 +122,10 @@ export class OfflineModelManager {
   getKokoroLexiconEnPath(): string | null { return this.firstExisting(['matcha-zh-en/lexicon-us-en.txt']); }
 
   isKokoroTtsModelReady(): boolean {
-    return this.getKokoroOnnxPath() !== null && this.getKokoroVoicesPath() !== null &&
-      this.getKokoroTokensPath() !== null && this.getKokoroLexiconZhPath() !== null &&
-      this.getKokoroLexiconEnPath() !== null;
+    return SPEECH_FILES.every((item: ModelRemoteFile): boolean => {
+      try { return fileIo.statSync(this.filePath(item.relativePath)).size === item.bytes; }
+      catch (_err) { return false; }
+    });
   }
 
   addListener(cb: ModelStatusChangeListener): void { this.listeners.push(cb); cb(this.states); }
@@ -127,13 +134,14 @@ export class OfflineModelManager {
     for (let i = 0; i < this.catalog.length; i++) {
       const spec: OfflineModelCatalogItem = this.catalog[i];
       const existing: ModelDownloadStatus | undefined = this.states.get(spec.id);
-      if (existing !== undefined && existing.status === 'DOWNLOADING') continue;
+      if (existing !== undefined && (existing.status === 'DOWNLOADING' || existing.status === 'VERIFYING')) continue;
       let ready: boolean = false;
       if (spec.kind === 'QWEN3_ASR_0_6B') ready = this.getQwen3AsrEncoderOnnxPath() !== null && this.getQwen3AsrLlmGgufPath() !== null;
       else if (spec.kind === 'CAMPP_SPEAKER') ready = this.getCamppOmcPath() !== null || this.getCamppOnnxPath() !== null;
       else if (spec.kind === 'HY_MT3_TRANSLATOR') ready = this.getTranslatorGgufPath() !== null;
       else if (spec.kind === 'QWEN3_TTS_0_6B') ready = this.isKokoroTtsModelReady();
       else ready = spec.files.every((f: ModelRemoteFile): boolean => this.hasFile(f.relativePath));
+      if (!ready && existing?.status === 'ERROR') continue;
       this.states.set(spec.id, { status: ready ? 'READY' : 'NOT_DOWNLOADED', progress: ready ? 1.0 : 0.0, errorMessage: '' });
     }
     this.notify();
@@ -165,45 +173,60 @@ export class OfflineModelManager {
       if (!spec.required) continue;
       const st: ModelDownloadStatus = this.getStatus(spec.id);
       if (st.status === 'READY') sum += spec.sizeMb;
-      else if (st.status === 'DOWNLOADING') sum += Math.floor(spec.sizeMb * st.progress);
+      else if (st.status === 'DOWNLOADING' || st.status === 'VERIFYING' || st.status === 'ERROR') sum += Math.floor(spec.sizeMb * st.progress);
     }
     return sum;
   }
 
-  async downloadAllRequired(): Promise<void> {
+  async downloadAllRequired(preferHuggingFace: boolean): Promise<void> {
     for (let i = 0; i < this.catalog.length; i++) {
       const spec: OfflineModelCatalogItem = this.catalog[i];
-      if (spec.required && this.getStatus(spec.id).status !== 'READY') await this.downloadModel(spec);
+      if (spec.required && this.getStatus(spec.id).status !== 'READY') await this.downloadModel(spec, preferHuggingFace);
     }
   }
 
-  async downloadModel(spec: OfflineModelCatalogItem): Promise<boolean> {
+  async downloadModel(spec: OfflineModelCatalogItem, preferHuggingFace: boolean): Promise<boolean> {
     if (this.context === null) return false;
-    this.setStatus(spec.id, { status: 'DOWNLOADING', progress: 0, errorMessage: '' });
-    const totalFiles: number = spec.files.length;
+    const state = this.getStatus(spec.id).status;
+    if (state === 'DOWNLOADING' || state === 'VERIFYING') return false;
+    const total = spec.files.reduce((sum: number, file: ModelRemoteFile): number => sum + file.bytes, 0);
+    let done: number = 0;
     try {
-      for (let idx = 0; idx < totalFiles; idx++) {
+      for (let idx = 0; idx < spec.files.length; idx++) {
         const item = spec.files[idx];
-        if (this.hasFile(item.relativePath)) {
-          this.setStatus(spec.id, { status: 'DOWNLOADING', progress: (idx + 1) / totalFiles, errorMessage: '' });
+        const weight = item.bytes;
+        const target = this.filePath(item.relativePath);
+        const progress = (part: number, verifying: boolean = false): void => {
+          this.setStatus(spec.id, { status: verifying ? 'VERIFYING' : 'DOWNLOADING',
+            progress: (done + weight * part) / total, errorMessage: '' });
+        };
+        progress(0);
+        if (this.hasFile(item.relativePath) && await this.matches(item, target)) {
+          done += weight;
           continue;
         }
-        if (item.url.trim().length === 0) {
-          this.setStatus(spec.id, { status: 'ERROR', progress: 0, errorMessage: '请运行 push_models_hdc.ps1 推送至设备沙箱' });
-          return false;
+        this.ensureDir(target.substring(0, target.lastIndexOf('/')));
+        const urls: string[] = modelDownloadUrls(item, preferHuggingFace);
+        for (let attempt = 0; attempt < urls.length; attempt++) {
+          try {
+            await this.downloadViaRequestAgent(urls[attempt], target, spec.id + '_' + idx, progress, item);
+            break;
+          } catch (err) {
+            if (attempt + 1 === urls.length) throw new Error(err instanceof Error ? err.message : '下载失败');
+            hilog.warn(DOMAIN, TAG, 'Using fallback for %{public}s after %{public}s', item.relativePath,
+              err instanceof Error && err.message === '校验失败' ? 'verification failure' : 'download failure');
+            progress(0);
+          }
         }
-        const targetPath: string = this.filePath(item.relativePath);
-        this.ensureDir(targetPath.substring(0, targetPath.lastIndexOf('/')));
-        await this.downloadViaRequestAgent(item.url, targetPath, `${spec.id}_${idx}`, (fileProg: number) => {
-          this.setStatus(spec.id, { status: 'DOWNLOADING', progress: Math.min(1.0, Math.max(0.0, (idx + fileProg) / totalFiles)), errorMessage: '' });
-        });
+        done += weight;
       }
       this.setStatus(spec.id, { status: 'READY', progress: 1.0, errorMessage: '' });
       return true;
     } catch (err) {
       const msg: string = err instanceof Error ? err.message : JSON.stringify(err);
       hilog.error(DOMAIN, TAG, 'Download %{public}s failed: %{public}s', spec.id, msg);
-      this.setStatus(spec.id, { status: 'ERROR', progress: 0, errorMessage: msg });
+      this.setStatus(spec.id, { status: 'ERROR', progress: done / total, errorMessage: msg === '校验失败' ?
+        '文件校验失败，请重新下载。' : '下载未完成，请检查网络和存储空间后重试。已完成的文件会保留。' });
       return false;
     }
   }
@@ -216,7 +239,12 @@ export class OfflineModelManager {
     this.setStatus(spec.id, { status: 'NOT_DOWNLOADED', progress: 0, errorMessage: '' });
   }
 
-  private async downloadViaRequestAgent(url: string, targetPath: string, taskTag: string, onProgress: (p: number) => void): Promise<void> {
+  private async matches(item: ModelRemoteFile, path: string): Promise<boolean> {
+    const size = (await fileIo.stat(path)).size;
+    return size === item.bytes && validModelFile(item, size, await hash.hash(path, 'sha256'));
+  }
+
+  private async downloadViaRequestAgent(url: string, targetPath: string, taskTag: string, onProgress: (p: number, verifying?: boolean) => void, item: ModelRemoteFile): Promise<void> {
     if (this.context === null) throw new Error('Context not initialized');
     const ctx: common.UIAbilityContext = this.context;
     const tempFileName: string = `${taskTag}_${Date.now()}.dl`;
@@ -226,32 +254,59 @@ export class OfflineModelManager {
       overwrite: true, gauge: true, network: request.agent.Network.ANY, retry: true, redirect: true,
       headers: { 'User-Agent': 'Mozilla/5.0 (HarmonyOS; Mobile)' },
     };
+    if (url.startsWith('https://huggingface.co/')) {
+      config.retry = false;
+      config.timeout = { connectionTimeout: 12 };
+    }
     const task: request.agent.Task = await request.agent.create(ctx, config);
-    await new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
-      let settled: boolean = false;
-      const cleanup = (): void => { try { request.agent.remove(task.tid); } catch (_e) { /* ignore */ } };
-      task.on('progress', (prog: request.agent.Progress) => {
-        const totalSize: number = prog.sizes.length > 0 ? prog.sizes[0] : -1;
-        if (totalSize > 0) onProgress(Math.min(0.99, prog.processed / totalSize));
+    try {
+      await new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
+        let settled: boolean = false;
+        // A redirect can connect but stall before the first byte. Only time out idle HF transfers.
+        let timer: number = -1;
+        let received: number = 0;
+        const watch = (): void => {
+          if (!url.startsWith('https://huggingface.co/')) return;
+          clearTimeout(timer);
+          timer = setTimeout((): void => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('下载源长时间无响应'));
+          }, 20000);
+        };
+        watch();
+        task.on('progress', (prog: request.agent.Progress) => {
+          if (settled) return;
+          if (prog.processed > received) {
+            received = prog.processed;
+            watch();
+          }
+          const totalSize: number = prog.sizes.length > 0 ? prog.sizes[0] : -1;
+          if (totalSize > 0) onProgress(Math.min(0.99, prog.processed / totalSize));
+        });
+        task.on('completed', (_prog: request.agent.Progress) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        });
+        task.on('failed', (prog: request.agent.Progress) => {
+          if (settled || prog.state === request.agent.State.RETRYING) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Download failed (state=${prog.state})`));
+        });
+        task.start((err: BusinessError) => {
+          if (err && !settled) { settled = true; clearTimeout(timer); reject(new Error(`Download start error: ${err.code} ${err.message}`)); }
+        });
       });
-      task.on('completed', (_prog: request.agent.Progress) => {
-        if (settled) return;
-        settled = true; cleanup();
-        try {
-          if (fileIo.accessSync(targetPath)) fileIo.unlinkSync(targetPath);
-          fileIo.moveFileSync(cacheTempPath, targetPath);
-          onProgress(1.0); resolve();
-        } catch (moveErr) { reject(new Error(`Move downloaded model failed: ${JSON.stringify(moveErr)}`)); }
-      });
-      task.on('failed', (prog: request.agent.Progress) => {
-        if (settled || prog.state === request.agent.State.RETRYING) return;
-        settled = true; cleanup();
-        reject(new Error(`Download failed (state=${prog.state})`));
-      });
-      task.start((err: BusinessError) => {
-        if (err && !settled) { settled = true; cleanup(); reject(new Error(`Download start error: ${err.code} ${err.message}`)); }
-      });
-    });
+      onProgress(1, true);
+      if (!(await this.matches(item, cacheTempPath))) throw new Error('校验失败');
+      fileIo.renameSync(cacheTempPath, targetPath);
+    } finally {
+      try { await request.agent.remove(task.tid); } catch (_err) { /* already removed */ }
+      try { if (fileIo.accessSync(cacheTempPath)) fileIo.unlinkSync(cacheTempPath); } catch (_err) { /* best effort */ }
+    }
   }
 
   private setStatus(modelId: string, st: ModelDownloadStatus): void { this.states.set(modelId, st); this.notify(); }

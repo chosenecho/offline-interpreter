@@ -1,10 +1,11 @@
+import { DownloadSourcePicker } from './DownloadSourcePicker';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
 // Draw the recorder trace once at the native canvas size. Only its amplitude
 // changes during capture, so audio updates don't redraw the dot matrix.
 @ComponentV2
 export struct ListeningHero {
-  @Param onPreview: () => void = (): void => {};
+  @Require @Param onCheck: () => void;
   private readonly storeRef = interpreterStore;
   private readonly grid: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private readonly bars: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -79,18 +80,21 @@ export struct ListeningHero {
         }.width('100%').aspectRatio(2.32).accessibilityLevel('no')
         Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '听译已暂停' : '正在聆听') : '耳边译')
           .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').textAlign(TextAlign.Center).fontSize(30).fontWeight(FontWeight.Medium).letterSpacing(0.5).fontColor($r('app.color.action_fill')).margin({ top: 20 })
-        Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '继续听译后恢复收音' : '识别到语音后，这里会出现字幕') :
-          (this.storeRef.isMuted ? '自动播报已关闭，可点译文重播' : '语音仅在本机处理'))
-          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontColor($r('app.color.ink_muted')).margin({ top: 10 }).textAlign(TextAlign.Center)
-        if (!this.storeRef.isRunning) {
-          Button() {
-            Row({ space: 8 }) {
-              SymbolGlyph($r('sys.symbol.play_fill')).fontColor([$r('app.color.signal')]).fontSize(13)
-              Text('体验示例对话').fontColor($r('app.color.action_fill')).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium)
-            }.padding({ left: 20, right: 20 })
-          }.id('btn_preview').type(ButtonType.Capsule).height(46).margin({ top: 24 })
-            .backgroundColor($r('app.color.surface_elevated')).onClick(this.onPreview)
-            .enabled(!this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
+        if (!this.storeRef.isRunning && this.storeRef.initialized && (!this.storeRef.requiredModelsReady || !this.storeRef.hasMicPermission)) {
+          if (!this.storeRef.requiredModelsReady && !this.storeRef.isDownloadingAny) {
+            DownloadSourcePicker().margin({ top: 12 })
+          }
+          Button(this.storeRef.isDownloadingAny ? '查看下载进度  ›' : (!this.storeRef.requiredModelsReady ?
+            (this.storeRef.completedRequiredMb > 0 ? '下载缺少的资源' : '一键下载全部模型') : '允许使用麦克风  ›'))
+            .height(42).fontSize(14).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontColor($r('app.color.accent'))
+            .backgroundColor($r('app.color.playing_highlight_bg')).margin({ top: 12 }).onClick(this.onCheck)
+          if (!this.storeRef.requiredModelsReady && !this.storeRef.isDownloadingAny) {
+            Text('全部模型约 ' + (this.storeRef.totalRequiredMb / 1024).toFixed(2) + ' GB，建议使用 Wi-Fi')
+              .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted')).margin({ top: 8 })
+          }
+        } else {
+          Text(this.storeRef.targetLang.supportsTts ? '语音仅在本机处理' : '语音仅在本机处理 · 仅字幕')
+            .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontColor($r('app.color.ink_muted')).margin({ top: 10 }).textAlign(TextAlign.Center)
         }
       }.width('100%').constraintSize({ maxWidth: 440 }).padding({ left: 16, right: 16, bottom: 12 })
     }.width('100%').height('100%').align(Alignment.Center).scrollBar(BarState.Off)

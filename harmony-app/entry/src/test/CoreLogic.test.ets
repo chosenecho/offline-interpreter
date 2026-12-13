@@ -1,3 +1,6 @@
+import { modelDownloadUrls, validModelFile } from '../main/ets/download/ModelIntegrity';
+import { SPEECH_FILES } from '../main/ets/download/SpeechFiles';
+import { byteLabel, noticePage, readiness } from '../main/ets/model/ProductStatus';
 import { describe, expect, it } from '@ohos/hypium';
 import { thermal } from '@kit.BasicServicesKit';
 import {
@@ -23,7 +26,7 @@ import {
   findVadSegmentationConfig,
   getSpeakerDisplayName,
   InterpretationSessionMeta,
-  isQwen3TtsSupportedLang,
+  supportsOfflineSpeech, SUPPORTED_LANGUAGES,
   normalizeSourceLangLock,
   QWEN3_TTS_VOICES,
   SessionGroupSection,
@@ -47,6 +50,70 @@ import { ThermalMonitor } from '../main/ets/system/ThermalMonitor';
  */
 export default function coreLogicTest(): void {
   describe('OfflineInterpreterShellLogic', () => {
+    it('modelScopeIsIsolatedAndHuggingFaceKeepsBothVerifiedFallbacks', 0, () => {
+      for (const file of SPEECH_FILES) {
+        const defaults = modelDownloadUrls(file, false);
+        expect(defaults.length).assertEqual(2);
+        expect(defaults[0]).assertEqual(file.url);
+        expect(defaults[1]).assertEqual(file.fallbackUrl);
+        const alternate = modelDownloadUrls(file, true);
+        expect(alternate.length).assertEqual(3);
+        expect(alternate[0].startsWith('https://huggingface.co/')).assertTrue();
+        expect(alternate[1]).assertEqual(defaults[0]);
+        expect(alternate[2]).assertEqual(defaults[1]);
+      }
+    });
+
+    it('modelScopeOnlyFilesStillDownloadWithHuggingFaceSelected', 0, () => {
+      const urls = modelDownloadUrls({
+        url: 'https://www.modelscope.cn/models/example', relativePath: 'encoder.onnx',
+        bytes: 1, sha256: 'f'.repeat(64),
+      }, true);
+      expect(urls.length).assertEqual(1);
+      expect(urls[0]).assertEqual('https://www.modelscope.cn/models/example');
+    });
+
+    it('speechDownloadManifestMatchesEngineAndRejectsInvalidData', 0, () => {
+      expect(SPEECH_FILES.length).assertEqual(5);
+      let total: number = 0;
+      for (const file of SPEECH_FILES) {
+        expect(file.url.startsWith('https://www.modelscope.cn/models/')).assertTrue();
+        expect((file.fallbackUrl ?? '').startsWith('https://www.modelscope.cn/models/')).assertTrue();
+        expect(file.fallbackUrl === file.url).assertFalse();
+        const bytes = file.bytes;
+        const digest = file.sha256;
+        expect(digest.length).assertEqual(64);
+        expect(validModelFile(file, bytes, digest.toUpperCase())).assertTrue();
+        expect(validModelFile(file, bytes - 1, digest)).assertFalse();
+        expect(validModelFile(file, bytes, '0'.repeat(64))).assertFalse();
+        total += bytes;
+      }
+      expect(total).assertEqual(136978239);
+    });
+
+    it('storageShowsUnitsAndDistinguishesUnavailableFromEmpty', 0, () => {
+      expect(byteLabel(-1)).assertEqual('未能统计');
+      expect(byteLabel(0)).assertEqual('0 B');
+      expect(byteLabel(1023)).assertEqual('1023 B');
+      expect(byteLabel(1536)).assertEqual('1.5 KB');
+      expect(byteLabel(1048576)).assertEqual('1.0 MB');
+      expect(byteLabel(1073741824)).assertEqual('1.00 GB');
+    });
+
+    it('environmentPrioritizesPendingCaptureStop', 0, () => {
+      expect(readiness(false, false, true)).assertEqual('请先确认麦克风已停止');
+      expect(readiness(false, false, false)).assertEqual('先准备离线资源');
+      expect(readiness(true, false, false)).assertEqual('需要麦克风权限');
+      expect(readiness(true, true, false)).assertEqual('基础条件已具备');
+    });
+
+    it('noticesPreserveCharactersAcrossPages', 0, () => {
+      const text: string = 'a'.repeat(3599) + '🎧' + 'b'.repeat(3599) + '尾';
+      expect(noticePage(text, 0).endsWith('🎧')).assertTrue();
+      expect(noticePage(text, 0) + noticePage(text, 1) + noticePage(text, 2)).assertEqual(text);
+      expect(noticePage('', 0)).assertEqual('');
+    });
+
     it('languageVoiceAndPresetCatalogsAreConsistent', 0, () => {
       expect(normalizeSourceLangLock('FR')).assertEqual('fr');
       expect(normalizeSourceLangLock('DE')).assertEqual('de');
@@ -62,17 +129,14 @@ export default function coreLogicTest(): void {
       expect(findTtsVoice('uncle_fu').speakerKey).assertEqual('zm_009');
       expect(findTtsVoice('invalid_id').id).assertEqual('zf_001');
 
-      expect(findLanguageOption('zh').supportsTts).assertTrue();
-      expect(findLanguageOption('en').supportsTts).assertTrue();
-      expect(findLanguageOption('ja').supportsTts).assertTrue();
-      expect(findLanguageOption('ko').supportsTts).assertTrue();
-      expect(findLanguageOption('it').supportsTts).assertTrue();
-      expect(findLanguageOption('th').supportsTts).assertFalse();
-      expect(findLanguageOption('vi').supportsTts).assertFalse();
-      expect(isQwen3TtsSupportedLang('zh')).assertTrue();
-      expect(isQwen3TtsSupportedLang('ja')).assertTrue();
-      expect(isQwen3TtsSupportedLang('th')).assertFalse();
-      expect(isQwen3TtsSupportedLang('vi')).assertFalse();
+      expect(SUPPORTED_LANGUAGES.length).assertEqual(12);
+      for (const lang of SUPPORTED_LANGUAGES) {
+        const supported: boolean = lang.code === 'zh' || lang.code === 'en';
+        expect(findLanguageOption(lang.code).supportsTts).assertEqual(supported);
+        expect(supportsOfflineSpeech(lang.code)).assertEqual(supported);
+      }
+      expect(supportsOfflineSpeech(' EN ')).assertTrue();
+      expect(supportsOfflineSpeech('unknown')).assertFalse();
 
       expect(findSensitivityConfig('LOOSE').highThreshold).assertEqual(0.62);
       expect(findSensitivityConfig('STANDARD').lowThreshold).assertEqual(0.40);

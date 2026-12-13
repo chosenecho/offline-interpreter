@@ -15,7 +15,12 @@ import { VoiceprintEnrollSheet } from './VoiceprintEnrollSheet';
 
 @ComponentV2
 export struct InterpreterWorkspace {
-  @Param onPreview: () => void = (): void => {};
+  @Require @Param onDownload: () => void;
+  @Require @Param onCheck: () => void;
+  aboutToAppear(): void {
+    this.controlState.requestSession = (id: string, listen: boolean): void => this.requestChange(id, listen);
+  }
+
   @Param onOpenSettings: () => void = (): void => {};
   @Param onOpenModels: () => void = (): void => {};
 
@@ -26,7 +31,7 @@ export struct InterpreterWorkspace {
   @Computed
   get busy(): boolean { return this.controlState.busy; }
 
-  aboutToDisappear(): void { this.controlState.hideProgress(); }
+  aboutToDisappear(): void { this.controlState.requestSession = null; this.controlState.hideProgress(); }
   @Param gate: PauseConfirmation = new PauseConfirmation();
   @Local compact: boolean = false;
 
@@ -98,8 +103,7 @@ export struct InterpreterWorkspace {
         if (this.storeRef.isRunning || this.storeRef.captureStopPending) {
           if (!(await this.storeRef.stopInterpreting())) return;
           this.controlState.reviewId = this.storeRef.subtitles.length > 0 ? this.storeRef.currentSessionId : '';
-        } else if (this.storeRef.persistCurrentSessionNow()) {
-          this.storeRef.stopPlayback();
+        } else if (await this.storeRef.createNewSession()) {
           this.controlState.reviewId = '';
         }
       } else if (this.storeRef.isRunning) {
@@ -115,6 +119,41 @@ export struct InterpreterWorkspace {
     } finally {
       this.controlState.finish();
     }
+  }
+
+  private async changeConversation(id: string, listen: boolean): Promise<void> {
+    if (!this.controlState.begin(SessionAction.End)) return;
+    let changed: boolean = false;
+    try {
+      changed = id.length > 0 ? await this.storeRef.switchSession(id) : await this.storeRef.createNewSession();
+      if (changed) {
+        this.controlState.reviewId = id;
+        this.showSidebar = false;
+        this.sidebarDragActive = false;
+        this.sidebarDragProgress = 0;
+      }
+    } finally { this.controlState.finish(); }
+    if (changed && listen && id.length > 0) await this.control(false);
+  }
+
+  private requestChange(id: string, listen: boolean = false): void {
+    if (this.busy) return;
+    this.gate.cancel();
+    if (this.storeRef.captureStopPending) {
+      this.storeRef.showTransientNotice('请先返回听译页重试停止麦克风', 'warn');
+      return;
+    }
+    if (!this.storeRef.isRunning) { void this.changeConversation(id, listen); return; }
+    const owner: string = this.storeRef.currentSessionId;
+    this.getUIContext().showAlertDialog({
+      title: '结束当前听译？',
+      message: id ? (listen ? '保存当前记录后，将在所选对话中继续收音。' : '保存当前记录并打开所选对话，麦克风将停止收音。') :
+        '保存当前记录并回到新对话首页。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: id ? '保存并切换' : '保存并新建', action: (): void => {
+        if (owner === this.storeRef.currentSessionId) void this.changeConversation(id, listen);
+      } },
+    });
   }
 
   private openVoice(): void {
@@ -137,7 +176,7 @@ export struct InterpreterWorkspace {
   @Builder
   private prepareSheet(): void {
     PrepareSheet({
-      onModels: (): void => { this.showPrepare = false; this.onOpenModels(); },
+      onModels: (): void => { this.showPrepare = false; if (this.storeRef.isDownloadingAny) this.onOpenModels(); else this.onDownload(); },
       onVoice: (): void => { this.showPrepare = false; this.openVoice(); },
       onReady: (): void => { this.showPrepare = false; void this.control(false); },
     })
@@ -179,7 +218,7 @@ export struct InterpreterWorkspace {
         ListeningActions({
           gate: this.gate, compact: this.compact, changingPause: this.controlState.changingPause, busy: this.busy, reviewing: !this.storeRef.isRunning,
           canClear: this.storeRef.subtitles.length > 0, bilingual: this.storeRef.showOriginal,
-          large: this.storeRef.largeSubtitleFont, muted: this.storeRef.isMuted,
+          large: this.storeRef.largeSubtitleFont, muted: this.storeRef.isMuted, speechSupported: this.storeRef.targetLang.supportsTts,
           onOriginal: (v: boolean): void => { void this.storeRef.setShowOriginal(v); },
           onSize: (v: boolean): void => { void this.storeRef.setLargeSubtitleFont(v); },
           onMute: (): void => { this.storeRef.toggleMute(); },
@@ -203,12 +242,29 @@ export struct InterpreterWorkspace {
       Column() {
         this.topBar()
         if (!this.active) {
-          ListeningHero({ onPreview: this.onPreview }).layoutWeight(1)
+          ListeningHero({ onCheck: (): void => {
+            if (this.storeRef.isDownloadingAny) this.onOpenModels();
+            else if (!this.storeRef.requiredModelsReady) this.onDownload();
+            else this.onCheck();
+          } }).layoutWeight(1)
             .transition(TransitionEffect.scale({ x: 0.94, y: 0.94 }).combine(TransitionEffect.OPACITY)
               .animation({ duration: 240, curve: Curve.EaseOut }))
         } else {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(16).fontColor([$r('app.color.ink_muted')])
+            Text(this.storeRef.currentSessionTitle || '新对话').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            Button() {
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.plus')).fontSize(14).fontColor([$r('app.color.accent')])
+                Text('新建').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.accent'))
+              }
+            }.height(38).accessibilityText('新建对话')
+              .backgroundColor($r('app.color.playing_highlight_bg')).onClick((): void => { this.requestChange(''); })
+          }.width('100%').padding({ left: 20, right: 16, bottom: 6 }).enabled(!this.busy)
+            .onClick((): void => { this.gate.cancel(); this.storeRef.persistCurrentSessionNow(); this.showSidebar = true; })
           TranscriptStreamView({
-            records: this.storeRef.subtitles, bilingual: this.storeRef.showOriginal,
+            speechSupported: this.storeRef.targetLang.supportsTts, records: this.storeRef.subtitles, bilingual: this.storeRef.showOriginal,
             emptyLabel: this.storeRef.isRunning ? (this.storeRef.isPaused ? '已暂停' : '正在聆听…') : '暂无字幕',
             streamId: this.storeRef.currentSessionId,
             speakerProfiles: this.storeRef.speakerProfiles,
@@ -247,7 +303,7 @@ export struct InterpreterWorkspace {
 
       if (this.showSidebar || this.sidebarDragActive) {
         SessionSidebarDrawer({
-          onSessionOpened: (opened: boolean): void => { this.controlState.reviewId = opened ? this.storeRef.currentSessionId : ''; },
+          controlState: this.controlState, onChangeSession: (id: string, listen: boolean): void => { this.requestChange(id, listen); },
           externalDragging: this.sidebarDragActive, externalDragProgress: this.sidebarDragProgress,
           onClose: (): void => { this.showSidebar = false; this.sidebarDragActive = false; this.sidebarDragProgress = 0; },
         }).zIndex(30)

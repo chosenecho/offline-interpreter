@@ -18,11 +18,22 @@ export interface StageLatencyInfo { asrMs: number; speakerMs: number; translateM
 export interface SessionSpeakerItem { id: string; defaultLabel: string; customName: string | null; colorIndex: number; sampleCount: number; }
 export interface AudioRouteInfo { builtInMicName: string | null; isBuiltInMicAvailable: boolean; isMicLocked: boolean; }
 export interface EngineStatusSummary { segmenterBackend: string; asrBackend: string; speakerBackend: string; translatorBackend: string; ttsBackend: string; }
-export interface ModelRemoteFile { url: string; relativePath: string; }
+export interface ModelRemoteFile {
+  url: string;
+  relativePath: string;
+  fallbackUrl?: string;
+  huggingFaceUrl?: string;
+  bytes: number;
+  sha256: string;
+}
 export interface OfflineModelCatalogItem { kind: OfflineModelKind; id: string; name: string; description: string; sizeMb: number; required: boolean; files: ModelRemoteFile[]; }
 export interface ModelDownloadStatus { status: ModelDownloadStatusType; progress: number; errorMessage: string; }
 export interface SpeakerColorSwatch { accentHex: string; bgLightHex: string; bgDarkHex: string; }
-export interface InterpretationSessionMeta { id: string; title: string; createdAtMs: number; updatedAtMs: number; targetLangCode: TargetLangCode; itemCount: number; previewText: string; durationSec: number; }
+export interface InterpretationSessionMeta {
+  id: string; title: string; createdAtMs: number; updatedAtMs: number;
+  targetLangCode: TargetLangCode; itemCount: number; previewText: string; durationSec: number;
+  favorite?: boolean; folder?: string; trashed?: boolean;
+}
 export interface SessionGroupSection { label: string; items: InterpretationSessionMeta[]; }
 export interface StoredSubtitleSentenceItem { idx: number; source: string; translation: string; speakerId: string | null; startSec: number; endSec: number; }
 export interface StoredSubtitleItem { id: number; role: SpeakerRoleType; detectedLang: string; originalText: string; translatedText: string | null; speakerId: string | null; timestampMs: number; sentences?: StoredSubtitleSentenceItem[]; }
@@ -47,14 +58,14 @@ export const SOURCE_LANG_OPTIONS: SourceLangOption[] = [
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'zh', flag: '🇨🇳', displayName: '中文', shortLabel: '中', supportsTts: true },
   { code: 'en', flag: '🇺🇸', displayName: '英语', shortLabel: '英', supportsTts: true },
-  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', supportsTts: true },
-  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', supportsTts: true },
-  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', supportsTts: true },
-  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', supportsTts: true },
-  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', supportsTts: true },
-  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', supportsTts: true },
-  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: true },
-  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: true },
+  { code: 'ja', flag: '🇯🇵', displayName: '日语', shortLabel: '日', supportsTts: false },
+  { code: 'ko', flag: '🇰🇷', displayName: '韩语', shortLabel: '韩', supportsTts: false },
+  { code: 'fr', flag: '🇫🇷', displayName: '法语', shortLabel: '法', supportsTts: false },
+  { code: 'de', flag: '🇩🇪', displayName: '德语', shortLabel: '德', supportsTts: false },
+  { code: 'es', flag: '🇪🇸', displayName: '西班牙语', shortLabel: '西', supportsTts: false },
+  { code: 'ru', flag: '🇷🇺', displayName: '俄语', shortLabel: '俄', supportsTts: false },
+  { code: 'pt', flag: '🇵🇹', displayName: '葡萄牙语', shortLabel: '葡', supportsTts: false },
+  { code: 'it', flag: '🇮🇹', displayName: '意大利语', shortLabel: '意', supportsTts: false },
   { code: 'th', flag: '🇹🇭', displayName: '泰语', shortLabel: '泰', supportsTts: false },
   { code: 'vi', flag: '🇻🇳', displayName: '越南语', shortLabel: '越', supportsTts: false },
 ];
@@ -113,7 +124,7 @@ export function findLanguageOption(code: string): LanguageOption {
   return SUPPORTED_LANGUAGES.find((x: LanguageOption): boolean => x.code === c) ?? SUPPORTED_LANGUAGES[0];
 }
 
-export function isQwen3TtsSupportedLang(code: string): boolean {
+export function supportsOfflineSpeech(code: string): boolean {
   const c: string = code.trim().toLowerCase();
   const found: LanguageOption | undefined = SUPPORTED_LANGUAGES.find((x: LanguageOption): boolean => x.code === c);
   return found !== undefined && found.supportsTts;
