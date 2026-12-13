@@ -1,4 +1,4 @@
-# 离线同传 · HarmonyOS
+# 耳边译 · HarmonyOS
 
 本目录包含 HarmonyOS 7 应用。ArkTS 通过 `entry/libs/offline-interpreter.har` 调用[离线同传引擎](https://github.com/chosenecho/offline-interpreter-engine)。以下 PowerShell 命令在 App 仓库根目录执行。
 

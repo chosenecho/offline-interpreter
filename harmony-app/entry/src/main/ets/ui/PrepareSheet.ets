@@ -40,7 +40,7 @@ export struct PrepareSheet {
     Scroll() {
       Column() {
         this.step('1', '麦克风权限', this.denied && !this.storeRef.hasMicPermission ?
-          '请在系统设置中允许离线同传使用麦克风' : '在本机识别语音，不上传录音',
+          '请在系统设置中允许耳边译使用麦克风' : '在本机识别语音，不上传录音',
           this.storeRef.hasMicPermission, this.denied ? '重试' : '授权', (): void => { void this.grant(); })
         Divider().color($r('app.color.hairline_divider'))
         this.step('2', '离线听译包', this.storeRef.interpretationModelsInstalled ? '听写与翻译模型已安装' :

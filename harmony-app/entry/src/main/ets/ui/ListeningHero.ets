@@ -77,7 +77,7 @@ export struct ListeningHero {
           Canvas(this.bars).width('100%').height('100%').onReady((): void => { this.drawWave(); })
             .scale({ y: this.amplitude() }).animation({ duration: 140, curve: Curve.EaseOut })
         }.width('100%').aspectRatio(2.32).accessibilityLevel('no')
-        Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '听译已暂停' : '正在聆听') : '离线同传')
+        Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '听译已暂停' : '正在聆听') : '耳边译')
           .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').textAlign(TextAlign.Center).fontSize(30).fontWeight(FontWeight.Medium).letterSpacing(0.5).fontColor($r('app.color.action_fill')).margin({ top: 20 })
         Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '继续听译后恢复收音' : '识别到语音后，这里会出现字幕') :
           (this.storeRef.isMuted ? '自动播报已关闭，可点译文重播' : '语音仅在本机处理'))
