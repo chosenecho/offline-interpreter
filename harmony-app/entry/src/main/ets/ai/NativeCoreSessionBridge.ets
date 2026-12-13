@@ -1,7 +1,7 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import nativeAi, {
   NativeAudioRouteInfo, NativeCoreEngineStatus, NativeCoreModelConfig, NativeEnrollResult,
-  NativeReplayRunResult, NativeSentenceInput, NativeSessionConfig, NativeSpeakerInput,
+  NativeManualPlaybackRequest, NativeReplayRunResult, NativeSentenceInput, NativeSessionConfig, NativeSpeakerInput,
   NativeSubtitleInput, NativeTtsModelConfig,
 } from 'offline-interpreter-engine';
 import { OfflineModelManager } from '../download/OfflineModelManager';
@@ -28,6 +28,7 @@ export interface CoreSessionEventCallbacks {
   onPlayingSubtitleChanged: (itemId: number | null) => void;
   onBackpressureChanged: (warning: boolean) => void;
   onNotice: (message: string) => void;
+  onOutputMuted: () => void;
   onPlaybackModelPending: () => void;
 }
 
@@ -276,7 +277,7 @@ export class NativeCoreSessionBridge {
         const msg: string = JSON.parse(payloadJson) as string;
         if (typeof msg === 'string' && msg.length > 0) this.callbacks.onNotice(msg);
       } else if (eventType === 'outputMuted' && payloadJson === 'true') {
-        this.callbacks.onNotice('播报中断，请检查耳机和媒体输出');
+        this.callbacks.onOutputMuted();
       } else if (eventType === 'playbackModelPending') {
         this.callbacks.onPlaybackModelPending();
       }
@@ -315,8 +316,14 @@ export class NativeCoreSessionBridge {
   stop(): Promise<boolean> { return this.handle > 0 ? nativeAi.coreSessionStopAsync(this.handle) : Promise.resolve<boolean>(true); }
   cancelPendingCapture(): void { if (this.handle > 0) nativeAi.coreSessionCancelPendingCapture(this.handle); }
   waitIdle(): Promise<void> { return this.handle > 0 ? nativeAi.coreSessionWaitIdleAsync(this.handle) : Promise.resolve(); }
-  replayText(text: string, targetLangCode: string, recordId: number): Promise<boolean> { return this.handle > 0 ? nativeAi.coreSessionReplayTextAsync(this.handle, text, targetLangCode, recordId) : Promise.resolve<boolean>(false); }
-  previewVoice(speakerKey: string, sampleLang: string, sampleText: string): Promise<boolean> { return this.handle > 0 ? nativeAi.coreSessionPreviewVoiceAsync(this.handle, speakerKey, sampleLang, sampleText) : Promise.resolve<boolean>(false); }
+  replayText(text: string, targetLangCode: string, recordId: number): NativeManualPlaybackRequest {
+    return nativeAi.coreSessionReplayTextWithResult(this.handle, text, targetLangCode, recordId);
+  }
+
+  previewVoice(speakerKey: string, sampleLang: string, sampleText: string): NativeManualPlaybackRequest {
+    return nativeAi.coreSessionPreviewVoiceWithResult(this.handle, speakerKey, sampleLang, sampleText);
+  }
+
   cancelPlayback(): void { if (this.handle > 0) nativeAi.coreSessionCancelPlayback(this.handle); }
   renameSpeaker(speakerId: string, newName: string): boolean { return this.handle > 0 ? nativeAi.coreSessionRenameSpeaker(this.handle, speakerId, newName) : false; }
   mergeSpeakers(fromId: string, intoId: string): boolean { return this.handle > 0 ? nativeAi.coreSessionMergeSpeakers(this.handle, fromId, intoId) : false; }

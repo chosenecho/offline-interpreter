@@ -78,8 +78,8 @@ export const SENSITIVITY_PRESETS: SensitivityConfig[] = [
 
 export const SPEECH_SPEED_OPTIONS: SpeechSpeedConfig[] = [
   { id: 'SLOW', label: '偏慢', rateLabel: '0.9x', rate: 0.90 },
-  { id: 'NORMAL', label: '标准', rateLabel: '1.05x', rate: 1.05 },
-  { id: 'FAST', label: '较快', rateLabel: '1.2x', rate: 1.20 },
+  { id: 'NORMAL', label: '标准', rateLabel: '1.2x', rate: 1.20 },
+  { id: 'FAST', label: '较快', rateLabel: '1.4x', rate: 1.40 },
 ];
 
 export const VAD_SEGMENTATION_PRESETS: VadSegmentationConfig[] = [

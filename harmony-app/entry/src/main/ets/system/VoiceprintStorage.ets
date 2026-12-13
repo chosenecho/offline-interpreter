@@ -8,7 +8,7 @@ const TAG: string = 'VoiceprintStore';
 const PREF_NAME: string = 'offline_interpreter_prefs';
 
 export interface PersistedUiSettings {
-  largeSubtitleFont: boolean; showLatencyDebug: boolean; speechSpeedId: string; multiSpeakerEnabled: boolean;
+  showOriginal: boolean; largeSubtitleFont: boolean; showLatencyDebug: boolean; speechSpeedId: string; multiSpeakerEnabled: boolean;
   targetLangCode: string; sensitivityId: string; voiceprintEnabled: boolean; lockedSourceLang: string;
   asrHotwords: string; vadSegmentationId: string; lastSessionId: string; ttsVoiceId: string;
 }
@@ -50,7 +50,7 @@ export class VoiceprintStorage {
 
   loadSettings(): PersistedUiSettings {
     const d: PersistedUiSettings = {
-      largeSubtitleFont: false, showLatencyDebug: false, speechSpeedId: 'NORMAL', multiSpeakerEnabled: true,
+      showOriginal: true, largeSubtitleFont: false, showLatencyDebug: false, speechSpeedId: 'NORMAL', multiSpeakerEnabled: true,
       targetLangCode: 'zh', sensitivityId: 'STANDARD', voiceprintEnabled: true, lockedSourceLang: 'auto',
       asrHotwords: '', vadSegmentationId: 'BALANCED', lastSessionId: '', ttsVoiceId: 'vivian',
     };
@@ -58,6 +58,7 @@ export class VoiceprintStorage {
     try {
       const p: preferences.Preferences = this.pref;
       return {
+        showOriginal: p.getSync('showOriginal', d.showOriginal) as boolean,
         largeSubtitleFont: p.getSync('largeSubtitleFont', d.largeSubtitleFont) as boolean,
         showLatencyDebug: p.getSync('showLatencyDebug', d.showLatencyDebug) as boolean,
         speechSpeedId: p.getSync('speechSpeedId', d.speechSpeedId) as string,

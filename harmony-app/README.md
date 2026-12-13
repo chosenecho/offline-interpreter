@@ -2,6 +2,12 @@
 
 本目录包含 HarmonyOS 7 应用。ArkTS 通过 `entry/libs/offline-interpreter.har` 调用[离线同传引擎](https://github.com/chosenecho/offline-interpreter-engine)。以下 PowerShell 命令在 App 仓库根目录执行。
 
+## 自动播报与手动播放
+
+「自动播报」控制新译文是否自动朗读。关闭后或暂停听译时，仍可点对方字幕右侧的 ▶ 从头播放整条译文，点译文可单句重播。播放时当前字幕高亮，点 ■ 停止。手动播放不会恢复收音或打开自动播报。设置中点音色名称进行选择，点右侧 ▶ 仅试听。
+
+应用通过 `allowReplayWhilePaused` 显式开启暂停期间的重播。SDK 默认仍会拦截。更新引擎后请重新构建 HAR，确保包含返回请求结果的重播和试听接口。若锁定提交仅存在于本地，可运行 `./harmony-app/build_native_ohos.ps1 -EngineRoot ../offline-interpreter-engine`。
+
 ## 从源码构建
 
 安装 Git、Python 3.10+、DevEco Studio 和 OpenHarmony Native SDK 26。脚本默认使用 `C:\Program Files\Huawei\DevEco Studio`，可通过 `-DevEcoRoot` 更改。将 Python 放入 PATH 或为构建 HAR 的脚本指定 `-Python`。

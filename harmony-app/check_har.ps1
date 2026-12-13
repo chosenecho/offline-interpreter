@@ -23,3 +23,9 @@ foreach ($abi in $Targets) {
 if ($contents -cnotcontains 'package/src/main/resources/rawfile/offline_interpreter_notices.txt') {
     throw 'Missing SDK license notices in HAR'
 }
+$api = (& tar -xOf $Path package/src/main/cpp/types/liboffline_ai_napi/Index.d.ts) -join "`n"
+foreach ($feature in 'coreSessionReplayTextWithResult','coreSessionPreviewVoiceWithResult','allowReplayWhilePaused') {
+    if (!$api.Contains($feature)) {
+        throw "Engine HAR lacks $feature. Rebuild from the revision in engine.lock.json."
+    }
+}

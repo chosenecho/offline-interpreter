@@ -1,3 +1,4 @@
+import { showInterpreterToast } from './UiFeedback';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
 @ComponentV2
@@ -8,6 +9,22 @@ export struct VoiceprintEnrollSheet {
   private isFirstHalf(): boolean { return this.storeRef.enrolling && this.storeRef.enrollProgress < 0.5; }
   private isSecondHalf(): boolean { return this.storeRef.enrolling && this.storeRef.enrollProgress >= 0.5; }
 
+  private requestEnrollment(): void {
+    if (!this.storeRef.modelManager.isKindReady('CAMPP_SPEAKER')) {
+      showInterpreterToast(this.getUIContext(), '请先在离线语音包中安装声音识别组件');
+      return;
+    }
+    if (!this.storeRef.isRunning) {
+      void this.handleStartEnroll();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '结束听译并录入声纹？', message: '当前会话将保存，录入结束后可手动继续听译。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '结束并录入', action: (): void => { void this.handleStartEnroll(); } },
+    });
+  }
+
   private async handleStartEnroll(): Promise<void> {
     if (await this.storeRef.enrollSelfVoiceprint()) this.storeRef.showTransientNotice('已记住你的声音，之后说话不重复翻译', 'ok', 2200);
   }
@@ -16,14 +33,14 @@ export struct VoiceprintEnrollSheet {
   private buildPromptSegment(badge: string, sentence: string, active: boolean): void {
     Column({ space: 4 }) {
       Row({ space: 6 }) {
-        Column().width(6).height(6).borderRadius(3).backgroundColor(active ? $r('app.color.fluid_blue') : $r('sys.color.font_tertiary'))
-        Text(badge).fontSize(12).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.fluid_blue') : $r('sys.color.font_secondary'))
+        Column().width(6).height(6).borderRadius(3).backgroundColor(active ? $r('app.color.accent') : $r('sys.color.font_tertiary'))
+        Text(badge).fontSize(13).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.accent') : $r('sys.color.font_secondary'))
       }
       Text(sentence).fontSize(14).fontWeight(active ? FontWeight.Medium : FontWeight.Regular)
         .fontColor(active ? $r('sys.color.font_primary') : $r('sys.color.font_secondary')).lineHeight(20).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 12, right: 12, top: 10, bottom: 10 }).borderRadius(14)
       .backgroundColor(active ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
-      .border({ width: active ? 1.2 : 0.5, color: active ? $r('app.color.fluid_blue') : $r('app.color.hairline_divider') })
+      .border({ width: active ? 1.2 : 0.5, color: active ? $r('app.color.accent') : $r('app.color.hairline_divider') })
       .animation({ duration: 220, curve: Curve.EaseOut })
   }
 
@@ -32,9 +49,9 @@ export struct VoiceprintEnrollSheet {
     Row({ space: 12 }) {
       Column({ space: 2 }) {
         Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-        Text(desc).fontSize(12).fontColor($r('sys.color.font_secondary'))
+        Text(desc).fontSize(13).fontColor($r('sys.color.font_secondary'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Toggle({ type: ToggleType.Switch, isOn: isOn }).selectedColor($r('app.color.fluid_blue')).onChange(onChange)
+      Toggle({ type: ToggleType.Switch, isOn: isOn }).selectedColor($r('app.color.accent')).onChange(onChange)
     }.width('100%')
   }
 
@@ -44,7 +61,7 @@ export struct VoiceprintEnrollSheet {
         Text('录 7 秒你的声音，之后你说话时不会重复翻译和播报').fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
 
         Stack({ alignContent: Alignment.Center }) {
-          Column().width(114).height(114).borderRadius(57).backgroundColor($r('app.color.fluid_aura_soft'))
+          Column().width(114).height(114).borderRadius(57).backgroundColor($r('app.color.signal_glow'))
             .opacity(this.storeRef.enrolling ? (0.35 + this.storeRef.enrollLevel * 0.5) : 0.18)
             .scale({
               x: this.storeRef.enrolling ? (0.96 + this.storeRef.enrollLevel * 0.24) : 1.0,
@@ -52,15 +69,15 @@ export struct VoiceprintEnrollSheet {
             }).animation({ duration: 120, curve: Curve.EaseOut })
 
           Progress({ value: Math.round(this.storeRef.enrollProgress * 100), total: 100, type: ProgressType.Ring })
-            .width(102).height(102).color($r('app.color.fluid_blue')).backgroundColor($r('app.color.surface_elevated')).style({ strokeWidth: 5, shadow: false })
+            .width(102).height(102).color($r('app.color.accent')).backgroundColor($r('app.color.surface_elevated')).style({ strokeWidth: 5, shadow: false })
 
           Column({ space: 2 }) {
             if (this.storeRef.enrolling) {
-              Text(`${this.remainingSec()}s`).fontSize(26).fontWeight(FontWeight.Bold).fontColor($r('app.color.fluid_blue'))
+              Text(`${this.remainingSec()}s`).fontSize(26).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
               Text(this.isSecondHalf() ? '请读英文' : '请读中文').fontSize(11).fontColor($r('sys.color.font_secondary'))
             } else {
               SymbolGlyph(this.storeRef.hasVoiceprint ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.waveform'))
-                .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('sys.color.confirm') : $r('app.color.fluid_blue')])
+                .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('sys.color.confirm') : $r('app.color.accent')])
               Text(this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontSize(11).fontColor($r('sys.color.font_secondary'))
             }
           }.alignItems(HorizontalAlign.Center)
@@ -72,15 +89,16 @@ export struct VoiceprintEnrollSheet {
         }.width('100%')
 
         if (this.storeRef.enrollError || this.storeRef.enrolling) {
-          Text(this.storeRef.enrollStatus).fontSize(12)
+          Text(this.storeRef.enrollStatus).fontSize(13)
             .fontColor(this.storeRef.enrollError ? $r('sys.color.warning') : $r('sys.color.font_secondary'))
             .textAlign(TextAlign.Center).width('100%')
         }
 
         Row({ space: 10 }) {
           Button(this.storeRef.enrolling ? `正在录制 ${this.remainingSec()}s…` : (this.storeRef.hasVoiceprint ? '重新录制 7 秒' : '开始录制 7 秒声音'))
-            .layoutWeight(1).height(44).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Color.White)
-            .backgroundColor($r('app.color.fluid_blue')).enabled(!this.storeRef.enrolling).onClick((): void => { void this.handleStartEnroll(); })
+            .layoutWeight(1).height(44).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+            .backgroundColor($r('app.color.action_fill')).enabled(!this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
+            .onClick((): void => { this.requestEnrollment(); })
 
           if (this.storeRef.hasVoiceprint && !this.storeRef.enrolling) {
             Button('删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontSize(14)
