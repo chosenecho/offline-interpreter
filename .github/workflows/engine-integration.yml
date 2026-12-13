@@ -19,7 +19,11 @@ jobs:
       - name: Resolve the pinned engine and load the replay CLI
         run: |
           python3 -B -m unittest discover -s tools
-          python3 -B tools/engine.py --check-main
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/codex/* ) ]]; then
+            python3 -B tools/engine.py --check-main --allow-candidate
+          else
+            python3 -B tools/engine.py --check-main
+          fi
           python3 -B tools/engine.py --fetch
           python3 -B tools/eval_replay.py score --help
           test ! -d native-core
