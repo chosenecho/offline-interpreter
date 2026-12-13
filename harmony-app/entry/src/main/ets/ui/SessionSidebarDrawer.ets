@@ -1,6 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { SessionControl } from '../model/SessionControl';
-import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, matchLines, SessionHit } from '../model/SessionLibrary';
+import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, sessionMatch } from '../model/SessionLibrary';
 import { SessionChange } from '../system/SessionStorage';
 import { LiveSessionLink, SessionExcerpt, SessionReader } from './SessionReader';
 import { findLanguageOption, InterpretationSessionMeta, StoredSessionPayload, SessionGroupSection } from '../model/InterpreterModels';
@@ -153,8 +153,8 @@ export struct SessionSidebarDrawer {
         if (next >= snapshot.length) break;
         const meta: InterpretationSessionMeta = snapshot[next++];
         const data = this.storeRef.readSessionSnapshot(meta.id);
-        const hits: SessionHit[] = data ? matchLines(data.subtitles, term, true) : [];
-        if (hits.length || meta.title.toLowerCase().includes(term)) found.set(meta.id, hits.length ? hits[0].text : '');
+        const hit = sessionMatch(meta.title, data?.subtitles ?? [], term);
+        if (hit !== undefined) found.set(meta.id, hit);
       } while (Date.now() < until);
       if (next < snapshot.length) this.searchTimer = setTimeout(scan, 8);
       else { this.matches = found; this.searching = false; }
@@ -162,10 +162,22 @@ export struct SessionSidebarDrawer {
     this.searchTimer = setTimeout(scan, 220);
   }
 
+  // Keep live edits independent of the asynchronous history scan, including
+  // the first save of a session that was absent from its original snapshot.
+  @Computed
+  get currentMatch(): string | undefined {
+    if (!this.searchQuery.trim() || this.searching) return undefined;
+    return this.storeRef.currentSessionMatch(this.searchQuery);
+  }
+
+  private matchFor(id: string): string | undefined {
+    return id === this.storeRef.currentSessionId ? this.currentMatch : this.matches.get(id);
+  }
+
   @Computed
   get visibleItems(): InterpretationSessionMeta[] {
     return this.storeRef.sessions.filter((m: InterpretationSessionMeta): boolean =>
-      this.filter.accepts(m) && (!this.searchQuery.trim() || this.matches.has(m.id)));
+      this.filter.accepts(m) && (!this.searchQuery.trim() || this.matchFor(m.id) !== undefined));
   }
 
   @Computed
@@ -517,8 +529,8 @@ export struct SessionSidebarDrawer {
           SessionExcerpt({ line: session.title, term: this.searchQuery.trim(), lines: 1, fontPt: 16, prominent: true }).layoutWeight(1)
           Text(this.formatRelativeTime(session.updatedAtMs)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1)
         }.width('100%')
-        if (libraryPreview(session, this.matches.get(session.id) ?? '')) {
-          SessionExcerpt({ line: libraryPreview(session, this.matches.get(session.id) ?? ''), term: this.searchQuery.trim(), lines: this.managing ? 2 : 1, fontPt: 13 })
+        if (libraryPreview(session, this.matchFor(session.id) ?? '')) {
+          SessionExcerpt({ line: libraryPreview(session, this.matchFor(session.id) ?? ''), term: this.searchQuery.trim(), lines: this.managing ? 2 : 1, fontPt: 13 })
         }
         Text(findLanguageOption(session.targetLangCode).displayName + this.formatMetaSubtitle(session))
           .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -657,7 +669,7 @@ export struct SessionSidebarDrawer {
   }
 
   private cardKey(m: InterpretationSessionMeta): string {
-    return m.id + '_' + m.updatedAtMs + '_' + m.title + '_' + (m.folder ?? '') + '_' + m.favorite + '_' + this.matches.get(m.id);
+    return m.id + '_' + m.updatedAtMs + '_' + m.title + '_' + (m.folder ?? '') + '_' + m.favorite + '_' + this.matchFor(m.id);
   }
 
   @Builder

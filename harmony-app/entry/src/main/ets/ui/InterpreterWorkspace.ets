@@ -257,9 +257,9 @@ export struct InterpreterWorkspace {
             Button() {
               Row({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.plus')).fontSize(14).fontColor([$r('app.color.accent')])
-                Text('新建').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.accent'))
-              }
-            }.height(38).accessibilityText('新建对话')
+                Text('新建').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.accent')).maxLines(1)
+              }.padding({ left: 12, right: 12 })
+            }.type(ButtonType.Capsule).height(38).padding(0).flexShrink(0).accessibilityText('新建对话')
               .backgroundColor($r('app.color.playing_highlight_bg')).onClick((): void => { this.requestChange(''); })
           }.width('100%').padding({ left: 20, right: 16, bottom: 6 }).enabled(!this.busy)
             .onClick((): void => { this.gate.cancel(); this.storeRef.persistCurrentSessionNow(); this.showSidebar = true; })
