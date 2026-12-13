@@ -187,7 +187,7 @@ export struct SettingsPageView {
           this.header('听译偏好')
           Column() {
             Row() {
-              this.link('声纹与多人区分', (): string => this.storeRef.hasVoiceprint ?
+              this.link('声纹与多人区分', (): string => this.storeRef.voiceprintDeletePending ? '声纹待删除' : this.storeRef.hasVoiceprint ?
                 (this.storeRef.voiceprintEnabled ? '过滤已开启' : '过滤已关闭') : '未录入', (): void => { this.voiceSheet = true; })
             }.width('100%').bindSheet(this.voiceSheet, this.voiceSettings(), {
               detents: [SheetSize.LARGE], dragBar: true, title: { title: '我的声音与多人区分' },

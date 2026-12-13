@@ -1,3 +1,5 @@
+import BuildProfile from 'BuildProfile';
+import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError, request } from '@kit.BasicServicesKit';
 import { SPEECH_FILES } from './SpeechFiles';
@@ -9,13 +11,101 @@ import { ModelDownloadStatus, ModelRemoteFile, OfflineModelCatalogItem, OfflineM
 const DOMAIN: number = 0x3205;
 const TAG: string = 'OfflineModelMgr';
 const MS_BASE: string = 'https://www.modelscope.cn/models';
+// Q4 is generated locally from Q8 or provisioned via the SDK. Never request an unpublished URL.
+const Q4: ModelRemoteFile = { relativePath: 'qwen3-asr-0.6b/qwen3-asr-0.6b-q4_k_m.gguf', url: '',
+  bytes: 396701184, sha256: 'c4917d4e1895577139f7414dfff8b85175d6e30927494115f1855d7d7f2c3000' };
+const Q8_PATH: string = 'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf';
 const OBSOLETE_PATHS: string[] = [
   'funasr-mlt-nano', 'qwen3-tts-0.6b', 'kokoro-tts', 'supertonic-tts', 'speaker-segmentation', 'debug_trunc_seg.pcm',
 ];
 
 export type ModelStatusChangeListener = (states: Map<string, ModelDownloadStatus>) => void;
 
+export class ModelFiles {
+  stamp(path: string): string {
+    const info = fileIo.statSync(path);
+    return [String(info.ino), String(info.size), String(info.mtimeNs ?? info.mtime),
+      String(info.ctimeNs ?? info.ctime)].join(':');
+  }
+
+  migrate(source: string, dest: string): void {
+    if (!fileIo.accessSync(dest)) fileIo.renameSync(source, dest);
+  }
+
+  async matches(item: ModelRemoteFile, path: string): Promise<boolean> {
+    const size = (await fileIo.stat(path)).size;
+    return size === item.bytes && validModelFile(item, size, await hash.hash(path, 'sha256'));
+  }
+}
+
 export class OfflineModelManager {
+  private verified: Map<string, string> = new Map<string, string>();
+  private cache: preferences.Preferences | null = null;
+  private files: ModelFiles;
+
+  constructor(files: ModelFiles = new ModelFiles()) { this.files = files; }
+
+  private remember(item: ModelRemoteFile, stamp: string): void {
+    this.verified.set(item.relativePath, stamp);
+    try { this.cache?.putSync(item.relativePath, item.sha256 + ':' + stamp); }
+    catch (_err) { /* Recheck on next launch. */ }
+  }
+
+  private checkingInstalled: boolean = false;
+
+  isCheckingInstalled(): boolean { return this.checkingInstalled; }
+
+  async verifyInstalled(force: boolean = false): Promise<void> {
+    if (this.checkingInstalled) return;
+    this.checkingInstalled = true;
+    try { await this.verifyCatalog(force); }
+    finally {
+      this.checkingInstalled = false;
+      this.refreshStates();
+    }
+  }
+
+  private installedFiles(spec: OfflineModelCatalogItem): ModelRemoteFile[] {
+    return spec.kind === 'QWEN3_ASR_0_6B' ? [Q4].concat(spec.files) : spec.files;
+  }
+
+  private async migrateLegacyQ4(): Promise<void> {
+    const path = this.filePath(Q8_PATH);
+    try {
+      const before = this.files.stamp(path);
+      if (await this.files.matches(Q4, path) && before === this.files.stamp(path)) {
+        this.files.migrate(path, this.filePath(Q4.relativePath));
+      }
+    } catch (_err) { /* Absent or unavailable files are handled by verification. */ }
+  }
+
+  private async verifyCatalog(force: boolean): Promise<void> {
+    for (const spec of this.catalog) {
+      const state = this.getStatus(spec.id).status;
+      if (state === 'DOWNLOADING' || state === 'VERIFYING') continue;
+      this.setStatus(spec.id, { status: 'VERIFYING', progress: 0, errorMessage: '' });
+      let invalid = false;
+      if (spec.kind === 'QWEN3_ASR_0_6B') await this.migrateLegacyQ4();
+      for (const item of this.installedFiles(spec)) {
+        const path = this.filePath(item.relativePath);
+        this.verified.delete(item.relativePath);
+        try {
+          const before = this.files.stamp(path);
+          if (force) this.cache?.deleteSync(item.relativePath);
+          const cached = !force && this.cache?.getSync(item.relativePath, '') === item.sha256 + ':' + before;
+          if ((cached || await this.files.matches(item, path)) && before === this.files.stamp(path)) {
+            this.remember(item, before);
+          } else {
+            invalid = true;
+          }
+        } catch (_err) { /* Missing or unreadable files stay unavailable. */ }
+      }
+      this.states.set(spec.id, { status: invalid ? 'ERROR' : 'NOT_DOWNLOADED', progress: 0,
+        errorMessage: invalid ? '文件校验失败，请重新下载。' : '' });
+    }
+    try { await this.cache?.flush(); } catch (_err) { /* Recheck on next launch. */ }
+  }
+
   private context: common.UIAbilityContext | null = null;
   private modelsRoot: string = '';
   private states: Map<string, ModelDownloadStatus> = new Map<string, ModelDownloadStatus>();
@@ -36,7 +126,7 @@ export class OfflineModelManager {
       files: [
         { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3_asr_encoder.int8.onnx`, relativePath: 'qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx',
           bytes: 199926654, sha256: '73ee0b672abdcbd30a37dca75855bb17a98f9022ee96ba14f405a62fced69fe8' },
-        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3-asr-0.6b-q8_0.gguf`, relativePath: 'qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf',
+        { url: `${MS_BASE}/chosenecho/qwen3-asr-0.6b-hybrid/resolve/master/qwen3-asr-0.6b-q8_0.gguf`, relativePath: Q8_PATH,
           bytes: 639443456, sha256: '1a702a136edc769f20f56376f4c1aac0597e56b8518d6644bd700bad27ea45e7' },
       ],
     },
@@ -63,12 +153,15 @@ export class OfflineModelManager {
     },
   ];
 
-  init(context: common.UIAbilityContext): void {
+  async init(context: common.UIAbilityContext): Promise<void> {
     this.context = context;
     this.modelsRoot = `${context.filesDir}/models`;
     this.ensureDir(this.modelsRoot);
     this.cleanupObsoleteModelPaths();
-    this.refreshStates();
+    this.verified.clear();
+    try { this.cache = preferences.getPreferencesSync(context, { name: 'model_verification' }); }
+    catch (_err) { this.cache = null; }
+    await this.verifyInstalled();
   }
 
   private cleanupObsoleteModelPaths(): void {
@@ -97,8 +190,15 @@ export class OfflineModelManager {
   filePath(relativePath: string): string { return `${this.modelsRoot}/${relativePath}`; }
 
   hasFile(relativePath: string): boolean {
-    if (this.modelsRoot.length === 0) return false;
-    try { const f: string = this.filePath(relativePath); return fileIo.accessSync(f) && fileIo.statSync(f).size > 0; }
+    const stamp = this.verified.get(relativePath);
+    if (stamp !== undefined) {
+      try { return this.files.stamp(this.filePath(relativePath)) === stamp; }
+      catch (_err) { return false; }
+    }
+    // Only development builds accept the legacy HDC-only variants outside the pinned catalog.
+    if (relativePath === Q4.relativePath || !BuildProfile.DEBUG || !this.modelsRoot || this.catalog.some((spec: OfflineModelCatalogItem): boolean =>
+      spec.files.some((item: ModelRemoteFile): boolean => item.relativePath === relativePath))) return false;
+    try { return fileIo.statSync(this.filePath(relativePath)).size > 0; }
     catch (_e) { return false; }
   }
 
@@ -110,7 +210,7 @@ export class OfflineModelManager {
   getQwen3AsrEncoderOmcPath(): string | null { return this.firstExisting(['qwen3-asr-0.6b/qwen3_asr_encoder_2s.omc']); }
   getQwen3AsrEncoderCacheDir(): string { return this.filePath('qwen3-asr-0.6b/omc_cache'); }
   getQwen3AsrEncoderOnnxPath(): string | null { return this.firstExisting(['qwen3-asr-0.6b/qwen3_asr_encoder.int8.onnx', 'qwen3-asr-0.6b/qwen3_asr_encoder.onnx']); }
-  getQwen3AsrLlmGgufPath(): string | null { return this.firstExisting(['qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf', 'qwen3-asr-0.6b/qwen3-asr-0.6b-q4_0.gguf']); }
+  getQwen3AsrLlmGgufPath(): string | null { return this.firstExisting([Q4.relativePath, Q8_PATH]); }
   getCamppOmcPath(): string | null { return this.firstExisting(['campp/campplus_3s.omc']); }
   getCamppOnnxPath(): string | null { return this.firstExisting(['campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx']); }
   getCamppCacheDir(): string { return this.filePath('campp/omc_cache'); }
@@ -122,10 +222,7 @@ export class OfflineModelManager {
   getKokoroLexiconEnPath(): string | null { return this.firstExisting(['matcha-zh-en/lexicon-us-en.txt']); }
 
   isKokoroTtsModelReady(): boolean {
-    return SPEECH_FILES.every((item: ModelRemoteFile): boolean => {
-      try { return fileIo.statSync(this.filePath(item.relativePath)).size === item.bytes; }
-      catch (_err) { return false; }
-    });
+    return SPEECH_FILES.every((item: ModelRemoteFile): boolean => this.hasFile(item.relativePath));
   }
 
   addListener(cb: ModelStatusChangeListener): void { this.listeners.push(cb); cb(this.states); }
@@ -160,9 +257,15 @@ export class OfflineModelManager {
     return this.catalog.every((s: OfflineModelCatalogItem): boolean => !s.required || this.getStatus(s.id).status === 'READY');
   }
 
+  modelSizeMb(spec: OfflineModelCatalogItem): number {
+    if (spec.kind !== 'QWEN3_ASR_0_6B' || !this.hasFile(Q4.relativePath)) return spec.sizeMb;
+    const encoder = spec.files.find((item: ModelRemoteFile): boolean => item.relativePath !== Q8_PATH);
+    return Math.ceil(((encoder?.bytes ?? 0) + Q4.bytes) / (1024 * 1024));
+  }
+
   totalRequiredMb(): number {
     let sum: number = 0;
-    for (let i = 0; i < this.catalog.length; i++) if (this.catalog[i].required) sum += this.catalog[i].sizeMb;
+    for (let i = 0; i < this.catalog.length; i++) if (this.catalog[i].required) sum += this.modelSizeMb(this.catalog[i]);
     return sum;
   }
 
@@ -172,8 +275,8 @@ export class OfflineModelManager {
       const spec: OfflineModelCatalogItem = this.catalog[i];
       if (!spec.required) continue;
       const st: ModelDownloadStatus = this.getStatus(spec.id);
-      if (st.status === 'READY') sum += spec.sizeMb;
-      else if (st.status === 'DOWNLOADING' || st.status === 'VERIFYING' || st.status === 'ERROR') sum += Math.floor(spec.sizeMb * st.progress);
+      if (st.status === 'READY') sum += this.modelSizeMb(spec);
+      else if (st.status === 'DOWNLOADING' || st.status === 'VERIFYING' || st.status === 'ERROR') sum += Math.floor(this.modelSizeMb(spec) * st.progress);
     }
     return sum;
   }
@@ -186,7 +289,7 @@ export class OfflineModelManager {
   }
 
   async downloadModel(spec: OfflineModelCatalogItem, preferHuggingFace: boolean): Promise<boolean> {
-    if (this.context === null) return false;
+    if (this.context === null || this.checkingInstalled) return false;
     const state = this.getStatus(spec.id).status;
     if (state === 'DOWNLOADING' || state === 'VERIFYING') return false;
     const total = spec.files.reduce((sum: number, file: ModelRemoteFile): number => sum + file.bytes, 0);
@@ -195,13 +298,17 @@ export class OfflineModelManager {
       for (let idx = 0; idx < spec.files.length; idx++) {
         const item = spec.files[idx];
         const weight = item.bytes;
+        if (item.relativePath === Q8_PATH && this.hasFile(Q4.relativePath)) {
+          done += weight;
+          continue;
+        }
         const target = this.filePath(item.relativePath);
         const progress = (part: number, verifying: boolean = false): void => {
           this.setStatus(spec.id, { status: verifying ? 'VERIFYING' : 'DOWNLOADING',
             progress: (done + weight * part) / total, errorMessage: '' });
         };
         progress(0);
-        if (this.hasFile(item.relativePath) && await this.matches(item, target)) {
+        if (this.hasFile(item.relativePath) && await this.files.matches(item, target)) {
           done += weight;
           continue;
         }
@@ -220,6 +327,7 @@ export class OfflineModelManager {
         }
         done += weight;
       }
+      try { await this.cache?.flush(); } catch (_err) { /* Recheck on next launch. */ }
       this.setStatus(spec.id, { status: 'READY', progress: 1.0, errorMessage: '' });
       return true;
     } catch (err) {
@@ -232,16 +340,12 @@ export class OfflineModelManager {
   }
 
   deleteModel(spec: OfflineModelCatalogItem): void {
-    for (let i = 0; i < spec.files.length; i++) {
-      const full: string = this.filePath(spec.files[i].relativePath);
+    for (const item of this.installedFiles(spec)) {
+      this.verified.delete(item.relativePath);
+      const full: string = this.filePath(item.relativePath);
       try { if (fileIo.accessSync(full)) fileIo.unlinkSync(full); } catch (_e) { /* ignore */ }
     }
     this.setStatus(spec.id, { status: 'NOT_DOWNLOADED', progress: 0, errorMessage: '' });
-  }
-
-  private async matches(item: ModelRemoteFile, path: string): Promise<boolean> {
-    const size = (await fileIo.stat(path)).size;
-    return size === item.bytes && validModelFile(item, size, await hash.hash(path, 'sha256'));
   }
 
   private async downloadViaRequestAgent(url: string, targetPath: string, taskTag: string, onProgress: (p: number, verifying?: boolean) => void, item: ModelRemoteFile): Promise<void> {
@@ -301,8 +405,10 @@ export class OfflineModelManager {
         });
       });
       onProgress(1, true);
-      if (!(await this.matches(item, cacheTempPath))) throw new Error('校验失败');
+      const before = this.files.stamp(cacheTempPath);
+      if (!(await this.files.matches(item, cacheTempPath)) || before !== this.files.stamp(cacheTempPath)) throw new Error('校验失败');
       fileIo.renameSync(cacheTempPath, targetPath);
+      this.remember(item, this.files.stamp(targetPath));
     } finally {
       try { await request.agent.remove(task.tid); } catch (_err) { /* already removed */ }
       try { if (fileIo.accessSync(cacheTempPath)) fileIo.unlinkSync(cacheTempPath); } catch (_err) { /* best effort */ }

@@ -45,9 +45,28 @@ def resolve_engine(root=None, *, fetch=False):
     return path
 
 
+def compare_main():
+    """Check the reviewed tree, allowing a merge that only changes history."""
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "--quiet")
+        git(tmp, "fetch", "--quiet", "--no-tags", "--depth=1", LOCK["repository"],
+            "refs/heads/main:refs/remotes/origin/main", REVISION)
+        tip = git(tmp, "rev-parse", "refs/remotes/origin/main")
+        same = git(tmp, "rev-parse", tip + "^{tree}") == git(tmp, "rev-parse", REVISION + "^{tree}")
+        print(json.dumps({"main": tip, "locked": REVISION, "sameTree": same}))
+        if not same:
+            print(git(tmp, "diff", "--stat", REVISION, tip))
+            raise SystemExit("Engine sources changed. Run SDK and app regression tests before updating engine.lock.json.")
+        return tip
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch", action="store_true", help="Fetch the exact commit if absent")
     parser.add_argument("--root", type=Path, help="Use a local engine checkout, including uncommitted edits")
+    parser.add_argument("--check-main", action="store_true", help="Compare locked sources with current main")
     args = parser.parse_args()
+    if args.check_main:
+        compare_main()
+        raise SystemExit(0)
     print(resolve_engine(args.root, fetch=args.fetch))

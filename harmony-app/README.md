@@ -22,6 +22,48 @@
 
 构建脚本在独立临时工程中执行 Hvigor。源路径含非 ASCII 字符时可指定纯英文路径作为 `-ShadowRoot`。安装到真机前请在 DevEco Studio 配置自己的调试签名，不要提交签名材料。
 
+## 隐私与发行验收
+
+应用关闭系统备份与恢复，范围包括对话、声纹、热词、设置和模型。换机时需自行保存需要的对话、重新录入声纹和安装模型。此选项不会清理历史备份、剪贴板或已导出的文件。删除声纹不删除历史对话。删除请求成功写入后，应用会先处理未完成的删除，再决定是否载入声纹。若无法写入请求，请在本次使用期间重试，直至显示成功。
+
+在仓库根目录执行以下命令。发行脚本要求未设置 `OI_ENGINE_ROOT`，从锁定提交重建 SDK，并检查实际 HAP 的备份配置和构建模式。输出位于 `harmony-app/entry/build/default/outputs/release/`，`provenance.json` 记录引擎提交、ABI、HAR 和 HAP 的 SHA-256。未配置签名时生成未签名包。签名后需重新记录最终分发文件的摘要。
+
+```powershell
+python -B -m unittest discover -s tools
+.\harmony-app\build_harmony.ps1 -Release
+```
+
+发行版忽略启动参数触发的自动试听和基准回放，仅使用应用清单中的模型。调试版保留 HDC 联调所需的额外模型变体。首次使用或文件元数据变化时核对模型摘要，后续可复用应用内校验记录。点击「重新加载」强制重新校验清单中的文件。
+
+### 真机验收清单
+
+使用测试账号、合成对话和专用测试声纹，不要在真实用户资料上执行恢复或故障测试。
+
+| 场景 | 验收标准 |
+|---|---|
+| 声纹删除 | 录入后删除，重启确认不再过滤本人。两份声纹文件和删除标记均不存在，历史对话保留。 |
+| 部分删除 | 在测试构建模拟一份文件删除失败，确认出现重试提示且不加载残留声纹。重启后解除故障，确认删除完成。 |
+| 系统备份与迁移 | 测试新备份、换机与旧版本备份恢复，分别记录对话、热词、设置和声纹是否出现。旧备份单独核对。 |
+| 麦克风 | 授权期间取消、暂停后撤权、后台撤权再回前台、停止失败后重试。对照系统麦克风指示和实际音频采集状态。 |
+| 离线模型 | 使用真实模型检查首次校验及缓存启动耗时，替换测试文件后点重新加载，确认校验失败和重新下载后的听译、播报。 |
+| 发行入口 | 签名 Release 安装后确认正常启动，调试用自动试听与回放参数不起作用。 |
+
+## Q4 与 ARM 自适应验收
+
+引擎使用独立仓库的候选源码。先在引擎目录执行 `python tools/check_models.py out/models --quantize /path/to/llama-quantize --tts`，或按清单提供已验证的 Q4。App 保留现有 Q8，优先选用通过摘要校验的 Q4。只有 Q8 的旧目录仍可用。应用内下载源目前提供 Q8。对旧版误命名的 Q4，遇到相同文件名已存在时不会覆盖。可在离线资源页检查当前位宽和已加载的解码后端。
+
+在 App 仓库根目录构建候选，候选制品与正式发布目录分开。自适应包内包含通用库和优化库。普通发行构建先比对远端 main 源码树，锁定的 SDK 支持 AdaptiveArm 时使用该选项。尚未合入上游的 SDK 变更只能通过候选流程验证。
+
+~~~powershell
+$env:OI_ENGINE_ROOT = (Resolve-Path ..\offline-interpreter-engine).Path
+.\harmony-app\build_native_ohos.ps1 -Targets arm64-v8a -AdaptiveArm
+$har = (Resolve-Path .\harmony-app\entry\libs\offline-interpreter.har).Path
+.\harmony-app\build_harmony.ps1 -Action test -CandidateHar $har
+.\harmony-app\build_harmony.ps1 -CandidateHar $har
+.\harmony-app\push_models_hdc.ps1 -ModelsRoot ..\offline-interpreter-engine\out\models -VerifyOnly
+Remove-Item Env:OI_ENGINE_ROOT
+~~~
+
 ## 本地联调
 
 选择一种方式准备 HAR，然后重新执行上面的 App 构建和测试命令。
@@ -46,7 +88,7 @@ Remove-Item Env:OI_ENGINE_ROOT
 
 首次准备或进入「设置 → 离线资源」时可以选择首选下载源。默认使用 ModelScope。选择 Hugging Face 后，人声检测、说话人区分、翻译和中英播报优先使用 Hugging Face，下载或校验失败时回退到 ModelScope。听写始终使用 [ModelScope 上的项目转换权重](https://www.modelscope.cn/models/chosenecho/qwen3-asr-0.6b-hybrid)。偏好在重启后保留，切换来源不重新下载已安装的模型。
 
-五个组件共十个文件，约 2.19 GiB，另需运行缓存空间。应用安装包不包含权重。每个新下载文件均按引擎清单检查长度和 SHA-256，再从临时目录移入模型目录。重试会复用校验通过的完整文件。中英播报包有备用下载地址，无需电脑导入。
+五个组件使用十个文件，Q4 约 1.97 GiB，Q8 约 2.19 GiB，另需运行缓存空间。应用安装包不包含权重。每个新下载文件均按引擎清单检查长度和 SHA-256，再从临时目录移入模型目录。重试会复用校验通过的完整文件。中英播报包有备用下载地址，无需电脑导入。
 
 开发调试时也可以按锁定引擎目录中的 `models/README.md` 导出模型，保留清单中的相对路径。以下命令只做本地校验。
 

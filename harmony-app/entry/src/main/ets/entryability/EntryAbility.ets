@@ -22,7 +22,7 @@ export default class EntryAbility extends UIAbility {
       if (err.code) hilog.error(DOMAIN, TAG, 'Failed to load pages/Index: %{public}s', JSON.stringify(err));
     });
   }
-  onForeground(): void { interpreterStore.onAppForeground(); interpreterStore.checkMicPermission(); interpreterStore.refreshRouteInfo(); }
+  onForeground(): void { interpreterStore.onAppForeground(); void interpreterStore.recheckCapturePermission(); interpreterStore.refreshRouteInfo(); }
   onBackground(): void { interpreterStore.onAppBackground(); }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void { interpreterStore.handleMemoryLevel(level); }
 }

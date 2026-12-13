@@ -3,12 +3,21 @@
 param(
     [ValidateSet('build','lint','run','test')][string]$Action = 'build',
     [ValidateSet('arm64-v8a','all')][string]$Abi = 'arm64-v8a',
+    [switch]$Release,
+    [string]$CandidateHar = '',
     [string]$Device = '',
     [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio',
     [string]$ShadowRoot = (Join-Path $env:USERPROFILE '.cache/offline-interpreter-harmony-build')
 )
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
+if ($CandidateHar -and ($Release -or $Action -notin @('build','test'))) {
+    throw 'CandidateHar supports build/test only and cannot override a pinned Release.'
+}
+if ($Release -and ($Action -ne 'build' -or $env:OI_ENGINE_ROOT)) {
+    throw 'Release requires -Action build and no OI_ENGINE_ROOT override.'
+}
+$mode = if ($Release -or $CandidateHar) { 'release' } else { 'debug' }
 # robocopy /MIR may remove files. Only mirror into a dedicated marked subdirectory, never its caller's path.
 $shadow = Join-Path $ShadowRoot 'project'
 if ($shadow -match '[^\x00-\x7f]') { throw 'Use -ShadowRoot with an ASCII-only Windows path.' }
@@ -47,8 +56,25 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE): $($Arguments -join ' ')" }
 }
 
+$dispatch = @{}
 $har = Join-Path $src 'entry/libs/offline-interpreter.har'
-$requiredAbis = if ($Abi -eq 'all') { @('arm64-v8a','x86_64') } else { @('arm64-v8a') }
+if ($CandidateHar) { $har = (Resolve-Path -LiteralPath $CandidateHar).Path }
+[string[]]$requiredAbis = if ($Abi -eq 'all') { @('arm64-v8a','x86_64') } else { @('arm64-v8a') }
+if ($Release) {
+    & python -B "$src/../tools/engine.py" --check-main
+    if ($LASTEXITCODE) { throw 'Cannot confirm upstream main. Check connectivity and review the engine update.' }
+    $engine = & python -B "$src/../tools/engine.py" --fetch
+    if ($LASTEXITCODE -ne 0 -or !$engine) { throw 'Unable to resolve pinned engine.' }
+    $revision = (Get-Content "$src/../engine.lock.json" -Raw | ConvertFrom-Json).revision
+    $har = Join-Path $ShadowRoot 'release-engine.har'
+    if ((Get-Command "$engine/harmony/build_native.ps1").Parameters.ContainsKey('AdaptiveArm')) {
+        $dispatch.AdaptiveArm = $true
+    } else {
+        Write-Warning "Pinned engine $revision only supports the portable Release build. KleidiAI dispatch is unavailable."
+    }
+    & "$engine/harmony/build_native.ps1" @dispatch -Targets $requiredAbis -DevEcoRoot $DevEcoRoot
+    & "$engine/harmony/build_har.ps1" @dispatch -Targets $requiredAbis -DevEcoRoot $DevEcoRoot -Destination $har
+}
 & "$PSScriptRoot/check_har.ps1" -Path $har -Targets $requiredAbis
 # Always take the checked-out profile. To sign, configure the source project in DevEco Studio locally.
 & robocopy $src $shadow /MIR /XJ /XD .hvigor .test .cxx build node_modules oh_modules libs /NFL /NDL /NJH /NJS /NC /NS | Out-Null
@@ -62,7 +88,8 @@ foreach ($abiName in @('arm64-v8a','x86_64')) {
         if (Test-Path -LiteralPath $legacy -PathType Leaf) { Remove-Item -LiteralPath $legacy -Force }
     }
 }
-Copy-Item -LiteralPath $har -Destination $shadowLibs -Force
+$installedHar = Join-Path $shadowLibs 'offline-interpreter.har'
+Copy-Item -LiteralPath $har -Destination $installedHar -Force
 Push-Location $shadow
 try {
     switch ($Action) {
@@ -95,12 +122,28 @@ try {
             }
             Invoke-Checked ohpm @('install')
             Invoke-Checked "$DevEcoRoot/tools/node/node.exe" @("$DevEcoRoot/tools/hvigor/bin/hvigorw.js",
-                'assembleHap','--mode','module','-p','module=entry@default','-p','buildMode=debug','--no-daemon')
+                'assembleHap','--mode','module','-p','module=entry@default','-p',"buildMode=$mode",'--no-daemon')
             $haps = @(Get-ChildItem -LiteralPath $hapOut -Filter '*.hap' -File)
             if (-not $haps.Count -or @($haps | Where-Object { $_.Length -le 0 }).Count) { throw 'Build produced no fresh nonempty HAP.' }
+            $checks = @()
+            if ($mode -eq 'release') { $checks += '--release' }
+            if ($dispatch.AdaptiveArm -or $CandidateHar) { $checks += '--adaptive' }
+            foreach ($hap in $haps) {
+                Invoke-Checked python (@('-B', "$src/../tools/check_hap.py", $hap.FullName) + $checks)
+            }
             $dest = Join-Path $src 'entry/build/default/outputs/default'
+            if ($CandidateHar) { $dest = Join-Path $src 'entry/build/default/outputs/candidate' }
+            if ($Release) { $dest = Join-Path $src 'entry/build/default/outputs/release' }
             New-Item -ItemType Directory -Force $dest | Out-Null
             $haps | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest -Force; Write-Output (Join-Path $dest $_.Name) }
+            if ($Release) {
+                $artifacts = foreach ($hap in $haps) {
+                    [ordered]@{ file = $hap.Name; sha256 = (Get-FileHash -LiteralPath (Join-Path $dest $hap.Name)).Hash }
+                }
+                [ordered]@{ engineRevision = $revision; adaptiveArm = [bool]$dispatch.AdaptiveArm; harSha256 = (Get-FileHash $installedHar).Hash
+                    targets = $requiredAbis; packages = @($artifacts) } |
+                    ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $dest 'provenance.json')
+            }
         }
         'lint' { Invoke-Checked devecocli @('check','lint') }
         'run' {

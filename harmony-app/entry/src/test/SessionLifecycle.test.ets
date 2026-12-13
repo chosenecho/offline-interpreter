@@ -1,3 +1,4 @@
+import { VoiceprintFiles, VoiceprintStorage } from '../main/ets/system/VoiceprintStorage';
 import { describe, expect, it } from '@ohos/hypium';
 import { CoreSessionEventCallbacks, NativeCoreSessionBridge } from '../main/ets/ai/NativeCoreSessionBridge';
 import { AudioRouteInfo, InterpretationSessionMeta, SessionSpeakerItem, StoredSessionPayload, StoredSubtitleItem,
@@ -91,8 +92,30 @@ class LocalBackground extends BackgroundSessionController {
   }
 }
 
-function readyStore(history: History, background: LocalBackground = new LocalBackground()): InterpreterAppStore {
-  const store = new InterpreterAppStore(history, (events: CoreSessionEventCallbacks): LocalCore => new LocalCore(events), background);
+class LocalStore extends InterpreterAppStore {
+  granted: boolean = true;
+  checkMicPermission(): Promise<boolean> { return Promise.resolve(this.granted); }
+  requestMicPermission(): Promise<boolean> { return Promise.resolve(false); }
+}
+
+class MemoryFiles extends VoiceprintFiles {
+  paths: Set<string> = new Set<string>(['dir/self_voiceprint.bin', 'dir/self_voiceprint_alt.bin']);
+  blocked: string = '';
+  ignoreRemove: boolean = false;
+  unreadable: boolean = false;
+  exists(path: string): boolean {
+    if (this.unreadable) throw new Error('read failed');
+    return this.paths.has(path);
+  }
+  mark(path: string): void { this.paths.add(path); }
+  remove(path: string): void {
+    if (path === this.blocked) throw new Error('busy');
+    if (!this.ignoreRemove) this.paths.delete(path);
+  }
+}
+
+function readyStore(history: History, background: LocalBackground = new LocalBackground()): LocalStore {
+  const store = new LocalStore(history, (events: CoreSessionEventCallbacks): LocalCore => new LocalCore(events), background);
   store.initialized = true;
   store.interpretationModelsInstalled = true;
   store.enginesReady = true;
@@ -102,6 +125,63 @@ function readyStore(history: History, background: LocalBackground = new LocalBac
 
 export default function sessionLifecycleTest(): void {
   describe('SessionLifecycle', () => {
+    it('remembersPartialDeletionAndRetriesBothAnchors', 0, () => {
+      const files = new MemoryFiles();
+      files.blocked = 'dir/self_voiceprint_alt.bin';
+      const storage = new VoiceprintStorage(files, 'dir');
+      const store = new InterpreterAppStore(new History(), (events: CoreSessionEventCallbacks): LocalCore =>
+        new LocalCore(events), new LocalBackground(), storage);
+      store.hasVoiceprint = true;
+      expect(store.deleteSelfVoiceprint()).assertFalse();
+      expect(store.voiceprintDeletePending && store.enrollError).assertTrue();
+      expect(store.hasVoiceprint).assertFalse();
+      expect(files.paths.has('dir/self_voiceprint.bin')).assertFalse();
+      const reopened = new VoiceprintStorage(files, 'dir');
+      expect(reopened.deletionState()).assertEqual('pending');
+      expect(reopened.hasVoiceprint()).assertTrue();
+      expect(reopened.loadVoiceprints().length).assertEqual(0);
+      files.blocked = '';
+      expect(store.deleteSelfVoiceprint()).assertTrue();
+      expect(store.voiceprintDeletePending || store.enrollError).assertFalse();
+      expect(files.paths.size).assertEqual(0);
+      expect(reopened.deleteVoiceprint()).assertTrue();
+    });
+
+    it('checksPostconditionsAndAttemptsAlternateAfterPrimaryFailure', 0, () => {
+      const files = new MemoryFiles();
+      const storage = new VoiceprintStorage(files, 'dir');
+      files.ignoreRemove = true;
+      expect(storage.deleteVoiceprint()).assertFalse();
+      files.ignoreRemove = false;
+      files.blocked = 'dir/self_voiceprint.bin';
+      expect(storage.deleteVoiceprint()).assertFalse();
+      expect(files.paths.has('dir/self_voiceprint_alt.bin')).assertFalse();
+      expect(new VoiceprintStorage().deleteVoiceprint()).assertFalse();
+    });
+
+    it('doesNotTreatAnUnreadableMarkerAsConsentToDelete', 0, () => {
+      const files = new MemoryFiles();
+      files.unreadable = true;
+      const storage = new VoiceprintStorage(files, 'dir');
+      expect(storage.deletionState()).assertEqual('unknown');
+      expect(storage.loadVoiceprints().length).assertEqual(0);
+      expect(files.paths.size).assertEqual(2);
+    });
+
+    it('checksCurrentPermissionBeforeStartingOrResuming', 0, async () => {
+      const store = readyStore(new History());
+      store.granted = false;
+      expect(await store.startInterpreting('')).assertFalse();
+      store.granted = true;
+      expect(await store.startInterpreting('')).assertTrue();
+      await store.setPaused(true);
+      store.granted = false;
+      await store.setPaused(false);
+      expect(store.isPaused).assertTrue();
+      await store.recheckCapturePermission();
+      expect(store.isRunning).assertFalse();
+    });
+
     it('reloadsClearedHistoryBeforeAppendingToTheSameOwner', 0, async () => {
       const history = new History();
       const store = readyStore(history);
