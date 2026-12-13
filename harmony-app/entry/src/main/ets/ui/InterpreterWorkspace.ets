@@ -19,7 +19,9 @@ export struct InterpreterWorkspace {
   @Param onOpenSettings: () => void = (): void => {};
   @Param onOpenModels: () => void = (): void => {};
 
-  @Local reviewing: boolean = false;
+  @Computed
+  get reviewing(): boolean { return this.controlState.resumeId(this.storeRef.currentSessionId).length > 0; }
+
   @Require @Param controlState: SessionControl;
   @Computed
   get busy(): boolean { return this.controlState.busy; }
@@ -95,20 +97,18 @@ export struct InterpreterWorkspace {
       if (this.storeRef.captureStopPending || end) {
         if (this.storeRef.isRunning || this.storeRef.captureStopPending) {
           if (!(await this.storeRef.stopInterpreting())) return;
-          this.reviewing = this.storeRef.subtitles.length > 0;
+          this.controlState.reviewId = this.storeRef.subtitles.length > 0 ? this.storeRef.currentSessionId : '';
         } else if (this.storeRef.persistCurrentSessionNow()) {
           this.storeRef.stopPlayback();
-          this.reviewing = false;
+          this.controlState.reviewId = '';
         }
       } else if (this.storeRef.isRunning) {
         await this.storeRef.setPaused(pause);
       } else if (!this.storeRef.interpretationModelsInstalled || !this.storeRef.hasMicPermission) {
         this.showPrepare = true;
       } else {
-        // The store restores the last conversation on cold start. Append only
-        // when the user has explicitly opened that conversation in history.
-        if (!this.reviewing && this.storeRef.subtitles.length > 0 && !(await this.storeRef.createNewSession())) return;
-        if (await this.storeRef.startInterpreting()) this.reviewing = true;
+        const resumeId = this.controlState.resumeId(this.storeRef.currentSessionId);
+        if (await this.storeRef.startInterpreting(resumeId)) this.controlState.reviewId = this.storeRef.currentSessionId;
       }
     } catch (_err) {
       this.storeRef.showTransientNotice('操作失败，请重试', 'warn');
@@ -247,7 +247,7 @@ export struct InterpreterWorkspace {
 
       if (this.showSidebar || this.sidebarDragActive) {
         SessionSidebarDrawer({
-          onSessionOpened: (opened: boolean): void => { this.reviewing = opened; },
+          onSessionOpened: (opened: boolean): void => { this.controlState.reviewId = opened ? this.storeRef.currentSessionId : ''; },
           externalDragging: this.sidebarDragActive, externalDragProgress: this.sidebarDragProgress,
           onClose: (): void => { this.showSidebar = false; this.sidebarDragActive = false; this.sidebarDragProgress = 0; },
         }).zIndex(30)

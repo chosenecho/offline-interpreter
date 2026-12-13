@@ -6,7 +6,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { CHECK_VOICE_PACKAGE, SubtitleReplay } from './SubtitleReplay';
 import { NativeManualPlaybackRequest, NativeCoreEngineStatus, NativeEnrollResult } from 'offline-interpreter-engine';
-import { NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
+import { CoreSessionEventCallbacks, NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
@@ -85,7 +85,7 @@ export class InterpreterAppStore {
 
   public readonly modelManager: OfflineModelManager = new OfflineModelManager();
   private readonly storage: VoiceprintStorage = new VoiceprintStorage();
-  private readonly sessionStorage: SessionStorage = new SessionStorage();
+  private readonly sessionStorage: SessionStorage;
   private readonly bgCtrl: BackgroundSessionController = new BackgroundSessionController();
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
   private readonly core: NativeCoreSessionBridge;
@@ -130,8 +130,11 @@ export class InterpreterAppStore {
   private coreReloadDeferred: boolean = false;
   private deleting: Set<string> = new Set<string>();
 
-  constructor() {
-    this.core = new NativeCoreSessionBridge({
+  constructor(sessionStorage: SessionStorage = new SessionStorage(),
+    createCore: (events: CoreSessionEventCallbacks) => NativeCoreSessionBridge =
+      (events: CoreSessionEventCallbacks): NativeCoreSessionBridge => new NativeCoreSessionBridge(events)) {
+    this.sessionStorage = sessionStorage;
+    this.core = createCore({
       onSubtitlesChanged: (items: SubtitleRecord[], skipPersist?: boolean): void => {
         if (this.subtitles !== items) this.subtitles = items;
         if (this.skipSubtitlesPersistCount > 0) { this.skipSubtitlesPersistCount--; return; }
@@ -395,22 +398,30 @@ export class InterpreterAppStore {
     this.noticeTimerId = setTimeout((): void => { this.transientNotice = ''; this.modelRepairActionVisible = false; this.noticeTimerId = -1; }, durationMs);
   }
 
-  startInterpreting(): Promise<boolean> {
+  startInterpreting(resumeId: string): Promise<boolean> {
     if (this.enrolling) { this.showTransientNotice('请先完成声纹录入', 'warn'); return Promise.resolve<boolean>(false); }
     const intent: number = this.controlEpoch;
     if (this.startPending !== null && this.startPendingEpoch === intent) return this.startPending;
-    const pending: Promise<boolean> = this.sequence<boolean>((): Promise<boolean> => this.startOwned(intent));
+    const pending: Promise<boolean> = this.sequence<boolean>((): Promise<boolean> => this.startOwned(intent, resumeId));
     this.startPending = pending; this.startPendingEpoch = intent;
     const clear = (): void => { if (this.startPending === pending) this.startPending = null; };
     pending.then(clear, clear);
     return pending;
   }
 
-  private async startOwned(intent: number): Promise<boolean> {
+  private async startOwned(intent: number, resumeId: string): Promise<boolean> {
     if (intent !== this.controlEpoch || !this.initialized || this.deleting.has(this.currentSessionId)) return false;
     if (this.captureStopPending) { this.showTransientNotice('麦克风未确认停止，请点击底部按钮重试', 'warn'); return false; }
     if (this.isRunning) return true;
     if (this.enrolling) { this.showTransientNotice('请先完成声纹录入', 'warn'); return false; }
+    // Keep reset and capture in the same lifecycle task. A cleared history
+    // still owns its file, even after the undo window has expired.
+    if (resumeId.length === 0) {
+      if (!(await this.stopOwned(true)) || intent !== this.controlEpoch) return false;
+      this.applyEmptySession();
+    } else if (resumeId !== this.currentSessionId) {
+      return false;
+    }
     this.cancelIdleUnloadTimers(); this.cancelTtsIdleTimer();
 
     if (!this.interpretationModelsInstalled) {
@@ -529,7 +540,14 @@ export class InterpreterAppStore {
 
   private stopElapsedTimer(): void { if (this.elapsedTimerId >= 0) { clearInterval(this.elapsedTimerId); this.elapsedTimerId = -1; } }
 
-  async selectTargetLang(code: TargetLangCode): Promise<void> { this.targetLang = findLanguageOption(code); this.pushConfigToCore(); await this.storage.saveString('targetLangCode', code); if (this.subtitles.length > 0) this.scheduleSessionPersist(); }
+  async selectTargetLang(code: TargetLangCode): Promise<void> {
+    if (this.targetLang.code === code) return;
+    this.targetLang = findLanguageOption(code);
+    this.pushConfigToCore();
+    // Schedule against the owner before the preference write can yield.
+    this.scheduleSessionPersist();
+    await this.storage.saveString('targetLangCode', code);
+  }
   async selectLockedSourceLang(code: SourceLangLockCode): Promise<void> { this.lockedSourceLang = normalizeSourceLangLock(code); this.pushConfigToCore(); await this.storage.saveString('lockedSourceLang', this.lockedSourceLang); }
   async setAsrHotwords(csv: string): Promise<void> { this.asrHotwords = csv.trim(); this.pushConfigToCore(); await this.storage.saveString('asrHotwords', this.asrHotwords); }
   async selectVadSegmentation(presetId: VadSegmentationPresetId): Promise<void> { this.vadSegmentation = findVadSegmentationConfig(presetId); this.pushConfigToCore(); await this.storage.saveString('vadSegmentationId', presetId); }
@@ -802,7 +820,6 @@ export class InterpreterAppStore {
   createNewSession(): Promise<boolean> {
     this.revokeControlIntent();
     return this.sequence<boolean>(async (): Promise<boolean> => {
-      if (!this.isRunning && !this.captureStopPending && this.subtitles.length === 0) { this.showTransientNotice('当前已是空白对话', 'info', 1400); return true; }
       if (!(await this.stopOwned(true))) return false;
       this.applyEmptySession(); return true;
     });

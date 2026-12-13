@@ -13,8 +13,12 @@ export struct LanguagePopover {
   private readonly sides: SegmentButtonV2Items = new SegmentButtonV2Items([{ text: '对方说' }, { text: '翻译为' }]);
 
   private async selectTarget(opt: LanguageOption): Promise<void> {
+    if (this.storeRef.targetLang.code === opt.code) {
+      this.onClose();
+      return;
+    }
     // Do not save a new home-page language over a restored conversation.
-    if (this.home && this.storeRef.subtitles.length > 0 && this.storeRef.targetLang.code !== opt.code) {
+    if (this.home && this.storeRef.subtitles.length > 0) {
       if (!(await this.storeRef.createNewSession())) {
         this.onClose();
         return;

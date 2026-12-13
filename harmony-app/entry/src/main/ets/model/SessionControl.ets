@@ -14,6 +14,13 @@ export function showResumeControl(paused: boolean, action: SessionAction): boole
 
 @ObservedV2
 export class SessionControl {
+  @Trace reviewId: string = '';
+
+  // Only the conversation explicitly opened in history may be continued.
+  resumeId(currentId: string): string {
+    return this.reviewId === currentId ? currentId : '';
+  }
+
   @Trace action: SessionAction = SessionAction.Idle;
   @Trace progress: string = '';
   private timer: number = -1;
