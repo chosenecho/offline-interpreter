@@ -33,7 +33,7 @@ export class BackgroundSessionController {
   async updatePlaybackState(isPlaying: boolean, subtitle: string): Promise<void> {
     if (this.session === null) return;
     try {
-      await this.session.setAVMetadata({ assetId: 'offline_interpreter_live', title: '离线同传', artist: subtitle });
+      await this.session.setAVMetadata({ assetId: 'offline_interpreter_live', title: '耳边译', artist: subtitle });
       await this.session.setAVPlaybackState({
         state: isPlaying ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
       });

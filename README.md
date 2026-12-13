@@ -1,4 +1,4 @@
-# 离线同传 · Offline Interpreter
+# 耳边译 · Offline Interpreter
 
 面向 HarmonyOS 7 的中英同传应用。准备好本地模型后，可在手机上查看双语字幕、区分说话人、过滤本人声音并用耳机收听译音。
 
