@@ -1,22 +1,29 @@
-import { InterpretationSessionMeta, StoredSubtitleItem } from './InterpreterModels';
+import { InterpretationSessionMeta, StoredSubtitleItem, SubtitleRecord } from './InterpreterModels';
 
 export interface SessionHit {
   index: number;
   text: string;
 }
 
-export function matchLines(lines: StoredSubtitleItem[], query: string, firstOnly: boolean = false): SessionHit[] {
+export function matchLines(lines: StoredSubtitleItem[] | SubtitleRecord[], query: string, firstOnly: boolean = false): SessionHit[] {
   const term: string = query.trim().toLowerCase();
   const hits: SessionHit[] = [];
   if (!term) return hits;
   for (let i = 0; i < lines.length; i++) {
-    const sub: StoredSubtitleItem = lines[i];
+    const sub: StoredSubtitleItem | SubtitleRecord = lines[i];
     const text: string = sub.originalText.toLowerCase().includes(term) ? sub.originalText : sub.translatedText ?? '';
     const pos: number = text.toLowerCase().indexOf(term);
     if (pos >= 0) hits.push({ index: i, text: (pos > 10 ? '…' : '') + text.slice(Math.max(0, pos - 10), pos + term.length + 36) });
     if (firstOnly && hits.length) break;
   }
   return hits;
+}
+
+export function sessionMatch(title: string, lines: StoredSubtitleItem[] | SubtitleRecord[], query: string): string | undefined {
+  const term: string = query.trim().toLowerCase();
+  if (!term) return undefined;
+  const hits: SessionHit[] = matchLines(lines, term, true);
+  return hits.length ? hits[0].text : (title.toLowerCase().includes(term) ? '' : undefined);
 }
 
 export class LibraryFilter {

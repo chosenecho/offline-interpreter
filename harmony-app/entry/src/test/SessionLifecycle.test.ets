@@ -1,25 +1,34 @@
 import { describe, expect, it } from '@ohos/hypium';
 import { CoreSessionEventCallbacks, NativeCoreSessionBridge } from '../main/ets/ai/NativeCoreSessionBridge';
-import { AudioRouteInfo, InterpretationSessionMeta, SessionSpeakerItem, StoredSessionPayload,
+import { AudioRouteInfo, InterpretationSessionMeta, SessionSpeakerItem, StoredSessionPayload, StoredSubtitleItem,
   SubtitleRecord, TargetLangCode } from '../main/ets/model/InterpreterModels';
 import { SessionControl } from '../main/ets/model/SessionControl';
-import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, matchLines } from '../main/ets/model/SessionLibrary';
+import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, matchLines, sessionMatch } from '../main/ets/model/SessionLibrary';
 import { deriveSmartSessionTitle, sessionSummary } from '../main/ets/model/SessionUtils';
+import { BackgroundSessionController, MediaControlHooks } from '../main/ets/system/BackgroundSessionController';
 import { SessionChange, SessionStorage } from '../main/ets/system/SessionStorage';
 import { InterpreterAppStore } from '../main/ets/viewmodel/InterpreterState';
 
 class History extends SessionStorage {
   writes: string[] = [];
+  saved: Map<string, StoredSessionPayload> = new Map<string, StoredSessionPayload>();
   failDelete: boolean = false;
   failSave: boolean = false;
   trash: string[] = [];
   organize(ids: string[], change: SessionChange): InterpretationSessionMeta[] {
     if (change.trashed === true) this.trash = this.trash.concat(ids);
     if (change.trashed === false) this.trash = this.trash.filter((id: string): boolean => !ids.includes(id));
-    return ids.map((id: string): InterpretationSessionMeta => this.loadSession(id).meta);
+    return ids.map((id: string): InterpretationSessionMeta => this.fixture(id).meta);
   }
 
-  loadSession(id: string): StoredSessionPayload {
+  loadSession(id: string): StoredSessionPayload | null {
+    if (id === 'missing') return null;
+    const data = this.saved.get(id) ?? this.fixture(id);
+    data.meta.trashed = this.trash.includes(id);
+    return data;
+  }
+
+  fixture(id: string): StoredSessionPayload {
     return {
       meta: { id, trashed: this.trash.includes(id), title: 'Meeting', createdAtMs: 1, updatedAtMs: 2, durationSec: 180,
         targetLangCode: 'zh', previewText: 'Hello', itemCount: 1 },
@@ -33,7 +42,13 @@ class History extends SessionStorage {
     records: SubtitleRecord[], speakers: SessionSpeakerItem[], duration: number = 0): InterpretationSessionMeta {
     if (this.failSave) throw new Error('save failed');
     this.writes.push(id);
-    return this.loadSession(id).meta;
+    const data = this.fixture(id);
+    data.subtitles = records.map((r: SubtitleRecord): StoredSubtitleItem => ({
+      id: r.id, role: r.role, detectedLang: r.detectedLang, originalText: r.originalText,
+      translatedText: r.translatedText, speakerId: r.speakerId, timestampMs: r.timestampMs,
+    }));
+    this.saved.set(id, data);
+    return data.meta;
   }
 
   listSessions(): InterpretationSessionMeta[] { return []; }
@@ -65,11 +80,19 @@ class LocalCore extends NativeCoreSessionBridge {
 
   clearWithUndo(): boolean { this.events.onSubtitlesChanged([]); return true; }
   undoClear(): boolean { this.events.onSubtitlesChanged(this.previous, true); return true; }
+  setPaused(paused: boolean): Promise<boolean> { return Promise.resolve(true); }
   startMic(id: string): Promise<boolean> { return Promise.resolve(id.length > 0); }
 }
 
-function readyStore(history: History): InterpreterAppStore {
-  const store = new InterpreterAppStore(history, (events: CoreSessionEventCallbacks): LocalCore => new LocalCore(events));
+class LocalBackground extends BackgroundSessionController {
+  hooks: MediaControlHooks | null = null;
+  async startSession(hooks: MediaControlHooks, statusSubtitle: string): Promise<void> {
+    this.hooks = hooks;
+  }
+}
+
+function readyStore(history: History, background: LocalBackground = new LocalBackground()): InterpreterAppStore {
+  const store = new InterpreterAppStore(history, (events: CoreSessionEventCallbacks): LocalCore => new LocalCore(events), background);
   store.initialized = true;
   store.interpretationModelsInstalled = true;
   store.enginesReady = true;
@@ -79,6 +102,61 @@ function readyStore(history: History): InterpreterAppStore {
 
 export default function sessionLifecycleTest(): void {
   describe('SessionLifecycle', () => {
+    it('reloadsClearedHistoryBeforeAppendingToTheSameOwner', 0, async () => {
+      const history = new History();
+      const store = readyStore(history);
+      await store.switchSession('A');
+      store.clearSubtitlesWithUndo();
+      store.canUndoClear = false;
+      expect(store.subtitles.length).assertEqual(0);
+      expect(store.readSessionSnapshot('A')?.subtitles[0].originalText).assertEqual('Hello');
+      expect(await store.switchSession('A')).assertTrue();
+      expect(await store.startInterpreting('A')).assertTrue();
+      store.subtitles = store.subtitles.concat([new SubtitleRecord(2, 'OTHER', 'en', 'New')]);
+      await store.stopInterpreting();
+      const restored = readyStore(history);
+      expect(await restored.switchSession('A')).assertTrue();
+      expect(restored.subtitles.length).assertEqual(2);
+      expect(restored.subtitles[0].originalText).assertEqual('Hello');
+      expect(restored.subtitles[1].originalText).assertEqual('New');
+    });
+
+    it('keepsMediaControlsAfterRejectedSwitches', 0, async () => {
+      const history = new History();
+      const background = new LocalBackground();
+      const store = readyStore(history, background);
+      await store.switchSession('A');
+      expect(await store.startInterpreting('A')).assertTrue();
+      history.trash.push('B');
+      for (const id of ['B', 'missing']) {
+        expect(await store.switchSession(id)).assertFalse();
+        background.hooks?.onPauseRequested();
+        // The same-owner operation waits for the queued media command.
+        await store.switchSession('A');
+        expect(store.isPaused).assertTrue();
+        background.hooks?.onPlayRequested();
+        await store.switchSession('A');
+        expect(store.isPaused).assertFalse();
+      }
+      await store.stopInterpreting();
+    });
+
+    it('refreshesLiveMatchesWithoutChangingTheQuery', 0, () => {
+      const store = readyStore(new History());
+      store.currentSessionId = 'A';
+      store.subtitles = [new SubtitleRecord(1, 'OTHER', 'en', 'Hello')];
+      const match = (): string | undefined => store.currentSessionMatch('train');
+      store.subtitles.push(new SubtitleRecord(2, 'OTHER', 'zh', '列车', 'Train station'));
+      expect(match() === undefined).assertTrue();
+      store.sessions = [new History().fixture('A').meta];
+      expect(match()).assertEqual('Train station');
+      store.subtitles[1].translatedText = 'Station';
+      expect(match() === undefined).assertTrue();
+      store.subtitles.push(new SubtitleRecord(3, 'OTHER', 'en', 'Next train'));
+      expect(match()).assertEqual('Next train');
+      expect(sessionMatch('Train', store.subtitles.slice(0, 1), 'train')).assertEqual('');
+    });
+
     it('readsOtherHistoryWithoutChangingCaptureOrLanguage', 0, async () => {
       const history = new History();
       const store = readyStore(history);
@@ -112,7 +190,7 @@ export default function sessionLifecycleTest(): void {
     });
 
     it('filtersLegacyFavoritesFoldersAndTrashWithTimeBoundaries', 0, () => {
-      const m = new History().loadSession('A').meta;
+      const m = new History().fixture('A').meta;
       const f = new LibraryFilter();
       expect(f.accepts(m)).assertTrue();
       f.tab = '收藏';
@@ -147,7 +225,7 @@ export default function sessionLifecycleTest(): void {
     });
 
     it('keepsSearchSnippetsButHidesLegacyDuplicatePreviews', 0, () => {
-      const m = new History().loadSession('A').meta;
+      const m = new History().fixture('A').meta;
       m.title = '计划安排…';
       m.previewText = '计划安排，明天上午见';
       expect(libraryPreview(m)).assertEqual('');
@@ -160,7 +238,7 @@ export default function sessionLifecycleTest(): void {
     });
 
     it('matchesBothLanguagesAndSkipsFillerInSummary', 0, () => {
-      const lines = new History().loadSession('A').subtitles;
+      const lines = new History().fixture('A').subtitles;
       lines.push({ id: 2, originalText: 'Book a room', translatedText: '预订双人房', speakerId: null,
         timestampMs: 2, detectedLang: 'en', role: 'OTHER' });
       expect(matchLines(lines, ' ROOM ')[0].index).assertEqual(1);

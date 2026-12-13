@@ -18,6 +18,7 @@ import {
   SubtitleRecord, SubtitleSentenceItem, TargetLangCode, ThermalTier, TtsVoiceOption, VadSegmentationConfig,
   VadSegmentationPresetId,
 } from '../model/InterpreterModels';
+import { sessionMatch } from '../model/SessionLibrary';
 import { BackgroundSessionController } from '../system/BackgroundSessionController';
 import { buildExportFilename, deriveSmartSessionTitle, formatSessionExport, SessionChange, SessionStorage } from '../system/SessionStorage';
 import { ThermalMonitor } from '../system/ThermalMonitor';
@@ -88,7 +89,7 @@ export class InterpreterAppStore {
   public readonly modelManager: OfflineModelManager = new OfflineModelManager();
   private readonly storage: VoiceprintStorage = new VoiceprintStorage();
   private readonly sessionStorage: SessionStorage;
-  private readonly bgCtrl: BackgroundSessionController = new BackgroundSessionController();
+  private readonly bgCtrl: BackgroundSessionController;
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
   private readonly core: NativeCoreSessionBridge;
 
@@ -134,7 +135,9 @@ export class InterpreterAppStore {
 
   constructor(sessionStorage: SessionStorage = new SessionStorage(),
     createCore: (events: CoreSessionEventCallbacks) => NativeCoreSessionBridge =
-      (events: CoreSessionEventCallbacks): NativeCoreSessionBridge => new NativeCoreSessionBridge(events)) {
+      (events: CoreSessionEventCallbacks): NativeCoreSessionBridge => new NativeCoreSessionBridge(events),
+    bgCtrl: BackgroundSessionController = new BackgroundSessionController()) {
+    this.bgCtrl = bgCtrl;
     this.sessionStorage = sessionStorage;
     this.core = createCore({
       onSubtitlesChanged: (items: SubtitleRecord[], skipPersist?: boolean): void => {
@@ -832,12 +835,12 @@ export class InterpreterAppStore {
   }
 
   switchSession(sessionId: string): Promise<boolean> {
-    if (sessionId === this.currentSessionId) return Promise.resolve<boolean>(true);
-    this.revokeControlIntent();
     return this.sequence<boolean>(async (): Promise<boolean> => {
-      if (sessionId === this.currentSessionId) return true;
+      // Clearing the transcript leaves its history file and owner ID intact.
+      if (sessionId === this.currentSessionId && this.subtitles.length > 0) return true;
       const loaded: StoredSessionPayload | null = this.sessionStorage.loadSession(sessionId);
       if (loaded === null || loaded.meta.trashed) { this.showTransientNotice('该对话记录已不存在', 'warn', 1600); this.sessions = this.sessionStorage.listSessions(); return false; }
+      this.revokeControlIntent();
       if (!(await this.stopOwned(true))) return false;
       this.applyRestoredSession(loaded); return true;
     });
@@ -907,6 +910,15 @@ export class InterpreterAppStore {
         }
       }
     });
+  }
+
+  currentSessionMatch(query: string): string | undefined {
+    const id = this.currentSessionId;
+    const meta = this.sessions.find((m: InterpretationSessionMeta): boolean => m.id === id);
+    if (!meta) return undefined;
+    // Read reactive fields directly without copying the transcript on every partial update.
+    if (this.subtitles.length) return sessionMatch(meta.title, this.subtitles, query);
+    return sessionMatch(meta.title, this.sessionStorage.loadSession(id)?.subtitles ?? [], query);
   }
 
   readSessionSnapshot(sessionId: string): StoredSessionPayload | null {

@@ -130,18 +130,26 @@ export struct ListeningActions {
           detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE], title: { title: '字幕' }, dragBar: true,
           backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.showing = false; },
         })
-      Button() {
+      Button({ stateEffect: false }) {
         Stack() {
           SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(22)
             .fontColor([this.moreOpen ? $r('app.color.accent') : $r('app.color.action_fill')])
         }.width(34).height(34).borderRadius(17)
           .backgroundColor(this.moreOpen ? $r('app.color.playing_highlight_bg') : Color.Transparent)
+          .animation({ duration: 100, curve: Curve.EaseOut })
       }.id(this.preview ? 'preview_more' : 'session_more').accessibilityText('更多').type(ButtonType.Circle)
         .width(44).height(44).padding(0).backgroundColor(Color.Transparent)
         .onClick((): void => { this.gate.cancel(); this.moreOpen = !this.moreOpen; })
         .bindPopup(this.moreOpen, {
           builder: (): void => { this.more(); },
           placement: Placement.BottomRight, enableArrow: false, targetSpace: 6, radius: 20,
+          // Anchor the reveal under the dots and obscure the transcript early.
+          transition: TransitionEffect.asymmetric(
+            TransitionEffect.scale({ x: 0.94, y: 0.94, centerX: '90%', centerY: '0%' })
+              .animation({ duration: 160, curve: Curve.EaseOut })
+              .combine(TransitionEffect.opacity(0).animation({ duration: 80, curve: Curve.EaseOut })),
+            TransitionEffect.opacity(0).animation({ duration: 90, curve: Curve.EaseIn })
+          ),
           popupColor: $r('app.color.surface_card'), backgroundBlurStyle: BlurStyle.NONE, shadow: ShadowStyle.OUTER_DEFAULT_MD,
           autoCancel: true, focusable: true, mask: { color: '#14000000' },
           onStateChange: (event): void => { if (!event.isVisible) this.moreOpen = false; },
