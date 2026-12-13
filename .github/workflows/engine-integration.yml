@@ -1,5 +1,10 @@
 name: App engine integration
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read
@@ -13,6 +18,12 @@ jobs:
           persist-credentials: false
       - name: Resolve the pinned engine and load the replay CLI
         run: |
+          python3 -B -m unittest discover -s tools
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/codex/* ) ]]; then
+            python3 -B tools/engine.py --check-main --allow-candidate
+          else
+            python3 -B tools/engine.py --check-main
+          fi
           python3 -B tools/engine.py --fetch
           python3 -B tools/eval_replay.py score --help
           test ! -d native-core

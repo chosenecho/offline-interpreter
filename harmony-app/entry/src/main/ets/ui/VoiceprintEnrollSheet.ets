@@ -78,7 +78,7 @@ export struct VoiceprintEnrollSheet {
             } else {
               SymbolGlyph(this.storeRef.hasVoiceprint ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.waveform'))
                 .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('sys.color.confirm') : $r('app.color.accent')])
-              Text(this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
+              Text(this.storeRef.voiceprintDeletePending ? '待删除' : this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
             }
           }.alignItems(HorizontalAlign.Center)
         }.width('100%').height(120)
@@ -97,17 +97,17 @@ export struct VoiceprintEnrollSheet {
         Row({ space: 10 }) {
           Button(this.storeRef.enrolling ? `正在录制 ${this.remainingSec()}s…` : (this.storeRef.hasVoiceprint ? '重新录制 7 秒' : '开始录制 7 秒声音'))
             .layoutWeight(1).height(44).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
-            .backgroundColor($r('app.color.action_fill')).enabled(!this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
+            .backgroundColor($r('app.color.action_fill')).enabled(!this.storeRef.voiceprintDeletePending && !this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
             .onClick((): void => { this.requestEnrollment(); })
 
-          if (this.storeRef.hasVoiceprint && !this.storeRef.enrolling) {
-            Button('删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
+          if ((this.storeRef.hasVoiceprint || this.storeRef.voiceprintDeletePending) && !this.storeRef.enrolling) {
+            Button(this.storeRef.voiceprintDeletePending ? '重试删除' : '删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
               .fontColor($r('app.color.danger_solid')).backgroundColor($r('app.color.danger_soft'))
               .onClick((): void => { this.getUIContext().showAlertDialog({
                   title: '删除我的声纹？', message: '删除后将不再过滤你的声音。再次使用需要重新录入，已有对话不会删除。',
                   primaryButton: { value: '取消', action: (): void => {} },
                   secondaryButton: { value: '删除', fontColor: $r('sys.color.warning'), action: (): void => {
-                    this.storeRef.deleteSelfVoiceprint();
+                    if (this.storeRef.deleteSelfVoiceprint()) showInterpreterToast(this.getUIContext(), this.storeRef.enrollStatus);
                   } },
                 }); })
           }

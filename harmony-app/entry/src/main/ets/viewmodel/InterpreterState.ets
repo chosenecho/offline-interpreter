@@ -22,6 +22,7 @@ import { sessionMatch } from '../model/SessionLibrary';
 import { BackgroundSessionController } from '../system/BackgroundSessionController';
 import { buildExportFilename, deriveSmartSessionTitle, formatSessionExport, SessionChange, SessionStorage } from '../system/SessionStorage';
 import { ThermalMonitor } from '../system/ThermalMonitor';
+import BuildProfile from 'BuildProfile';
 import { PersistedUiSettings, VoiceprintStorage } from '../system/VoiceprintStorage';
 
 const DOMAIN: number = 0x3220;
@@ -45,6 +46,7 @@ export class InterpreterAppStore {
   @Trace public modelRepairActionVisible: boolean = false;
   @Trace public interpretationModelsInstalled: boolean = false;
   @Trace public vadReady: boolean = false;
+  @Trace public activeCoreConfig: string = '';
   @Trace public enginesReady: boolean = false;
   @Trace public enginesSleepingForIdle: boolean = false;
   @Trace public loadingEngines: boolean = false;
@@ -87,7 +89,8 @@ export class InterpreterAppStore {
   @Trace public modelVersionTick: number = 0;
 
   public readonly modelManager: OfflineModelManager = new OfflineModelManager();
-  private readonly storage: VoiceprintStorage = new VoiceprintStorage();
+  private readonly storage: VoiceprintStorage;
+  @Trace public voiceprintDeletePending: boolean = false;
   private readonly sessionStorage: SessionStorage;
   private readonly bgCtrl: BackgroundSessionController;
   private readonly thermalMon: ThermalMonitor = new ThermalMonitor();
@@ -136,7 +139,9 @@ export class InterpreterAppStore {
   constructor(sessionStorage: SessionStorage = new SessionStorage(),
     createCore: (events: CoreSessionEventCallbacks) => NativeCoreSessionBridge =
       (events: CoreSessionEventCallbacks): NativeCoreSessionBridge => new NativeCoreSessionBridge(events),
-    bgCtrl: BackgroundSessionController = new BackgroundSessionController()) {
+    bgCtrl: BackgroundSessionController = new BackgroundSessionController(),
+    storage: VoiceprintStorage = new VoiceprintStorage()) {
+    this.storage = storage;
     this.bgCtrl = bgCtrl;
     this.sessionStorage = sessionStorage;
     this.core = createCore({
@@ -223,7 +228,6 @@ export class InterpreterAppStore {
     await this.storage.init(context);
     if (epoch !== this.abilityEpoch) return;
     this.sessionStorage.init(context);
-    this.modelManager.init(context);
     this.sessions = this.sessionStorage.listSessions();
 
     const saved: PersistedUiSettings = this.storage.loadSettings();
@@ -235,11 +239,23 @@ export class InterpreterAppStore {
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled; this.targetLang = findLanguageOption(saved.targetLangCode);
     this.lockedSourceLang = normalizeSourceLangLock(saved.lockedSourceLang); this.asrHotwords = saved.asrHotwords;
     this.vadSegmentation = findVadSegmentationConfig(saved.vadSegmentationId); this.sensitivity = findSensitivityConfig(saved.sensitivityId);
-    this.voiceprintEnabled = saved.voiceprintEnabled; this.hasVoiceprint = this.storage.hasVoiceprint();
+    this.voiceprintEnabled = saved.voiceprintEnabled;
 
     this.core.ensureCreated();
     this.pushConfigToCore();
-    this.core.setSelfVoiceprints(this.storage.loadVoiceprints());
+    const deletion = this.storage.deletionState();
+    if (deletion === 'pending') {
+      this.deleteSelfVoiceprint();
+    } else if (deletion === 'unknown' || this.voiceprintDeletePending) {
+      this.hasVoiceprint = false;
+      this.core.setSelfVoiceprints([]);
+      this.enrollError = true;
+      this.voiceprintDeletePending = true;
+      this.enrollStatus = '无法确认声纹状态，已暂停使用。请重启应用或确认删除。';
+    } else {
+      this.hasVoiceprint = this.storage.hasVoiceprint();
+      this.core.setSelfVoiceprints(this.storage.loadVoiceprints());
+    }
     this.routeInfo = this.core.queryRouteInfo();
     this.startFreshSessionMeta();
 
@@ -247,6 +263,8 @@ export class InterpreterAppStore {
       this.modelListenerInstalled = true;
       this.modelManager.addListener((_s: Map<string, ModelDownloadStatus>): void => { this.syncModelProgress(); });
     }
+    await this.modelManager.init(context);
+    if (epoch !== this.abilityEpoch) return;
     this.syncModelProgress();
 
     this.thermalMon.start((tier: ThermalTier): void => {
@@ -273,6 +291,7 @@ export class InterpreterAppStore {
   }
 
   handleLaunchWant(want: Want): void {
+    if (!BuildProfile.DEBUG) return;
     const params: Record<string, Object> | undefined = want.parameters;
     if (params === undefined) return;
     const rawVoice: Object | undefined = params['previewVoice'];
@@ -394,7 +413,7 @@ export class InterpreterAppStore {
   }
 
   private async prepareCoreEngines(): Promise<void> {
-    try { await this.core.waitIdle(); this.applyEngineStatus(await this.core.initCore(this.modelManager)); }
+    try { await this.core.waitIdle(); this.applyEngineStatus(await this.core.initCore(this.modelManager)); this.activeCoreConfig = this.core.getActiveConfig(); }
     catch (err) { this.enginesReady = false; hilog.warn(DOMAIN, TAG, 'Engine init failed: %{public}s', JSON.stringify(err)); }
     finally { this.logEngineStatus(); this.routeInfo = this.core.queryRouteInfo(); }
   }
@@ -450,7 +469,9 @@ export class InterpreterAppStore {
 
     this.captureStarting = true;
     try {
-      if (!this.hasMicPermission && !(await this.requestMicPermission())) {
+      const granted = await this.checkMicPermission();
+      if (intent !== this.controlEpoch) return false;
+      if (!granted && !(await this.requestMicPermission())) {
         if (intent === this.controlEpoch) this.showTransientNotice('请先授予麦克风权限', 'warn');
         return false;
       }
@@ -502,6 +523,11 @@ export class InterpreterAppStore {
     const intent: number = this.controlEpoch;
     return this.sequence<void>(async (): Promise<void> => {
       if (intent !== this.controlEpoch || !this.isRunning || this.captureStopPending || this.isPaused === paused) return;
+      if (!paused && !(await this.checkMicPermission())) {
+        this.showTransientNotice('请先授予麦克风权限', 'warn');
+        return;
+      }
+      if (intent !== this.controlEpoch) return;
       let ok: boolean = false;
       try { ok = await this.core.setPaused(paused); }
       catch (err) { hilog.warn(DOMAIN, TAG, 'Capture state unresolved: %{public}s', JSON.stringify(err)); this.markCaptureStopPending(); return; }
@@ -651,16 +677,19 @@ export class InterpreterAppStore {
   }
 
   enrollSelfVoiceprint(): Promise<boolean> {
-    if (this.enrolling || !this.initialized) return Promise.resolve<boolean>(false);
+    if (this.enrolling || this.voiceprintDeletePending || !this.initialized) return Promise.resolve<boolean>(false);
     this.enrolling = true;
     const epoch: number = this.abilityEpoch;
     this.revokeControlIntent();
     return this.sequence<boolean>(async (): Promise<boolean> => {
       try {
         if (epoch !== this.abilityEpoch || ((this.isRunning || this.captureStopPending) && !(await this.stopOwned(true)))) return false;
-        if (!this.hasMicPermission && !(await this.requestMicPermission())) {
+        const granted = await this.checkMicPermission();
+        if (epoch !== this.abilityEpoch) return false;
+        if (!granted && !(await this.requestMicPermission())) {
           this.enrollError = true; this.enrollStatus = '请先授予麦克风权限再录入声纹'; return false;
         }
+        if (epoch !== this.abilityEpoch) return false;
         this.cancelIdleUnloadTimers();
         if (this.coreFlight !== null || !this.enginesReady) await this.reloadEngines();
         if (epoch !== this.abilityEpoch) return false;
@@ -693,7 +722,17 @@ export class InterpreterAppStore {
     }
   }
 
-  deleteSelfVoiceprint(): void { this.storage.deleteVoiceprint(); this.core.setSelfVoiceprints([]); this.hasVoiceprint = false; this.enrollStatus = '已删除你的声音记录'; }
+  deleteSelfVoiceprint(): boolean {
+    if (this.enrolling) return false;
+    let removed = this.storage.deleteVoiceprint();
+    try { this.core.setSelfVoiceprints([]); }
+    catch (_e) { removed = false; }
+    this.voiceprintDeletePending = !removed;
+    this.hasVoiceprint = false;
+    this.enrollError = !removed;
+    this.enrollStatus = removed ? '已删除你的声音记录' : '声纹删除未完成，请重试。完成前请勿重新录入。';
+    return removed;
+  }
 
   clearSubtitlesWithUndo(): void {
     if (this.subtitles.length === 0 || !this.core.clearWithUndo()) return;
@@ -990,6 +1029,12 @@ export class InterpreterAppStore {
       hilog.warn(DOMAIN, TAG, 'exportSessionToFile failed: %{public}s', JSON.stringify(err));
       this.showTransientNotice('未保存导出文件', 'info', 1800); return false;
     }
+  }
+
+  async recheckCapturePermission(): Promise<void> {
+    const intent = this.controlEpoch;
+    if (await this.checkMicPermission() || intent !== this.controlEpoch || !this.isRunning) return;
+    if (await this.stopInterpreting()) this.showTransientNotice('麦克风权限已关闭，听译已停止', 'warn');
   }
 
   onAppForeground(): void {

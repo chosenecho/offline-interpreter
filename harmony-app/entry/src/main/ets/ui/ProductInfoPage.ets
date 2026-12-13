@@ -133,7 +133,7 @@ export struct ProductInfoPage {
       this.sectionText('麦克风未授权', '请在系统设置的应用权限中找到耳边译，允许使用麦克风，再返回检查。')
     }
     Column() {
-      InfoLine({ label: '我的声纹', detail: this.storeRef.hasVoiceprint ? '已录入' : '未录入 · 可选',
+      InfoLine({ label: '我的声纹', detail: this.storeRef.voiceprintDeletePending ? '待删除' : this.storeRef.hasVoiceprint ? '已录入' : '未录入 · 可选',
         open: (): void => { this.showVoice = true; } })
       InfoLine({ label: '多人区分', detail: this.storeRef.multiSpeakerEnabled ? '已开启' : '已关闭' })
       InfoLine({ label: '译文播报', detail: !this.storeRef.targetLang.supportsTts ? '当前语言仅字幕' :
@@ -161,7 +161,7 @@ export struct ProductInfoPage {
       InfoLine({ label: '我的声纹', detail: this.scanning ? '…' : byteLabel(this.usage.voice), open: (): void => { this.showVoice = true; } })
     }.width('100%').backgroundColor($r('app.color.surface_card')).borderRadius(20)
     this.sectionText('语音与网络', '听写、翻译和播报在本机完成。下载离线资源需要联网。仅在你主动录入时保存本人的声纹特征，可在「我的声纹」中删除。')
-    this.sectionText('记录与删除', '对话保存在应用内。移入回收站后仍占用空间，永久删除后无法恢复。已导出的文件和剪贴板内容需单独管理。系统备份和设备迁移受系统设置影响。')
+    this.sectionText('记录与删除', '对话保存在应用内。移入回收站后仍占用空间，永久删除后无法恢复。已导出的文件和剪贴板内容需单独管理。本应用已关闭系统备份与恢复，换机前请自行保存需要的对话。旧备份需在系统中单独管理。')
   }
 
   @Builder

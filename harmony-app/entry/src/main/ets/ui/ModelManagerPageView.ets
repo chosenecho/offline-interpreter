@@ -17,7 +17,10 @@ export struct ModelManagerPageView {
   }
 
   private componentName(spec: OfflineModelCatalogItem): string {
-    if (spec.kind === 'QWEN3_ASR_0_6B') return '多语言听写';
+    if (spec.kind === 'QWEN3_ASR_0_6B') {
+      const path = this.storeRef.modelManager.getQwen3AsrLlmGgufPath();
+      return path === null ? '多语言听写' : (path.endsWith('q4_k_m.gguf') ? '多语言听写 · Q4' : '多语言听写 · Q8');
+    }
     if (spec.kind === 'HY_MT3_TRANSLATOR') return '离线翻译';
     if (spec.kind === 'CAMPP_SPEAKER') return '说话人区分';
     if (spec.kind === 'QWEN3_TTS_0_6B') return '中英语音播报';
@@ -87,7 +90,8 @@ export struct ModelManagerPageView {
   private confirmRemove(spec: OfflineModelCatalogItem): void {
     this.getUIContext().showAlertDialog({
       title: `移除「${this.componentName(spec)}」？`,
-      message: this.downloadable(spec) ? '移除后需重新下载才能使用此功能。' : '当前无法重新下载，请谨慎移除。',
+      message: spec.kind === 'QWEN3_ASR_0_6B' && this.storeRef.modelManager.getQwen3AsrLlmGgufPath()?.endsWith('q4_k_m.gguf') ?
+        '将移除听写组件及本地 Q4、Q8 模型。重新下载提供 Q8，Q4 需单独导入。' : this.downloadable(spec) ? '移除后需重新下载才能使用此功能。' : '当前无法重新下载，请谨慎移除。',
       primaryButton: { value: '取消', action: (): void => {} },
       secondaryButton: { value: '移除', fontColor: $r('app.color.danger_solid'),
         action: (): void => { this.storeRef.deleteSingleModel(spec); } },
@@ -102,7 +106,7 @@ export struct ModelManagerPageView {
           Row({ space: 6 }) {
             Text(this.componentName(spec)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
               .layoutWeight(1)
-            Text(this.formatSize(spec.sizeMb)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_tertiary'))
+            Text(this.formatSize(this.storeRef.modelManager.modelSizeMb(spec))).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_tertiary'))
           }.width('100%').alignItems(VerticalAlign.Center)
           Text(!this.downloadable(spec) && this.statusOf(spec).status !== 'READY' ?
             '暂不可下载' : this.purpose(spec)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('sys.color.font_secondary')).lineHeight(18).width('100%')
@@ -156,13 +160,22 @@ export struct ModelManagerPageView {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%')
 
+          if (this.storeRef.enginesReady) {
+            Text(`听写 ${this.storeRef.engineStatus.asrBackend.includes('kleidiai') ? 'KleidiAI' : '通用 CPU'} · 翻译 ${this.storeRef.engineStatus.translatorBackend.includes('kleidiai') ? 'KleidiAI' : '通用 CPU'}`)
+              .fontSize(12).fontColor($r('sys.color.font_secondary')).width('100%')
+            if (this.storeRef.activeCoreConfig.length > 0) {
+              Text(this.storeRef.activeCoreConfig)
+                .fontSize(12).fontColor($r('sys.color.font_secondary')).width('100%')
+            }
+          }
+
           Progress({ value: this.storeRef.completedRequiredMb, total: Math.max(1, this.storeRef.totalRequiredMb),
             type: ProgressType.Linear }).width('100%').height(7).color($r('app.color.accent'))
             .backgroundColor($r('app.color.surface_elevated'))
 
           Row({ space: 10 }) {
             if (this.pendingDownloads.length > 0 || this.downloading || this.storeRef.isDownloadingAny) {
-              Button(this.storeRef.isDownloadingAny ? '正在下载…' : this.downloading ? '正在加载…' : (this.storeRef.completedRequiredMb > 0 ? '下载缺少的资源' : '一键下载全部模型'))
+              Button(this.storeRef.isDownloadingAny ? (this.storeRef.modelManager.isCheckingInstalled() ? '正在校验…' : '正在下载…') : this.downloading ? '正在加载…' : (this.storeRef.completedRequiredMb > 0 ? '下载缺少的资源' : '一键下载全部模型'))
                 .layoutWeight(1).height(44).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('app.color.canvas_bg')).backgroundColor($r('app.color.action_fill'))
                 .enabled(!this.downloading && !this.storeRef.isDownloadingAny)
                 .onClick((): void => { this.confirmDownload(this.pendingDownloads); })
@@ -174,7 +187,7 @@ export struct ModelManagerPageView {
                 Text('重新加载').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
               }.padding({ left: 13, right: 15 })
             }.height(42).type(ButtonType.Capsule).backgroundColor($r('app.color.surface_elevated')).enabled(!this.storeRef.isRunning && !this.storeRef.enrolling && !this.storeRef.loadingEngines && !this.downloading && !this.storeRef.isDownloadingAny)
-              .onClick((): void => { this.storeRef.modelManager.refreshStates(); this.storeRef.reloadEngines(); })
+              .onClick((): void => { void this.storeRef.modelManager.verifyInstalled(true).then((): void => { void this.storeRef.reloadEngines(); }); })
           }.width('100%')
         }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card')).border({ width: 0.5, color: $r('app.color.hairline_divider') })
 

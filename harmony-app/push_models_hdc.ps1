@@ -15,10 +15,15 @@ if ($ModelsRoot) {
     $ModelsRoot = (Resolve-Path -LiteralPath $ModelsRoot).Path
     $engine = & $Python -B "$PSScriptRoot/../tools/engine.py"
     if ($LASTEXITCODE -ne 0 -or !$engine) { throw 'Resolve engine.lock.json before pushing models.' }
-    & $Python -B "$engine/tools/check_models.py" $ModelsRoot --tts
+    $specs = (Get-Content "$engine/models/manifest.json" -Raw | ConvertFrom-Json).files
+    if (($specs | Where-Object component -eq 'asr_decoder').fallback) {
+        $paths = & $Python -B "$engine/tools/check_models.py" $ModelsRoot --tts --paths
+    } else {
+        & $Python -B "$engine/tools/check_models.py" $ModelsRoot --tts
+        $paths = $specs.path
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Model verification failed.' }
     if ($VerifyOnly) { return }
-    $manifest = Get-Content -LiteralPath "$engine/models/manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 } elseif ($VerifyOnly -or !($Qwen3AsrOutDir -or $MatchaTtsDir -or $OmcDir -or $PcModels)) {
     throw 'Specify -ModelsRoot with the complete CPU model set or provide explicit component paths.'
 }
@@ -34,18 +39,18 @@ function Send-IfExists([string]$src, [string]$rel) {
     if (-not (Test-Path $src)) { return }
     $mb = [math]::Round((Get-Item $src).Length / 1MB, 1)
     Write-Output "Pushing $(Split-Path -Leaf $src) ($mb MB) -> $root/$rel"
-    & $hdc @hp file send -b $BundleName $src "$root/$rel"
+    & $hdc @hp file send -b $BundleName (Resolve-Path -LiteralPath $src).Path "$root/$rel"
     if ($LASTEXITCODE -ne 0) { throw "hdc file send failed for $src" }
 }
 
 if ($ModelsRoot) {
-    foreach ($file in $manifest.files) {
-        Send-IfExists (Join-Path $ModelsRoot $file.path) $file.path
+    foreach ($file in $paths) {
+        Send-IfExists (Join-Path $ModelsRoot $file) $file
     }
     Write-Output 'Pushed verified CPU model set. Reload models in the app.'
     return
 }
-foreach ($f in @("qwen3_asr_encoder.int8.onnx", "qwen3-asr-0.6b-q8_0.gguf", "qwen3-asr-0.6b-q4_0.gguf")) {
+foreach ($f in @("qwen3_asr_encoder.int8.onnx", "qwen3-asr-0.6b-q8_0.gguf", "qwen3-asr-0.6b-q4_k_m.gguf")) {
     if ($Qwen3AsrOutDir) { Send-IfExists (Join-Path $Qwen3AsrOutDir $f) "qwen3-asr-0.6b/$f" }
 }
 if ($OmcDir) {

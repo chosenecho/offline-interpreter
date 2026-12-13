@@ -1,3 +1,4 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import nativeAi, {
   NativeAudioRouteInfo, NativeCoreEngineStatus, NativeCoreModelConfig, NativeEnrollResult,
@@ -188,15 +189,22 @@ export function toAudioRouteInfo(info: NativeAudioRouteInfo): AudioRouteInfo {
   return { builtInMicName: info.builtInMicName.length > 0 ? info.builtInMicName : null, isBuiltInMicAvailable: info.isBuiltInMicAvailable, isMicLocked: info.isMicLocked };
 }
 
+// Qualified with the 512-token translation context and two decode threads.
+export function prefillThreads(model: string, decoder: string): number {
+  return model.trim() === 'SGT-AL00' && decoder.endsWith('/qwen3-asr-0.6b-q4_k_m.gguf') ? 6 : 4;
+}
+
 export function buildCoreModelConfig(mm: OfflineModelManager): NativeCoreModelConfig {
+  const decoder = mm.getQwen3AsrLlmGgufPath() ?? '';
+  const prefill = prefillThreads(deviceInfo.productModel, decoder);
   const vadRel: string = 'silero-vad-v5/silero_vad.onnx';
   return {
     vadOnnxPath: mm.hasFile(vadRel) ? mm.filePath(vadRel) : '',
     asrEncoderOnnxPath: mm.getQwen3AsrEncoderOnnxPath() ?? '', asrEncoderOmcPath: mm.getQwen3AsrEncoderOmcPath() ?? '',
-    asrEncoderCacheDir: mm.getQwen3AsrEncoderCacheDir(), asrLlmGgufPath: mm.getQwen3AsrLlmGgufPath() ?? '',
+    asrEncoderCacheDir: mm.getQwen3AsrEncoderCacheDir(), asrLlmGgufPath: decoder,
     camppOmcPath: mm.getCamppOmcPath() ?? '', camppOnnxPath: mm.getCamppOnnxPath() ?? '', camppCacheDir: mm.getCamppCacheDir(),
     translatorGgufPath: mm.getTranslatorGgufPath() ?? '',
-    asrDecodeThreads: 2, asrPrefillThreads: 4, translatorDecodeThreads: 2, translatorPrefillThreads: 4, translatorCtxLen: 512,
+    asrDecodeThreads: 2, asrPrefillThreads: prefill, translatorDecodeThreads: 2, translatorPrefillThreads: prefill, translatorCtxLen: 512,
   };
 }
 
@@ -228,6 +236,8 @@ export function toNativeSpeakers(speakers: SessionSpeakerItem[]): NativeSpeakerI
 export class NativeCoreSessionBridge {
   private handle: number = 0;
   private cachedSubtitles: SubtitleRecord[] = [];
+  private activeConfig: string = '';
+  getActiveConfig(): string { return this.activeConfig; }
   private cachedEngineStatus: NativeCoreEngineStatus = {
     segmenterBackend: '未初始化', asrBackend: '未初始化', speakerBackend: '未初始化',
     translatorBackend: '未初始化', ttsBackend: '未初始化',
@@ -290,7 +300,12 @@ export class NativeCoreSessionBridge {
 
   async initCore(mm: OfflineModelManager): Promise<NativeCoreEngineStatus> {
     if (!this.ensureCreated()) return this.cachedEngineStatus;
-    const st: NativeCoreEngineStatus = await nativeAi.coreSessionInitCoreAsync(this.handle, buildCoreModelConfig(mm));
+    const config = buildCoreModelConfig(mm);
+    const st: NativeCoreEngineStatus = await nativeAi.coreSessionInitCoreAsync(this.handle, config);
+    const quant = config.asrLlmGgufPath.endsWith('q4_k_m.gguf') ? 'Q4' :
+      (config.asrLlmGgufPath.endsWith('q8_0.gguf') ? 'Q8' : 'unknown');
+    this.activeConfig = st.asrReady && st.translatorReady ?
+      `听写 ${quant} · 预填充 ${config.asrPrefillThreads} / ${config.translatorPrefillThreads} · 解码 ${config.asrDecodeThreads} / ${config.translatorDecodeThreads}` : '';
     this.cachedEngineStatus = st;
     this.callbacks.onEngineStatusChanged(st);
     return st;

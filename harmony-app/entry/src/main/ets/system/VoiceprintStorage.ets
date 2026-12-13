@@ -14,7 +14,22 @@ export interface PersistedUiSettings {
   asrHotwords: string; vadSegmentationId: string; ttsVoiceId: string;
 }
 
+export class VoiceprintFiles {
+  exists(path: string): boolean { return fileIo.accessSync(path); }
+  remove(path: string): void { fileIo.unlinkSync(path); }
+  mark(path: string): void {
+    fileIo.closeSync(fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY));
+  }
+}
+
 export class VoiceprintStorage {
+  private files: VoiceprintFiles;
+
+  constructor(files: VoiceprintFiles = new VoiceprintFiles(), directory: string = '') {
+    this.files = files;
+    this.filesDir = directory;
+  }
+
   private filesDir: string = '';
   private pref: preferences.Preferences | null = null;
 
@@ -28,7 +43,8 @@ export class VoiceprintStorage {
 
   hasVoiceprint(): boolean {
     if (this.filesDir.length === 0) return false;
-    try { return fileIo.accessSync(this.vpPath(false)); } catch (_e) { return false; }
+    try { return this.files.exists(this.vpPath(false)) || this.files.exists(this.vpPath(true)); }
+    catch (_e) { return true; }
   }
 
   saveVoiceprints(anchors: Float32Array[]): void {
@@ -40,6 +56,7 @@ export class VoiceprintStorage {
 
   loadVoiceprints(): Float32Array[] {
     const out: Float32Array[] = [];
+    if (!this.filesDir || this.deletionState() !== 'clear') return out;
     const p1: Float32Array | null = this.readFloat32File(this.vpPath(false));
     const p2: Float32Array | null = this.readFloat32File(this.vpPath(true));
     if (p1 !== null && p1.length > 0) out.push(p1);
@@ -47,7 +64,30 @@ export class VoiceprintStorage {
     return out;
   }
 
-  deleteVoiceprint(): void { this.unlinkQuietly(this.vpPath(false)); this.unlinkQuietly(this.vpPath(true)); }
+  private deletionMarker(): string { return this.filesDir + '/self_voiceprint.delete'; }
+
+  deletionState(): 'clear' | 'pending' | 'unknown' {
+    if (!this.filesDir) return 'unknown';
+    try { return this.files.exists(this.deletionMarker()) ? 'pending' : 'clear'; }
+    catch (_e) { return 'unknown'; }
+  }
+
+  private removeAndConfirm(path: string): boolean {
+    try {
+      if (this.files.exists(path)) this.files.remove(path);
+      return !this.files.exists(path);
+    } catch (_e) { return false; }
+  }
+
+  deleteVoiceprint(): boolean {
+    if (!this.filesDir) return false;
+    // Persist intent before touching either anchor so a partial deletion survives restart.
+    try { this.files.mark(this.deletionMarker()); }
+    catch (_e) { return false; }
+    const primary = this.removeAndConfirm(this.vpPath(false));
+    const alternate = this.removeAndConfirm(this.vpPath(true));
+    return primary && alternate && this.removeAndConfirm(this.deletionMarker());
+  }
 
   loadSettings(): PersistedUiSettings {
     const d: PersistedUiSettings = {

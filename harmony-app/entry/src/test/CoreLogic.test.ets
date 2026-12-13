@@ -1,3 +1,5 @@
+import { ModelRemoteFile } from '../main/ets/model/InterpreterModels';
+import { ModelFiles, OfflineModelManager } from '../main/ets/download/OfflineModelManager';
 import { modelDownloadUrls, validModelFile } from '../main/ets/download/ModelIntegrity';
 import { SPEECH_FILES } from '../main/ets/download/SpeechFiles';
 import { byteLabel, noticePage, readiness } from '../main/ets/model/ProductStatus';
@@ -9,6 +11,7 @@ import {
   NativeSubtitleInput,
 } from 'offline-interpreter-engine';
 import {
+  prefillThreads,
   parseEngineStatusFromJson,
   parseSpeakersFromJson,
   reconcileSingleSubtitlePatch,
@@ -44,12 +47,83 @@ import {
 } from '../main/ets/model/SessionUtils';
 import { ThermalMonitor } from '../main/ets/system/ThermalMonitor';
 
+class LocalModels extends ModelFiles {
+  invalidVariant: string = '';
+  legacy: boolean = false;
+  migrated: boolean = false;
+  migrate(source: string, dest: string): void {
+    this.migrated = source.endsWith('q8_0.gguf') && dest.endsWith('q4_k_m.gguf');
+  }
+  stampValue: string = 'original';
+  valid: boolean = true;
+  changeDuringCheck: boolean = false;
+  stamp(path: string): string { return this.stampValue; }
+  async matches(item: ModelRemoteFile, path: string): Promise<boolean> {
+    if (item.relativePath.endsWith('q4_k_m.gguf') && path.endsWith('q8_0.gguf')) return this.legacy;
+    if (this.changeDuringCheck) this.stampValue += 'x';
+    return this.valid && (!this.invalidVariant || !path.includes(this.invalidVariant));
+  }
+}
+
 /**
  * ArkTS shell unit tests.
  * The offline-interpreter-engine repository tests the native speech pipeline.
  */
 export default function coreLogicTest(): void {
   describe('OfflineInterpreterShellLogic', () => {
+    it('selects six prefill threads only for the tested Q4 configuration', 0, () => {
+      const q4 = '/models/qwen3-asr-0.6b-q4_k_m.gguf';
+      expect(prefillThreads('SGT-AL00 ', q4)).assertEqual(6);
+      expect(prefillThreads('SGT-AL00', '/models/qwen3-asr-0.6b-q8_0.gguf')).assertEqual(4);
+      expect(prefillThreads('other', q4)).assertEqual(4);
+      expect(prefillThreads('SGT-AL00', '')).assertEqual(4);
+    });
+    it('prefersVerifiedQ4AndFallsBackToVerifiedQ8', 0, async () => {
+      const files = new LocalModels();
+      const manager = new OfflineModelManager(files);
+      await manager.verifyInstalled(true);
+      expect(manager.getQwen3AsrLlmGgufPath()?.endsWith('q4_k_m.gguf')).assertTrue();
+      const smallMb = manager.totalRequiredMb();
+      files.invalidVariant = 'q4_k_m';
+      await manager.verifyInstalled(true);
+      expect(manager.getQwen3AsrLlmGgufPath()?.endsWith('q8_0.gguf')).assertTrue();
+      expect(manager.totalRequiredMb() > smallMb).assertTrue();
+      files.invalidVariant = 'q8_0';
+      await manager.verifyInstalled(true);
+      expect(manager.isKindReady('QWEN3_ASR_0_6B')).assertTrue();
+      files.valid = false;
+      await manager.verifyInstalled(true);
+      expect(manager.getQwen3AsrLlmGgufPath() === null).assertTrue();
+    });
+    it('migratesOnlyTheKnownMisnamedQ4', 0, async () => {
+      const files = new LocalModels();
+      const manager = new OfflineModelManager(files);
+      await manager.verifyInstalled(true);
+      expect(files.migrated).assertFalse();
+      files.legacy = true;
+      await manager.verifyInstalled(true);
+      expect(files.migrated).assertTrue();
+    });
+    it('onlyPassesVerifiedModelsToTheEngine', 0, async () => {
+      const files = new LocalModels();
+      const manager = new OfflineModelManager(files);
+      expect(manager.getTranslatorGgufPath() === null).assertTrue();
+      await manager.verifyInstalled(true);
+      expect(manager.areRequiredModelsReady()).assertTrue();
+      expect(manager.getTranslatorGgufPath() !== null).assertTrue();
+      files.stampValue = 'replaced';
+      expect(manager.getTranslatorGgufPath() === null).assertTrue();
+      expect(manager.isKokoroTtsModelReady()).assertFalse();
+      files.valid = false;
+      await manager.verifyInstalled(true);
+      expect(manager.areRequiredModelsReady()).assertFalse();
+      expect(manager.getQwen3AsrEncoderOnnxPath() === null).assertTrue();
+      expect(manager.getStatus('hy_mt3_1_8b_q4_k_m').status).assertEqual('ERROR');
+      files.valid = true;
+      files.changeDuringCheck = true;
+      await manager.verifyInstalled(true);
+      expect(manager.getTranslatorGgufPath() === null).assertTrue();
+    });
     it('modelScopeIsIsolatedAndHuggingFaceKeepsBothVerifiedFallbacks', 0, () => {
       for (const file of SPEECH_FILES) {
         const defaults = modelDownloadUrls(file, false);
