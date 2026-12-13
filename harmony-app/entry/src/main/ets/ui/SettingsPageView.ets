@@ -1,242 +1,195 @@
-import {
-  QWEN3_TTS_VOICES, SENSITIVITY_PRESETS, SensitivityConfig, SPEECH_SPEED_OPTIONS, SpeechSpeedConfig,
-  TtsVoiceOption, VAD_SEGMENTATION_PRESETS, VadSegmentationConfig,
-} from '../model/InterpreterModels';
+import { PlaybackButton } from './PlaybackButton';
+import { showInterpreterToast } from './UiFeedback';
+import { QWEN3_TTS_VOICES, SPEECH_SPEED_OPTIONS, SpeechSpeedConfig, TtsVoiceOption } from '../model/InterpreterModels';
+import { hotwordSummary, needsMuteToggle } from '../model/SettingsValues';
+import { VoiceprintEnrollSheet } from './VoiceprintEnrollSheet';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
 @ComponentV2
 export struct SettingsPageView {
+  @Local choosingVoice: boolean = false;
+  @Local choosingSpeed: boolean = false;
+  @Local voiceSheet: boolean = false;
+  @Param onPreview: () => void = (): void => {};
   @Param onOpenModels: () => void = (): void => {};
-  @Local hotwordsDraft: string = '';
-  @Local advancedExpanded: boolean = false;
+  @Param onAdvanced: () => void = (): void => {};
+  @Param onHotwords: () => void = (): void => {};
   private readonly storeRef = interpreterStore;
 
-  aboutToAppear(): void { this.hotwordsDraft = this.storeRef.asrHotwords; }
-  private getModelSummaryBadge(): string { return this.storeRef.requiredModelsReady ? '已就绪' : (this.storeRef.isDownloadingAny ? '下载中…' : '需下载'); }
+  private getModelSummaryBadge(): string { return this.storeRef.requiredModelsReady ? '已就绪' : (this.storeRef.isDownloadingAny ? '下载中…' : (this.storeRef.interpretationModelsInstalled ? '字幕可用' : '待准备')); }
   private isVoiceSelected(v: TtsVoiceOption): boolean { return this.storeRef.ttsVoice.id === v.id; }
   private handleSelectVoice(v: TtsVoiceOption): void { this.storeRef.triggerHaptic(10); void this.storeRef.selectTtsVoice(v.id); }
 
-  private saveHotwordsIfChanged(): void {
-    const trimmed: string = this.hotwordsDraft.trim();
-    if (trimmed !== this.storeRef.asrHotwords) {
-      this.storeRef.setAsrHotwords(trimmed);
-      this.storeRef.showTransientNotice(trimmed.length > 0 ? '专有名词已保存' : '已清空专有名词', 'ok', 1500);
+  aboutToDisappear(): void { if (this.choosingVoice) this.storeRef.stopPreview(); }
+
+  private async audition(voice: TtsVoiceOption): Promise<void> {
+    const notice = await this.storeRef.previewVoice(voice);
+    if (notice && this.choosingVoice) {
+      if (!this.storeRef.modelManager.isKindReady('QWEN3_TTS_0_6B')) {
+        this.choosingVoice = false;
+        this.onOpenModels();
+      }
+      showInterpreterToast(this.getUIContext(), notice);
     }
   }
 
   @Builder
-  private buildVoiceChip(voice: TtsVoiceOption): void {
-    Row({ space: 6 }) {
-      Column({ space: 2 }) {
-        Text(voice.name).fontSize(13).fontWeight(this.isVoiceSelected(voice) ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.isVoiceSelected(voice) ? $r('app.color.fluid_blue') : $r('sys.color.font_primary'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        Text(voice.tag).fontSize(11).fontColor($r('sys.color.font_tertiary')).maxLines(1).width('100%')
-      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-      Button() {
-        SymbolGlyph($r('sys.symbol.speaker_wave_2')).fontSize(14).fontColor([
-          this.storeRef.previewingVoiceId === voice.id ? Color.White : (this.isVoiceSelected(voice) ? $r('app.color.fluid_blue') : $r('sys.color.icon_secondary')),
-        ])
-      }.width(28).height(28).type(ButtonType.Circle)
-        .backgroundColor(this.storeRef.previewingVoiceId === voice.id ? $r('app.color.fluid_blue') : $r('app.color.surface_card'))
-        .hitTestBehavior(HitTestMode.Block).onClick((): void => { this.handleSelectVoice(voice); void this.storeRef.previewVoice(voice); })
-    }.width('48.5%').padding({ left: 11, right: 8, top: 9, bottom: 9 }).margin({ bottom: 8 }).borderRadius(14)
-      .backgroundColor(this.isVoiceSelected(voice) ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
-      .border({ width: this.isVoiceSelected(voice) ? 1.0 : 0.5, color: this.isVoiceSelected(voice) ? $r('app.color.fluid_blue') : $r('app.color.hairline_divider') })
-      .alignItems(VerticalAlign.Center).onClick((): void => { this.handleSelectVoice(voice); })
+  private voiceOptions(): void {
+    Column({ space: 8 }) {
+      Text(this.storeRef.playbackModelNoticeVisible ? '播报模型正在准备' : '点音色名称选择，点右侧播放键试听')
+        .fontSize(14).fontColor($r('app.color.ink_muted'))
+      List({ space: 4 }) {
+        ForEach(QWEN3_TTS_VOICES, (voice: TtsVoiceOption) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: 8 }) {
+                  Column({ space: 3 }) {
+                    Text(voice.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+                    Text(voice.tag).fontSize(13).fontColor($r('sys.color.font_secondary'))
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                  if (this.isVoiceSelected(voice)) {
+                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([$r('app.color.accent')])
+                  }
+                }.width('100%').padding({ left: 16, top: 12, bottom: 12 })
+              }.id('choose_' + voice.id).padding(0).layoutWeight(1).backgroundColor(Color.Transparent)
+                .accessibilityText(voice.name + (this.isVoiceSelected(voice) ? '，已选中' : '，选择此音色'))
+                .onClick((): void => { this.handleSelectVoice(voice); })
+              PlaybackButton({
+                active: this.storeRef.playback.voiceId === voice.id, label: '试听' + voice.name,
+                controlId: 'audition_' + voice.id, activate: (): void => { void this.audition(voice); },
+              })
+            }.width('100%').padding({ right: 8 }).borderRadius(18).clip(true)
+              .backgroundColor(this.isVoiceSelected(voice) ? $r('app.color.playing_highlight_bg') : Color.Transparent)
+          }
+        }, (voice: TtsVoiceOption): string => voice.id)
+      }.width('100%').layoutWeight(1)
+    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 12 })
   }
 
   @Builder
-  private buildSectionHeader(title: string): void {
-    Text(title).fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary')).width('100%').padding({ left: 6, bottom: 2 })
+  private speedOptions(): void {
+    Scroll() {
+      Column() {
+        ForEach(SPEECH_SPEED_OPTIONS, (speed: SpeechSpeedConfig) => {
+          Row({ space: 12 }) {
+            Text(speed.label + '  ' + speed.rateLabel).fontSize(16).layoutWeight(1).fontColor($r('sys.color.font_primary'))
+            if (this.storeRef.speechSpeed.id === speed.id) {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(20).fontColor([$r('app.color.accent')])
+            }
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 20, right: 20 })
+            .accessibilityGroup(true).accessibilityText(speed.label + speed.rateLabel +
+              (this.storeRef.speechSpeed.id === speed.id ? '，已选中' : ''))
+            .onClick((): void => {
+              void this.storeRef.selectSpeechSpeed(speed.id);
+              this.choosingSpeed = false;
+            })
+        }, (speed: SpeechSpeedConfig): string => speed.id)
+      }.padding({ bottom: 20 })
+    }.width('100%')
   }
 
   @Builder
-  private buildStatusRow(label: string, valText: string): void {
-    Row({ space: 10 }) {
-      Text(label).fontSize(13).fontColor($r('sys.color.font_secondary'))
-      Blank()
-      Text(valText).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '62%' })
-    }.width('100%').padding({ top: 4, bottom: 4 })
+  private header(title: string): void {
+    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary'))
+      .width('100%').padding({ left: 20 })
   }
 
   @Builder
-  private buildSegmentBtn(label: string, selected: boolean, onTap: () => void): void {
-    Button(label).layoutWeight(1).height(34).type(ButtonType.Capsule).fontSize(12)
-      .fontWeight(selected ? FontWeight.Medium : FontWeight.Regular)
-      .fontColor(selected ? Color.White : $r('sys.color.font_primary'))
-      .backgroundColor(selected ? $r('app.color.fluid_blue') : Color.Transparent)
-      .onClick(onTap)
+  private divider(): void {
+    Divider().margin({ left: 20, right: 20 }).color($r('app.color.hairline_divider'))
   }
+
+  @Builder
+  private setting(label: string, checked: boolean, change: (value: boolean) => void): void {
+    Row({ space: 12 }) {
+      Text(label).fontSize(16).fontColor($r('sys.color.font_primary')).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: checked }).selectedColor($r('app.color.accent'))
+        .accessibilityText(label).onChange(change)
+    }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 20, right: 20, top: 4, bottom: 4 })
+  }
+
+  // Only the group clips its corners. Each press fills the whole row.
+  @Builder
+  private link(label: string, value: string, open: () => void): void {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        Text(label).fontSize(16).fontColor($r('sys.color.font_primary')).layoutWeight(1)
+        if (value.length > 0) {
+          Text(value).fontSize(14).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.End)
+            .constraintSize({ maxWidth: '42%' })
+        }
+        SymbolGlyph($r('sys.symbol.chevron_down')).rotate({ angle: -90 })
+          .fontSize(14).fontColor([$r('sys.color.icon_secondary')])
+      }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 20, right: 20, top: 8, bottom: 8 })
+    }.width('100%').padding(0).borderRadius(0).backgroundColor($r('app.color.surface_card'))
+      .accessibilityText(value.length > 0 ? label + '，' + value : label).onClick(open)
+  }
+
+  @Builder
+  private voiceSettings(): void { VoiceprintEnrollSheet() }
 
   build() {
     Scroll() {
       Column({ space: 16 }) {
-        Column({ space: 8 }) {
-          this.buildSectionHeader('听译体验')
-          Column({ space: 16 }) {
-            Column({ space: 8 }) {
-              Row() {
-                Text('播报语速').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                Blank()
-                Text(this.storeRef.speechSpeed.rateLabel).fontSize(12).fontColor($r('app.color.fluid_blue'))
-              }.width('100%')
-              Row({ space: 6 }) {
-                ForEach(SPEECH_SPEED_OPTIONS, (opt: SpeechSpeedConfig) => {
-                  this.buildSegmentBtn(`${opt.label} ${opt.rateLabel}`, this.storeRef.speechSpeed.id === opt.id, (): void => { this.storeRef.selectSpeechSpeed(opt.id); })
-                }, (opt: SpeechSpeedConfig): string => opt.id)
-              }.width('100%').padding(3).borderRadius(20).backgroundColor($r('app.color.surface_elevated'))
-            }.width('100%')
-
-            Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
-
-            Column({ space: 10 }) {
-              Row() {
-                Text('播报音色').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                Blank()
-                Text(this.storeRef.ttsVoice.name).fontSize(12).fontColor($r('app.color.fluid_blue')).maxLines(1)
-              }.width('100%')
-              Row({ space: 8 }) {
-                Text('中/英双语自然播报').fontSize(11).fontColor($r('sys.color.font_tertiary'))
-                Blank()
-                Text(this.storeRef.playbackModelNoticeVisible ? '播报模型正在准备' : '点喇叭试听').fontSize(11).fontColor($r('sys.color.font_tertiary'))
-              }.width('100%').alignItems(VerticalAlign.Center)
-              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-                ForEach(QWEN3_TTS_VOICES, (v: TtsVoiceOption) => { this.buildVoiceChip(v) }, (v: TtsVoiceOption): string => v.id)
-              }.width('100%')
-            }.width('100%')
-
-            Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
-
-            Row({ space: 12 }) {
-              Column({ space: 2 }) {
-                Text('大字号字幕').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                Text('放大屏幕上的译文字体，方便会议桌远看').fontSize(12).fontColor($r('sys.color.font_secondary'))
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Toggle({ type: ToggleType.Switch, isOn: this.storeRef.largeSubtitleFont })
-                .selectedColor($r('app.color.fluid_blue')).onChange((isOn: boolean): void => { this.storeRef.setLargeSubtitleFont(isOn); })
-            }.width('100%')
-
-            Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
-
-            Column({ space: 8 }) {
-              Row() {
-                Text('常用专有名词').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                Blank()
-                Text('逗号隔开，提高听写准确度').fontSize(11).fontColor($r('sys.color.font_tertiary'))
-              }.width('100%')
-              Row({ space: 8 }) {
-                TextInput({ text: this.hotwordsDraft, placeholder: '输入人名、公司名或行业词，用逗号隔开' })
-                  .layoutWeight(1).height(40).borderRadius(12).backgroundColor($r('app.color.surface_elevated'))
-                  .fontSize(14).fontColor($r('sys.color.font_primary'))
-                  .onChange((val: string): void => { this.hotwordsDraft = val; })
-                  .onBlur((): void => { this.saveHotwordsIfChanged(); }).onSubmit((): void => { this.saveHotwordsIfChanged(); })
-                if (this.hotwordsDraft.trim() !== this.storeRef.asrHotwords) {
-                  Button('保存').height(40).padding({ left: 14, right: 14 }).type(ButtonType.Capsule).fontSize(13)
-                    .fontWeight(FontWeight.Medium).fontColor(Color.White).backgroundColor($r('app.color.fluid_blue'))
-                    .onClick((): void => { this.saveHotwordsIfChanged(); })
-                }
-              }.width('100%')
-            }.width('100%')
-          }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card')).border({ width: 0.5, color: $r('app.color.hairline_divider') })
-        }.width('100%')
-
-        Column({ space: 8 }) {
-          this.buildSectionHeader('离线语音包')
-          Row({ space: 10 }) {
-            Column({ space: 3 }) {
-              Text('离线语音与翻译包').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-              Text('管理必需翻译包、多人抢话增强与多语播报').fontSize(12).fontColor($r('sys.color.font_secondary'))
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Text(this.getModelSummaryBadge()).fontSize(12).fontWeight(FontWeight.Medium)
-              .fontColor(this.storeRef.requiredModelsReady ? $r('sys.color.confirm') : $r('app.color.fluid_blue'))
-              .padding({ left: 10, right: 10, top: 4, bottom: 4 }).borderRadius(10)
-              .backgroundColor(this.storeRef.requiredModelsReady ? $r('app.color.ok_soft') : $r('app.color.playing_highlight_bg'))
-            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('sys.color.icon_secondary')])
-          }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card'))
-            .border({ width: 0.5, color: $r('app.color.hairline_divider') }).onClick((): void => { this.onOpenModels(); })
-        }.width('100%')
-
-        Column({ space: 8 }) {
-          this.buildSectionHeader('更多')
-          Column({ space: 14 }) {
-            Row({ space: 10 }) {
-              Column({ space: 2 }) {
-                Text('高级选项').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                Text('断句停顿节奏、辨认我声音的严格度与运行状态').fontSize(12).fontColor($r('sys.color.font_secondary'))
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              SymbolGlyph(this.advancedExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down')).fontSize(16).fontColor([$r('sys.color.icon_secondary')])
-            }.width('100%').onClick((): void => { this.advancedExpanded = !this.advancedExpanded; })
-
-            if (this.advancedExpanded) {
-              Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
-              Column({ space: 8 }) {
-                Row() {
-                  Text('停顿多久算说完一句').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                  Blank()
-                  Text(this.storeRef.vadSegmentation.detail).fontSize(12).fontColor($r('app.color.fluid_blue'))
-                }.width('100%')
-                Row({ space: 6 }) {
-                  ForEach(VAD_SEGMENTATION_PRESETS, (p: VadSegmentationConfig) => {
-                    this.buildSegmentBtn(p.label, this.storeRef.vadSegmentation.id === p.id, (): void => { this.storeRef.selectVadSegmentation(p.id); })
-                  }, (p: VadSegmentationConfig): string => p.id)
-                }.width('100%').padding(3).borderRadius(20).backgroundColor($r('app.color.surface_elevated'))
-              }.width('100%')
-
-              Column({ space: 8 }) {
-                Text('辨认我声音的严格度').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).width('100%')
-                Row({ space: 6 }) {
-                  ForEach(SENSITIVITY_PRESETS, (s: SensitivityConfig) => {
-                    this.buildSegmentBtn(s.label, this.storeRef.sensitivity.id === s.id, (): void => { this.storeRef.selectSensitivity(s.id); })
-                  }, (s: SensitivityConfig): string => s.id)
-                }.width('100%').padding(3).borderRadius(20).backgroundColor($r('app.color.surface_elevated'))
-              }.width('100%')
-
-              Row({ space: 12 }) {
-                Column({ space: 2 }) {
-                  Text('显示翻译耗时').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                  Text('在每条字幕下方显示听写和翻译用时').fontSize(12).fontColor($r('sys.color.font_secondary'))
-                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                Toggle({ type: ToggleType.Switch, isOn: this.storeRef.showLatencyDebug })
-                  .selectedColor($r('app.color.fluid_blue')).onChange((isOn: boolean): void => { this.storeRef.setShowLatencyDebug(isOn); })
-              }.width('100%')
-
-              Row({ space: 12 }) {
-                Column({ space: 2 }) {
-                  Text('离线回放评测').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                  Text(this.storeRef.replayStatusText.length > 0 ? this.storeRef.replayStatusText : '回放 files/replay/*.pcm 并导出基线指标').fontSize(12).fontColor($r('sys.color.font_secondary'))
-                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                Button(this.storeRef.isReplayingBenchmark ? '回放中…' : '运行回放').height(32).type(ButtonType.Capsule).fontSize(12)
-                  .fontWeight(FontWeight.Medium).fontColor(Color.White).backgroundColor($r('app.color.fluid_blue'))
-                  .enabled(!this.storeRef.isReplayingBenchmark && (this.storeRef.enginesReady || this.storeRef.enginesSleepingForIdle))
-                  .padding({ left: 14, right: 14 }).onClick((): void => { this.storeRef.runOfflineReplayBenchmark('all'); })
-              }.width('100%')
-
-              Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5)
-
-              Column({ space: 4 }) {
-                Row() {
-                  Text('当前运行状态').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-                  Blank()
-                  Text(this.storeRef.enginesReady ? '正常' : (this.storeRef.enginesSleepingForIdle ? '休眠省电' : '未就绪'))
-                    .fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.storeRef.enginesReady ? $r('sys.color.confirm') : $r('sys.color.font_secondary'))
-                }.width('100%').margin({ bottom: 4 })
-                this.buildStatusRow('收音麦克风', this.storeRef.routeInfo.isMicLocked ? '手机内置麦克风' : '系统默认')
-                this.buildStatusRow('多人抢话切分', this.storeRef.engineStatus.segmenterBackend)
-                this.buildStatusRow('语音听写', this.storeRef.engineStatus.asrBackend)
-                this.buildStatusRow('声音识别', this.storeRef.engineStatus.speakerBackend)
-                this.buildStatusRow('离线翻译', this.storeRef.engineStatus.translatorBackend)
-                this.buildStatusRow('语音播报', this.storeRef.engineStatus.ttsBackend)
-                this.buildStatusRow('温度状态', this.storeRef.thermalTier === 'HOT' ? '偏热（仅字幕保护）' : (this.storeRef.thermalTier === 'WARM' ? '偏温（已自动节能）' : '正常'))
-              }.width('100%').padding(12).borderRadius(14).backgroundColor($r('app.color.surface_elevated'))
-            }
-          }.width('100%').padding(16).borderRadius(20).backgroundColor($r('app.color.surface_card')).border({ width: 0.5, color: $r('app.color.hairline_divider') })
-        }.width('100%')
-
-        Column().height(28)
-      }.width('100%').padding({ left: 16, right: 16, top: 68, bottom: 28 })
-    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).backgroundColor($r('app.color.canvas_bg'))
+        Column({ space: 6 }) {
+          this.header('字幕')
+          Column() {
+            this.setting('显示原文', this.storeRef.showOriginal, (v: boolean): void => { void this.storeRef.setShowOriginal(v); })
+            this.divider()
+            this.setting('大号字幕', this.storeRef.largeSubtitleFont, (v: boolean): void => { this.storeRef.setLargeSubtitleFont(v); })
+          }.width('100%').borderRadius(20).clip(true).backgroundColor($r('app.color.surface_card'))
+        }
+        Column({ space: 6 }) {
+          this.header('声音与播报')
+          Column() {
+            this.setting('自动播报', !this.storeRef.isMuted, (v: boolean): void => {
+              if (needsMuteToggle(v, this.storeRef.isMuted)) this.storeRef.toggleMute();
+            })
+            this.divider()
+            Row() {
+              this.link('播报音色', this.storeRef.ttsVoice.name, (): void => { this.choosingVoice = true; })
+            }.width('100%').bindSheet(this.choosingVoice, this.voiceOptions(), {
+              detents: [SheetSize.MEDIUM, SheetSize.LARGE], dragBar: true, title: { title: '播报音色' },
+              backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.choosingVoice = false; this.storeRef.stopPreview(); },
+            })
+            this.divider()
+            Row() {
+              this.link('播报语速', this.storeRef.speechSpeed.label + ' ' + this.storeRef.speechSpeed.rateLabel,
+                (): void => { this.choosingSpeed = true; })
+            }.width('100%').bindSheet(this.choosingSpeed, this.speedOptions(), {
+              detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE], dragBar: true, title: { title: '播报语速' },
+              backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.choosingSpeed = false; },
+            })
+          }.width('100%').borderRadius(20).clip(true).backgroundColor($r('app.color.surface_card'))
+        }
+        Column({ space: 6 }) {
+          this.header('听译偏好')
+          Column() {
+            Row() {
+              this.link('声纹与多人区分', this.storeRef.hasVoiceprint ?
+                (this.storeRef.voiceprintEnabled ? '过滤已开启' : '过滤已关闭') : '未录入', (): void => { this.voiceSheet = true; })
+            }.width('100%').bindSheet(this.voiceSheet, this.voiceSettings(), {
+              detents: [SheetSize.LARGE], dragBar: true, title: { title: '我的声音与多人区分' },
+              backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.voiceSheet = false; },
+            })
+            this.divider()
+            this.link('专有名词', hotwordSummary(this.storeRef.asrHotwords), this.onHotwords)
+          }.width('100%').borderRadius(20).clip(true).backgroundColor($r('app.color.surface_card'))
+        }
+        Column({ space: 6 }) {
+          this.header('更多')
+          Column() {
+            this.link('离线语音与翻译包', this.getModelSummaryBadge(), this.onOpenModels)
+            this.divider()
+            Row() {
+              this.link('体验示例对话', '', this.onPreview)
+            }.width('100%').enabled(!this.storeRef.isRunning && !this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark)
+            this.divider()
+            this.link('高级设置', '', this.onAdvanced)
+          }.width('100%').borderRadius(20).clip(true).backgroundColor($r('app.color.surface_card'))
+        }
+      }.width('100%').constraintSize({ maxWidth: 600 }).padding({ left: 16, right: 16, top: 64, bottom: 12 })
+    }.width('100%').height('100%').align(Alignment.Top).backgroundColor($r('app.color.settings_bg'))
   }
 }

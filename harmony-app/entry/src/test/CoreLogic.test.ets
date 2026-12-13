@@ -77,7 +77,11 @@ export default function coreLogicTest(): void {
       expect(findSensitivityConfig('LOOSE').highThreshold).assertEqual(0.62);
       expect(findSensitivityConfig('STANDARD').lowThreshold).assertEqual(0.40);
       expect(findSensitivityConfig('STRICT').highThreshold).assertEqual(0.48);
-      expect(findSpeechSpeedConfig('NORMAL').rate).assertEqual(1.05);
+      expect(findSpeechSpeedConfig('SLOW').rate).assertEqual(0.9);
+      expect(findSpeechSpeedConfig('NORMAL').rate).assertEqual(1.2);
+      expect(findSpeechSpeedConfig('NORMAL').rateLabel).assertEqual('1.2x');
+      expect(findSpeechSpeedConfig('FAST').rate).assertEqual(1.4);
+      expect(findSpeechSpeedConfig('FAST').rateLabel).assertEqual('1.4x');
       expect(findVadSegmentationConfig('BALANCED').minSilenceSec).assertEqual(1.15);
     });
 

@@ -4,7 +4,8 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vibrator } from '@kit.SensorServiceKit';
-import { NativeCoreEngineStatus, NativeEnrollResult } from 'offline-interpreter-engine';
+import { CHECK_VOICE_PACKAGE, SubtitleReplay } from './SubtitleReplay';
+import { NativeManualPlaybackRequest, NativeCoreEngineStatus, NativeEnrollResult } from 'offline-interpreter-engine';
 import { NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
 import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
@@ -34,7 +35,7 @@ export class InterpreterAppStore {
   @Trace public isMuted: boolean = false;
   @Trace public liveAudioLevel: number = 0;
   @Trace public sessionElapsedSec: number = 0;
-  @Trace public playingSubtitleId: number | null = null;
+  readonly playback: SubtitleReplay = new SubtitleReplay();
   @Trace public transientNotice: string = '';
   @Trace public transientNoticeKind: 'info' | 'warn' | 'ok' = 'info';
   @Trace public playbackModelNoticeVisible: boolean = false;
@@ -53,7 +54,7 @@ export class InterpreterAppStore {
   @Trace public sensitivity: SensitivityConfig = findSensitivityConfig('STANDARD');
   @Trace public speechSpeed: SpeechSpeedConfig = findSpeechSpeedConfig('NORMAL');
   @Trace public ttsVoice: TtsVoiceOption = findTtsVoice('zf_001');
-  @Trace public previewingVoiceId: string = '';
+  @Trace public showOriginal: boolean = true;
   @Trace public largeSubtitleFont: boolean = false;
   @Trace public showLatencyDebug: boolean = false;
   @Trace public isReplayingBenchmark: boolean = false;
@@ -108,9 +109,11 @@ export class InterpreterAppStore {
   private skipSpeakersPersistCount: number = 0;
   private uiPreviewSuppressed: boolean = false;
   private persistGeneration: number = 0;
+  // Opening a saved conversation must not update its timestamp or list order.
+  private unmodifiedReviewId: string = '';
   private playbackNoticeTimer: number = -1;
   private playbackNoticeGeneration: number = 0;
-  private previewGeneration: number = 0;
+  private lastPlaybackFeedback: number = 0;
   private lifecycle: Promise<void> = Promise.resolve();
   private controlEpoch: number = 0;
   private abilityEpoch: number = 0;
@@ -141,13 +144,21 @@ export class InterpreterAppStore {
       },
       onEngineStatusChanged: (st: NativeCoreEngineStatus): void => { this.applyEngineStatus(st); },
       onAudioLevelChanged: (level: number): void => { this.liveAudioLevel = level; },
-      onPlayingSubtitleChanged: (itemId: number | null): void => { this.playingSubtitleId = itemId; },
+      onPlayingSubtitleChanged: (itemId: number | null): void => { this.playback.automatic(itemId); },
       onBackpressureChanged: (warning: boolean): void => {
         this.backpressureWarning = warning;
         if (warning) this.showTransientNotice('发言密集，已自动跳过积压以保持实时', 'warn');
       },
       onNotice: (message: string): void => { if (this.transientNotice !== message) this.showTransientNotice(message, 'warn'); },
-      onPlaybackModelPending: (): void => { this.showPlaybackModelPending(); },
+      onOutputMuted: (): void => {
+        // Manual failures are reported by their typed result. The global event may arrive later.
+        if (!this.playback.manual && Date.now() - this.lastPlaybackFeedback > 1000) {
+          this.showTransientNotice('播报中断，请检查耳机和媒体输出', 'warn');
+        }
+      },
+      onPlaybackModelPending: (): void => {
+        if (!this.playback.manual && Date.now() - this.lastPlaybackFeedback > 1000) this.showPlaybackModelPending();
+      },
     });
   }
 
@@ -163,7 +174,7 @@ export class InterpreterAppStore {
     this.core.updateConfig({
       targetLangCode: this.targetLang.code, lockedSourceLang: this.lockedSourceLang, hotwordsCsv: this.asrHotwords,
       vadPresetId: this.vadSegmentation.id, sensitivityId: this.sensitivity.id, speechSpeedRate: this.speechSpeed.rate,
-      ttsSpeakerKey: this.ttsVoice.speakerKey, muted: this.isMuted, voiceprintEnabled: this.voiceprintEnabled,
+      allowReplayWhilePaused: true, ttsSpeakerKey: this.ttsVoice.speakerKey, muted: this.isMuted, voiceprintEnabled: this.voiceprintEnabled,
       multiSpeakerEnabled: this.multiSpeakerEnabled, thermalTier: this.thermalTier, uiPreviewSuppressed: this.uiPreviewSuppressed,
     });
   }
@@ -208,6 +219,7 @@ export class InterpreterAppStore {
     this.sessions = this.sessionStorage.listSessions();
 
     const saved: PersistedUiSettings = this.storage.loadSettings();
+    this.showOriginal = saved.showOriginal;
     this.largeSubtitleFont = saved.largeSubtitleFont; this.showLatencyDebug = saved.showLatencyDebug;
     this.speechSpeed = findSpeechSpeedConfig(saved.speechSpeedId); this.ttsVoice = findTtsVoice(saved.ttsVoiceId);
     this.multiSpeakerEnabled = saved.multiSpeakerEnabled; this.targetLang = findLanguageOption(saved.targetLangCode);
@@ -332,7 +344,7 @@ export class InterpreterAppStore {
     this.cancelTtsIdleTimer();
     this.ttsIdleTimerId = setTimeout((): void => {
       this.ttsIdleTimerId = -1;
-      if (this.initialized && !this.isRunning && this.playingSubtitleId === null) this.core.handleMemoryPressure(false);
+      if (this.initialized && !this.isRunning && this.playback.recordId === null && !this.playback.manual) this.core.handleMemoryPressure(false);
     }, delayMs);
   }
 
@@ -343,7 +355,7 @@ export class InterpreterAppStore {
 
   private async unloadIdleEngines(reason: string): Promise<void> {
     if (!this.initialized || this.isRunning || this.captureStarting || this.captureStopPending ||
-      this.enrolling || this.isReplayingBenchmark || this.playingSubtitleId !== null ||
+      this.enrolling || this.isReplayingBenchmark || this.playback.recordId !== null || this.playback.manual ||
       this.coreFlight !== null || this.unloadFlight !== null || !this.enginesReady) return;
     this.unloadFlight = this.core.unloadModelsIfIdle().then((unloaded: boolean): void => {
       if (unloaded && !this.isRunning && this.coreFlight === null) {
@@ -431,6 +443,7 @@ export class InterpreterAppStore {
       if (intent !== this.controlEpoch) { await this.stopOwned(false); return false; }
       if (!ok) { this.showTransientNotice('麦克风启动失败，请检查权限', 'warn'); return false; }
       this.routeInfo = this.core.queryRouteInfo();
+      this.unmodifiedReviewId = '';
       this.isRunning = true; this.isPaused = false;
       this.resumeElapsedClock();
       await this.bgCtrl.startSession({
@@ -450,6 +463,7 @@ export class InterpreterAppStore {
   }
 
   private async stopOwned(save: boolean): Promise<boolean> {
+    this.stopPlayback();
     const owner: string = this.currentSessionId;
     this.cancelScheduledPersist(); this.pauseElapsedClock();
     const retrying: boolean = this.captureStopPending;
@@ -486,7 +500,7 @@ export class InterpreterAppStore {
 
   toggleMute(): void {
     this.isMuted = !this.isMuted; this.pushConfigToCore();
-    this.showTransientNotice(this.isMuted ? '已静音（仅展示字幕）' : '已恢复语音播报', 'info', 1600);
+    this.showTransientNotice(this.isMuted ? '自动播报已关闭，可点译文重播' : '自动播报已开启', 'info', 1600);
   }
 
   private syncElapsedSecondsNow(): void {
@@ -522,6 +536,10 @@ export class InterpreterAppStore {
   async selectSensitivity(id: 'LOOSE' | 'STANDARD' | 'STRICT'): Promise<void> { this.sensitivity = findSensitivityConfig(id); this.pushConfigToCore(); await this.storage.saveString('sensitivityId', id); }
   async selectSpeechSpeed(id: 'SLOW' | 'NORMAL' | 'FAST'): Promise<void> { this.speechSpeed = findSpeechSpeedConfig(id); this.pushConfigToCore(); await this.storage.saveString('speechSpeedId', id); }
   async selectTtsVoice(id: string): Promise<void> { this.ttsVoice = findTtsVoice(id); this.pushConfigToCore(); await this.storage.saveString('ttsVoiceId', this.ttsVoice.id); }
+  async setShowOriginal(enabled: boolean): Promise<void> {
+    this.showOriginal = enabled;
+    await this.storage.saveBool('showOriginal', enabled);
+  }
   async setLargeSubtitleFont(enabled: boolean): Promise<void> { this.largeSubtitleFont = enabled; await this.storage.saveBool('largeSubtitleFont', enabled); }
   async setShowLatencyDebug(enabled: boolean): Promise<void> { this.showLatencyDebug = enabled; await this.storage.saveBool('showLatencyDebug', enabled); }
   async setVoiceprintEnabled(enabled: boolean): Promise<void> { this.voiceprintEnabled = enabled; this.pushConfigToCore(); await this.storage.saveBool('voiceprintEnabled', enabled); }
@@ -535,18 +553,38 @@ export class InterpreterAppStore {
     await this.previewVoice(voice);
   }
 
-  async previewVoice(voice: TtsVoiceOption): Promise<void> {
-    const gen: number = ++this.previewGeneration;
-    const ready: boolean = this.core.getEngineStatus().ttsReady;
-    this.previewingVoiceId = voice.id;
+  stopPlayback(): void {
+    if (this.playback.recordId === null && !this.playback.manual) return;
+    this.playback.reset();
+    this.core.cancelPlayback();
+    this.clearPlaybackNotice();
+  }
+
+  stopPreview(): void {
+    if (this.playback.voiceId.length > 0) this.stopPlayback();
+  }
+
+  private async manualPlayback(recordId: number | null, key: string, voiceId: string,
+    start: () => NativeManualPlaybackRequest): Promise<string> {
+    if (this.thermalTier === 'HOT') return '设备偏热，请稍后播放';
+    if (!this.modelManager.isKindReady('QWEN3_TTS_0_6B')) return '请先安装播报语音包';
+    this.cancelTtsIdleTimer();
+    this.clearPlaybackNotice();
     try {
-      const ok: boolean = await this.core.previewVoice(voice.speakerKey, voice.sampleLang, voice.sampleText);
-      if (!ok && ready && this.previewGeneration === gen && this.core.getEngineStatus().ttsReady) hilog.info(DOMAIN, TAG, 'Voice preview cancelled or failed');
+      const notice = await this.playback.run(start(), recordId, key, voiceId);
+      if (notice.length > 0) this.lastPlaybackFeedback = Date.now();
+      return notice;
+    } catch (_err) {
+      return '本次播放异常，请重试';
     } finally {
-      this.pushConfigToCore();
-      if (this.previewGeneration === gen) this.previewingVoiceId = '';
-      if (!this.isRunning) this.scheduleTtsIdleRelease(45000);
+      if (!this.isRunning && !this.playback.manual) this.scheduleTtsIdleRelease(45000);
     }
+  }
+
+  async previewVoice(voice: TtsVoiceOption): Promise<string> {
+    if (this.playback.voiceId === voice.id) { this.stopPreview(); return ''; }
+    return this.manualPlayback(null, '', voice.id, (): NativeManualPlaybackRequest =>
+      this.core.previewVoice(voice.speakerKey, voice.sampleLang, voice.sampleText));
   }
 
   async runOfflineReplayBenchmark(filterName: string = 'all', targetLangOverride: string = '', enableTts: boolean = false): Promise<void> {
@@ -633,6 +671,7 @@ export class InterpreterAppStore {
 
   clearSubtitlesWithUndo(): void {
     if (this.subtitles.length === 0 || !this.core.clearWithUndo()) return;
+    this.stopPlayback();
     this.canUndoClear = true;
     this.undoTimerId = this.clearTimer(this.undoTimerId);
     this.undoTimerId = setTimeout((): void => { this.canUndoClear = false; this.core.discardUndo(); this.undoTimerId = -1; }, 3500);
@@ -646,6 +685,7 @@ export class InterpreterAppStore {
 
   renameSpeaker(speakerId: string, newName: string): void {
     if (!this.core.renameSpeaker(speakerId, newName)) return;
+    this.unmodifiedReviewId = '';
     const trimmed: string = newName.trim();
     this.speakerProfiles = this.speakerProfiles.map((p: SessionSpeakerItem): SessionSpeakerItem =>
       p.id !== speakerId ? p : { id: p.id, defaultLabel: p.defaultLabel, customName: trimmed.length > 0 ? trimmed : null, colorIndex: p.colorIndex, sampleCount: p.sampleCount }
@@ -655,16 +695,17 @@ export class InterpreterAppStore {
 
   mergeSpeakers(fromId: string, intoId: string): void { if (this.core.mergeSpeakers(fromId, intoId)) this.scheduleSessionPersist(); }
 
-  private async replayTextWithIdleReset(recordId: number, text: string): Promise<boolean> {
-    const clean: string = text.trim();
-    if (clean.length === 0) return false;
-    this.cancelTtsIdleTimer();
-    try { return await this.core.replayText(clean, this.targetLang.code, recordId); }
-    finally { if (!this.isRunning) this.scheduleTtsIdleRelease(45000); }
+  async replaySentenceText(recordId: number, text: string, key: string): Promise<void> {
+    const clean = text.trim();
+    if (!clean) return;
+    const owner = this.currentSessionId;
+    const notice = await this.manualPlayback(recordId, key, '', (): NativeManualPlaybackRequest =>
+      this.core.replayText(clean, this.targetLang.code, recordId));
+    if (notice && owner === this.currentSessionId) {
+      this.showTransientNotice(notice, 'warn');
+      this.modelRepairActionVisible = !this.modelManager.isKindReady('QWEN3_TTS_0_6B') || notice === CHECK_VOICE_PACKAGE;
+    }
   }
-
-  replaySubtitle(record: SubtitleRecord): Promise<boolean> { return this.replayTextWithIdleReset(record.id, record.translatedText ?? ''); }
-  replaySentenceText(recordId: number, text: string): Promise<boolean> { return this.replayTextWithIdleReset(recordId, text); }
 
   async downloadAllRequired(): Promise<void> { await this.modelManager.downloadAllRequired(); await this.reloadEngines(); }
   async downloadSingleModel(spec: OfflineModelCatalogItem): Promise<void> { if (await this.modelManager.downloadModel(spec)) await this.reloadEngines(); }
@@ -677,6 +718,7 @@ export class InterpreterAppStore {
   private clearSessionUndo(): void { this.undoTimerId = this.clearTimer(this.undoTimerId); this.canUndoClear = false; this.core.discardUndo(); }
 
   private startFreshSessionMeta(): void {
+    this.unmodifiedReviewId = '';
     this.cancelScheduledPersist(); this.clearSessionUndo(); this.clearPlaybackNotice();
     this.currentSessionId = `s_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     this.currentSessionCreatedAtMs = Date.now(); this.currentSessionTitle = ''; this.hasCustomSessionTitle = false;
@@ -690,6 +732,7 @@ export class InterpreterAppStore {
 
   private applyRestoredSession(loaded: StoredSessionPayload, persistLangPref: boolean): void {
     this.cancelScheduledPersist(); this.clearSessionUndo(); this.clearPlaybackNotice();
+    this.unmodifiedReviewId = loaded.meta.id;
     this.currentSessionId = loaded.meta.id; this.currentSessionCreatedAtMs = loaded.meta.createdAtMs;
     this.currentSessionTitle = loaded.meta.title; this.hasCustomSessionTitle = true;
     this.sessionElapsedSec = Math.max(0, Math.floor(loaded.meta.durationSec));
@@ -723,6 +766,7 @@ export class InterpreterAppStore {
   private scheduleSessionPersist(): void {
     const owner: string = this.currentSessionId;
     if (this.suppressPersist || owner.length === 0 || this.deleting.has(owner) || this.subtitles.length === 0) return;
+    this.unmodifiedReviewId = '';
     this.cancelScheduledPersist();
     const gen: number = this.persistGeneration;
     this.persistTimerId = setTimeout((): void => {
@@ -734,6 +778,7 @@ export class InterpreterAppStore {
 
   private persistSessionIfCurrent(owner: string): boolean {
     if (this.suppressPersist || owner.length === 0 || owner !== this.currentSessionId || this.deleting.has(owner) || this.subtitles.length === 0) return true;
+    if (owner === this.unmodifiedReviewId) return true;
     const title: string = this.deriveSessionTitle();
     try {
       this.sessionStorage.saveSession(owner, title, this.currentSessionCreatedAtMs, this.targetLang.code, this.subtitles, this.speakerProfiles, this.sessionElapsedSec);
@@ -780,6 +825,7 @@ export class InterpreterAppStore {
     if (clean.length === 0 || this.deleting.has(sessionId)) return false;
     if (sessionId === this.currentSessionId && this.subtitles.length > 0) {
       const prev: string = this.currentSessionTitle; const wasCustom: boolean = this.hasCustomSessionTitle;
+      this.unmodifiedReviewId = '';
       this.currentSessionTitle = clean; this.hasCustomSessionTitle = true;
       if (this.persistCurrentSessionNow()) return true;
       this.currentSessionTitle = prev; this.hasCustomSessionTitle = wasCustom; return false;
@@ -876,6 +922,7 @@ export class InterpreterAppStore {
   }
 
   onAppBackground(): void {
+    this.stopPreview();
     this.uiPreviewSuppressed = true; this.core.setUiPreviewSuppressed(true);
     this.liveAudioLevel = 0; this.syncElapsedSecondsNow(); this.stopElapsedTimer();
     if (this.initialized && !this.isRunning && !this.captureStarting && !this.enrolling && !this.isReplayingBenchmark) {

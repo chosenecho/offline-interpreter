@@ -6,6 +6,7 @@ type SessionPopupMode = 'ACTIONS' | 'COPY' | 'EXPORT' | 'RENAME';
 
 @ComponentV2
 export struct SessionSidebarDrawer {
+  @Param onSessionOpened: (opened: boolean) => void = (_opened: boolean): void => {};
   @Param onClose: () => void = (): void => {};
   @Param externalDragging: boolean = false;
   @Param externalDragProgress: number = 0;
@@ -78,7 +79,7 @@ export struct SessionSidebarDrawer {
     this.getUIContext().showAlertDialog({
       title: '结束当前听译？', message: '当前正在听译，操作后将自动保存并结束本次听译。', autoCancel: true, alignment: DialogAlignment.Center,
       primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: actionLabel, fontColor: $r('app.color.fluid_blue'), action: onProceed },
+      secondaryButton: { value: actionLabel, fontColor: $r('app.color.accent'), action: onProceed },
     });
   }
 
@@ -86,16 +87,16 @@ export struct SessionSidebarDrawer {
     this.closeSessionPopup();
     this.confirmIfRecording('保存并新建', (): void => {
       this.storeRef.triggerHaptic(12);
-      void this.storeRef.createNewSession().then((ok: boolean): void => { if (ok) this.requestClose(); });
+      void this.storeRef.createNewSession().then((ok: boolean): void => { if (ok) { this.onSessionOpened(false); this.requestClose(); } });
     });
   }
 
   private handleSelectSession(session: InterpretationSessionMeta): void {
     if (this.popupSessionId.length > 0) { this.closeSessionPopup(); return; }
-    if (session.id === this.storeRef.currentSessionId) { this.requestClose(); return; }
+    if (session.id === this.storeRef.currentSessionId) { this.onSessionOpened(true); this.requestClose(); return; }
     this.confirmIfRecording('保存并切换', (): void => {
       this.storeRef.triggerHaptic(10);
-      void this.storeRef.switchSession(session.id).then((ok: boolean): void => { if (ok) this.requestClose(); });
+      void this.storeRef.switchSession(session.id).then((ok: boolean): void => { if (ok) { this.onSessionOpened(true); this.requestClose(); } });
     });
   }
 
@@ -166,10 +167,10 @@ export struct SessionSidebarDrawer {
             .maxLength(40).enterKeyType(EnterKeyType.Done)
             .onChange((val: string): void => { this.renameDraft = val; }).onSubmit((): void => { this.confirmPopupRename(session); })
           Row({ space: 8 }) {
-            Button('取消').layoutWeight(1).height(36).fontSize(13).fontColor($r('sys.color.font_secondary'))
+            Button('取消').layoutWeight(1).height(44).fontSize(14).fontColor($r('sys.color.font_secondary'))
               .backgroundColor($r('app.color.surface_elevated')).borderRadius(9).onClick((): void => { this.closeSessionPopup(); })
-            Button('保存').layoutWeight(1).height(36).fontSize(13).fontWeight(FontWeight.Medium).fontColor(Color.White)
-              .backgroundColor($r('app.color.fluid_blue')).borderRadius(9)
+            Button('保存').layoutWeight(1).height(44).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+              .backgroundColor($r('app.color.accent')).borderRadius(9)
               .enabled(this.renameDraft.trim().length > 0).opacity(this.renameDraft.trim().length > 0 ? 1 : 0.45)
               .onClick((): void => { this.confirmPopupRename(session); })
           }.width('100%')
@@ -191,21 +192,26 @@ export struct SessionSidebarDrawer {
     Row({ space: 8 }) {
       Column({ space: 4 }) {
         Row({ space: 6 }) {
-          Text(findLanguageOption(session.targetLangCode).flag).fontSize(14)
-          Text(session.title).fontSize(14)
-            .fontWeight(session.id === this.storeRef.currentSessionId ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(session.id === this.storeRef.currentSessionId ? $r('app.color.fluid_blue') : $r('sys.color.font_primary'))
+          Text(findLanguageOption(session.targetLangCode).shortLabel).fontSize(12)
+            .fontColor($r('app.color.ink_muted')).width(24).height(24).textAlign(TextAlign.Center)
+            .borderRadius(12).backgroundColor($r('app.color.surface_card'))
+          Text(session.title).fontSize(14).fontWeight(FontWeight.Medium)
+            .fontColor(session.id === this.storeRef.currentSessionId ? $r('app.color.accent') : $r('sys.color.font_primary'))
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          if (session.id === this.storeRef.currentSessionId) {
-            Row({ space: 4 }) {
-              if (this.storeRef.isRunning && !this.storeRef.isPaused) Column().width(6).height(6).borderRadius(3).backgroundColor($r('app.color.fluid_cyan'))
-              Text(this.storeRef.isRunning ? (this.storeRef.isPaused ? '已暂停' : '听译中') : '当前')
-                .fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.fluid_blue'))
-            }.padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(8).backgroundColor($r('app.color.playing_highlight_bg')).alignItems(VerticalAlign.Center)
-          }
         }.width('100%').alignItems(VerticalAlign.Center)
 
-        Text(this.formatMetaSubtitle(session)).fontSize(11).fontColor($r('sys.color.font_tertiary')).width('100%')
+        Row({ space: 6 }) {
+          Text(this.formatMetaSubtitle(session)).fontSize(11).fontColor($r('sys.color.font_tertiary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          if (this.storeRef.isRunning) {
+            Row({ space: 4 }) {
+              if (!this.storeRef.isPaused) Column().width(6).height(6).borderRadius(3).backgroundColor($r('app.color.live_indicator'))
+              Text(this.storeRef.isPaused ? '已暂停' : '听译中')
+                .fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+            }.padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(8).backgroundColor($r('app.color.playing_highlight_bg'))
+              .visibility(session.id === this.storeRef.currentSessionId ? Visibility.Visible : Visibility.Hidden)
+          }
+        }.width('100%').constraintSize({ minHeight: 17 }).alignItems(VerticalAlign.Center)
         if (session.previewText.length > 0) {
           Text(session.previewText).fontSize(12).fontColor($r('sys.color.font_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
         }
@@ -213,8 +219,8 @@ export struct SessionSidebarDrawer {
 
       Button() {
         SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(16)
-          .fontColor([this.popupSessionId === session.id ? $r('app.color.fluid_blue') : $r('sys.color.icon_secondary')])
-      }.width(30).height(30).type(ButtonType.Circle)
+          .fontColor([this.popupSessionId === session.id ? $r('app.color.accent') : $r('sys.color.icon_secondary')])
+      }.width(44).height(44).type(ButtonType.Circle)
         .backgroundColor(this.popupSessionId === session.id ? $r('app.color.playing_highlight_bg') : Color.Transparent)
         .hitTestBehavior(HitTestMode.Block).onClick((): void => { this.toggleSessionPopup(session); })
         .bindPopup(this.popupSessionId === session.id, {
@@ -227,8 +233,8 @@ export struct SessionSidebarDrawer {
     }.width('100%').padding({ left: 12, right: 8, top: 11, bottom: 11 }).borderRadius(14)
       .backgroundColor(session.id === this.storeRef.currentSessionId ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
       .border({
-        width: session.id === this.storeRef.currentSessionId || this.popupSessionId === session.id ? 1.0 : 0.5,
-        color: session.id === this.storeRef.currentSessionId || this.popupSessionId === session.id ? $r('app.color.fluid_blue') : $r('app.color.hairline_divider'),
+        width: 0.5,
+        color: session.id === this.storeRef.currentSessionId || this.popupSessionId === session.id ? $r('app.color.accent') : $r('app.color.hairline_divider'),
       })
       .alignItems(VerticalAlign.Center).onClick((): void => { this.handleSelectSession(session); })
       .gesture(LongPressGesture({ duration: 420 }).onAction((_e: GestureEvent): void => { this.openSessionPopup(session); }))
@@ -244,7 +250,7 @@ export struct SessionSidebarDrawer {
           Text('对话记录').fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
           Blank()
           Button() { SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([$r('sys.color.icon_secondary')]) }
-            .width(36).height(36).type(ButtonType.Circle).backgroundColor($r('app.color.surface_elevated')).onClick((): void => { this.requestClose(); })
+            .width(44).height(44).type(ButtonType.Circle).accessibilityText('关闭对话记录').backgroundColor($r('app.color.surface_elevated')).onClick((): void => { this.requestClose(); })
         }.width('100%').alignItems(VerticalAlign.Center)
 
         if (this.storeRef.transientNotice.length > 0) {
@@ -254,10 +260,10 @@ export struct SessionSidebarDrawer {
 
         Button() {
           Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.plus')).fontSize(17).fontColor([Color.White])
-            Text('新建对话').fontSize(15).fontWeight(FontWeight.Medium).fontColor(Color.White)
+            SymbolGlyph($r('sys.symbol.plus')).fontSize(17).fontColor([$r('app.color.canvas_bg')])
+            Text('新建对话').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
           }
-        }.width('100%').height(42).type(ButtonType.Capsule).backgroundColor($r('app.color.fluid_blue')).onClick((): void => { this.handleNewSession(); })
+        }.width('100%').height(44).type(ButtonType.Capsule).backgroundColor($r('app.color.action_fill')).onClick((): void => { this.handleNewSession(); })
 
         if (this.storeRef.sessions.length > 0) {
           Row({ space: 8 }) {
