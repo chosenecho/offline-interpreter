@@ -45,7 +45,7 @@ def resolve_engine(root=None, *, fetch=False):
     return path
 
 
-def compare_main(candidate_pr=None):
+def compare_main(candidate_pr=None, candidate_parents=()):
     """Check the reviewed tree, allowing a merge that only changes history."""
     with tempfile.TemporaryDirectory() as tmp:
         git(tmp, "init", "--quiet")
@@ -55,10 +55,13 @@ def compare_main(candidate_pr=None):
         same = git(tmp, "rev-parse", tip + "^{tree}") == git(tmp, "rev-parse", REVISION + "^{tree}")
         print(json.dumps({"main": tip, "locked": REVISION, "sameTree": same}))
         if not same and candidate_pr and candidate_pr > 0:
-            # Only accept the exact companion PR head, one commit ahead of main.
-            git(tmp, "fetch", "--quiet", "--no-tags", "--depth=2", LOCK["repository"],
+            # Verify every pinned parent in order, including the current main tip.
+            chain = [REVISION, *candidate_parents, tip]
+            git(tmp, "fetch", "--quiet", "--no-tags", f"--depth={len(chain)}", LOCK["repository"],
                 f"refs/pull/{candidate_pr}/head:refs/remotes/origin/candidate")
-            if git(tmp, "rev-list", "--parents", "-1", "refs/remotes/origin/candidate") == f"{REVISION} {tip}":
+            actual = git(tmp, "rev-list", "--parents", f"--max-count={len(chain)-1}",
+                         "refs/remotes/origin/candidate")
+            if actual.splitlines() == [f"{a} {b}" for a, b in zip(chain, chain[1:])]:
                 print(f"Verified engine PR #{candidate_pr}. Merge it before the app PR.")
                 return tip
         if not same:
@@ -75,6 +78,6 @@ if __name__ == "__main__":
     parser.add_argument("--allow-candidate", action="store_true", help="Verify a companion engine PR directly based on main")
     args = parser.parse_args()
     if args.check_main:
-        compare_main(LOCK.get("candidatePr") if args.allow_candidate else None)
+        compare_main(LOCK.get("candidatePr") if args.allow_candidate else None, LOCK.get("candidateParents", ()))
         raise SystemExit(0)
     print(resolve_engine(args.root, fetch=args.fetch))
