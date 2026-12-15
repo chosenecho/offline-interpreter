@@ -79,6 +79,14 @@ export class OfflineModelManager {
     } catch (_err) { /* Absent or unavailable files are handled by verification. */ }
   }
 
+  protected checkCache(item: ModelRemoteFile, stamp: string, force: boolean): boolean {
+    if (force) {
+      this.cache?.deleteSync(item.relativePath);
+      return false;
+    }
+    return this.cache?.getSync(item.relativePath, '') === item.sha256 + ':' + stamp;
+  }
+
   private async verifyCatalog(force: boolean): Promise<void> {
     for (const spec of this.catalog) {
       const state = this.getStatus(spec.id).status;
@@ -91,8 +99,9 @@ export class OfflineModelManager {
         this.verified.delete(item.relativePath);
         try {
           const before = this.files.stamp(path);
-          if (force) this.cache?.deleteSync(item.relativePath);
-          const cached = !force && this.cache?.getSync(item.relativePath, '') === item.sha256 + ':' + before;
+          let cached = false;
+          try { cached = this.checkCache(item, before, force); }
+          catch (_err) { /* Preferences unavailable. Verify the file directly. */ }
           if ((cached || await this.files.matches(item, path)) && before === this.files.stamp(path)) {
             this.remember(item, before);
           } else {
