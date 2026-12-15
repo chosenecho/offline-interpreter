@@ -47,6 +47,12 @@ import {
 } from '../main/ets/model/SessionUtils';
 import { ThermalMonitor } from '../main/ets/system/ThermalMonitor';
 
+class FailingCacheManager extends OfflineModelManager {
+  protected checkCache(item: ModelRemoteFile, stamp: string, force: boolean): boolean {
+    throw new Error(force ? 'deleteSync failed' : 'getSync failed');
+  }
+}
+
 class LocalModels extends ModelFiles {
   invalidVariant: string = '';
   legacy: boolean = false;
@@ -77,6 +83,18 @@ export default function coreLogicTest(): void {
       expect(prefillThreads('SGT-AL00', '/models/qwen3-asr-0.6b-q8_0.gguf')).assertEqual(4);
       expect(prefillThreads('other', q4)).assertEqual(4);
       expect(prefillThreads('SGT-AL00', '')).assertEqual(4);
+    });
+    it('checksFilesWhenVerificationCacheFails', 0, async () => {
+      const files = new LocalModels();
+      const manager = new FailingCacheManager(files);
+      await manager.verifyInstalled();
+      expect(manager.areRequiredModelsReady()).assertTrue();
+      await manager.verifyInstalled(true);
+      expect(manager.areRequiredModelsReady()).assertTrue();
+      files.valid = false;
+      await manager.verifyInstalled();
+      expect(manager.areRequiredModelsReady()).assertFalse();
+      expect(manager.getTranslatorGgufPath() === null).assertTrue();
     });
     it('prefersVerifiedQ4AndFallsBackToVerifiedQ8', 0, async () => {
       const files = new LocalModels();

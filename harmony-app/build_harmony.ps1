@@ -135,6 +135,12 @@ try {
             if ($CandidateHar) { $dest = Join-Path $src 'entry/build/default/outputs/candidate' }
             if ($Release) { $dest = Join-Path $src 'entry/build/default/outputs/release' }
             New-Item -ItemType Directory -Force $dest | Out-Null
+            if ($Release) {
+                # A previously signed build may have produced more packages than this one.
+                Get-ChildItem -LiteralPath $dest -Filter '*.hap' -File |
+                    Where-Object { $_.Name -notin $haps.Name } |
+                    Remove-Item -Force
+            }
             $haps | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest -Force; Write-Output (Join-Path $dest $_.Name) }
             if ($Release) {
                 $artifacts = foreach ($hap in $haps) {

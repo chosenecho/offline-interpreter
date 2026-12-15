@@ -1,6 +1,5 @@
 {
   "repository": "https://github.com/chosenecho/offline-interpreter-engine.git",
-  "revision": "a2fa1be4963a11fad30c66f9a146fda61c61531d",
-  "candidatePr": 4,
+  "revision": "c8a513f23ad14897f1a28ba51554966190438dd7",
   "version": "0.1.0-alpha"
 }
