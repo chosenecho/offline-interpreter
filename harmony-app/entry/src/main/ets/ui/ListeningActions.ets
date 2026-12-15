@@ -1,4 +1,5 @@
-import { LengthMetrics, SegmentButtonV2Items, TabSegmentButtonV2 } from '@kit.ArkUI';
+import { SubtitlePreferences } from './components/SubtitlePreferences';
+import { LengthMetrics } from '@kit.ArkUI';
 import { HdsSnackBar, SnackBarOperationType } from '@kit.UIDesignKit';
 import { PauseConfirmation } from '../model/PauseConfirmation';
 
@@ -16,7 +17,7 @@ export struct ListeningActions {
   @Param onExtend: () => void = (): void => {};
   @Local showing: boolean = false;
   @Local moreOpen: boolean = false;
-  private readonly sizes = new SegmentButtonV2Items([{ text: '标准' }, { text: '大号' }]);
+  @Param dockHeight: number = 0;
   @Param preview: boolean = false;
   @Param busy: boolean = false;
   @Param changingPause: boolean = false;
@@ -43,36 +44,16 @@ export struct ListeningActions {
         this.snack?.dismiss();
         this.onUndo();
       },
-    }, { duration: 3000, keyboardDownAvoidHeight: LengthMetrics.vp(130) });
+    }, { duration: 3000, keyboardDownAvoidHeight: LengthMetrics.vp(this.dockHeight + 8) });
   }
 
 
   @Builder
   private options(): void {
     Scroll() {
-      Column({ space: 12 }) {
-        Column({ space: 4 }) {
-          Text('我们下周五再见。').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.large ? 27 : 21).fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.action_fill'))
-          if (this.bilingual) {
-            Text('See you next Friday.').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.large ? 18 : 15).fontColor($r('app.color.ink_muted'))
-          }
-        }.width('100%').constraintSize({ minHeight: 108 }).padding(16).justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface_elevated')).borderRadius(20)
-        Row() {
-          Text('显示原文').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('app.color.action_fill')).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.bilingual }).id('show_original').accessibilityText('显示原文')
-            .selectedColor($r('app.color.accent')).onChange(this.onOriginal)
-        }.width('100%').constraintSize({ minHeight: 48 })
-        Divider().color($r('app.color.hairline_divider'))
-        Row({ space: 12 }) {
-          Text('字幕大小').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('app.color.action_fill')).layoutWeight(1)
-          TabSegmentButtonV2({
-            items: this.sizes, selectedIndex: this.large ? 1 : 0,
-            $selectedIndex: (index: number): void => { this.onSize(index === 1); },
-          }).width('58%')
-        }.width('100%').constraintSize({ minHeight: 48 })
-      }.width('100%').padding({ left: 24, right: 24, top: 8, bottom: 28 })
+      SubtitlePreferences({
+        large: this.large, bilingual: this.bilingual, onSize: this.onSize, onOriginal: this.onOriginal,
+      }).padding({ top: 8, bottom: 32 })
     }.width('100%').scrollBar(BarState.Off)
   }
 
@@ -82,7 +63,7 @@ export struct ListeningActions {
       Row({ space: 12 }) {
         SymbolGlyph(icon).fontSize(19).width(22)
           .fontColor([id === 'clear' && this.canClear ? $r('app.color.danger_solid') : $r('app.color.ink_muted')])
-        Text(label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).layoutWeight(1)
+        Text(label).fontSize(16).layoutWeight(1)
           .fontColor(id === 'clear' && this.canClear ? $r('app.color.danger_solid') : $r('app.color.action_fill'))
         if (id === 'speech') {
           Toggle({ type: ToggleType.Switch, isOn: !this.muted }).selectedColor($r('app.color.accent'))
@@ -116,14 +97,14 @@ export struct ListeningActions {
           this.menuAction('end', $r('sys.symbol.xmark'), this.reviewing ? '完成' : '结束', this.onEnd)
         }
       }.width('100%').padding(8)
-    }.width(216).scrollBar(BarState.Off).backgroundColor($r('app.color.surface_card'))
+    }.width(this.compact ? 248 : 288).constraintSize({ maxWidth: '94%' }).scrollBar(BarState.Off).backgroundColor($r('app.color.surface_card'))
       .borderRadius(20).border({ width: 0.6, color: $r('app.color.floating_border') })
   }
 
   build() {
     Row({ space: 2 }) {
       Button('字幕').id(this.preview ? 'preview_display' : 'session_display').type(ButtonType.Capsule)
-        .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill')).height(44)
+        .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill')).height(44)
         .padding({ left: 12, right: 12 }).backgroundColor(Color.Transparent)
         .onClick((): void => { this.gate.cancel(); this.showing = true; })
         .bindSheet(this.showing, this.options(), {
@@ -132,8 +113,12 @@ export struct ListeningActions {
         })
       Button({ stateEffect: false }) {
         Stack() {
-          SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(22)
-            .fontColor([this.moreOpen ? $r('app.color.accent') : $r('app.color.action_fill')])
+          Column({ space: 3 }) {
+            ForEach([1, 2, 3], (id: number) => {
+              Column().width(4).height(4).borderRadius(2)
+                .backgroundColor(this.moreOpen ? $r('app.color.accent') : $r('app.color.action_fill'))
+            }, (id: number): string => id.toString())
+          }
         }.width(34).height(34).borderRadius(17)
           .backgroundColor(this.moreOpen ? $r('app.color.playing_highlight_bg') : Color.Transparent)
           .animation({ duration: 100, curve: Curve.EaseOut })
@@ -151,12 +136,12 @@ export struct ListeningActions {
             TransitionEffect.opacity(0).animation({ duration: 90, curve: Curve.EaseIn })
           ),
           popupColor: $r('app.color.surface_card'), backgroundBlurStyle: BlurStyle.NONE, shadow: ShadowStyle.OUTER_DEFAULT_MD,
-          autoCancel: true, focusable: true, mask: { color: '#14000000' },
+          autoCancel: true, focusable: true, mask: { color: '#4D000000' },
           onStateChange: (event): void => { if (!event.isVisible) this.moreOpen = false; },
         })
       if (!this.compact) {
         Button(this.reviewing ? '完成' : '结束').id(this.preview ? 'preview_end' : 'session_end')
-          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontColor($r('app.color.accent')).fontWeight(FontWeight.Medium)
+          .fontSize(15).fontColor($r('app.color.accent')).fontWeight(FontWeight.Medium)
           .padding({ left: 7, right: 7 }).height(44).backgroundColor(Color.Transparent).enabled(!this.busy || this.changingPause)
           .onClick((): void => { this.gate.cancel(); this.onEnd(); })
       }

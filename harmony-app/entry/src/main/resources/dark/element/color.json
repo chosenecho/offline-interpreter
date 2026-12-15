@@ -17,7 +17,14 @@
     { "name": "action_fill", "value": "#F5F4F2" },
     { "name": "ink_muted", "value": "#AFB0B3" },
     { "name": "signal", "value": "#F4502B" },
-    { "name": "signal_ring", "value": "#70F4502B" },
+    { "name": "success", "value": "#79DEA3" },
+    { "name": "success_soft", "value": "#16352B" },
+    { "name": "speaker_0", "value": "#8DB6FF" },
+    { "name": "speaker_1", "value": "#5CD9DA" },
+    { "name": "speaker_2", "value": "#FFBA72" },
+    { "name": "speaker_3", "value": "#C5A2FF" },
+    { "name": "speaker_4", "value": "#FF91C7" },
+    { "name": "speaker_5", "value": "#89DC87" },
     { "name": "settings_bg", "value": "#101112" }
   ]
 }

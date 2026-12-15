@@ -151,7 +151,13 @@ try {
                     ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $dest 'provenance.json')
             }
         }
-        'lint' { Invoke-Checked devecocli @('check','lint') }
+        'lint' {
+            # DevEco can exit successfully even when individual findings are errors.
+            $report = Join-Path (Split-Path -Parent $shadowPath) ("lint-report-" + [guid]::NewGuid().ToString('N') + '.json')
+            Invoke-Checked ohpm @('install')
+            Invoke-Checked devecocli @('check','lint','--format','json','--output-path',$report)
+            Invoke-Checked python @('-B',"$PSScriptRoot/../tools/check_lint.py",$report)
+        }
         'run' {
             $opts = @('run')
             if ($Device) { $opts += @('--device',$Device) }

@@ -1,3 +1,4 @@
+import { UiTokens } from './theme/UiTokens';
 import { LengthMetrics } from '@kit.ArkUI';
 import { SessionControl } from '../model/SessionControl';
 import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, sessionMatch } from '../model/SessionLibrary';
@@ -45,16 +46,29 @@ export struct SessionSidebarDrawer {
     this.scrollTimer = -1;
   }
 
-  private extendRange(): void {
-    if (!this.dragRange || this.listHeight <= 0) return;
+  private extendRange(scroll: boolean = false): boolean {
+    if (!this.dragRange) return false;
+    if (!this.managing || !Number.isFinite(this.listHeight) || this.listHeight < 4 || !Number.isFinite(this.fingerY)) {
+      this.endRange();
+      return false;
+    }
     const y: number = Math.min(this.listHeight - 2, Math.max(2, this.fingerY));
-    const hit: VisibleListContentInfo = this.fullList.getVisibleListContentInfo(24, y);
+    let hit: VisibleListContentInfo;
+    try {
+      if (scroll) this.fullList.scrollBy(0, this.fingerY < 34 ? -9 : 9);
+      hit = this.fullList.getVisibleListContentInfo(24, y);
+    } catch (_err) {
+      // The scroller can detach before the last touch or timer callback.
+      this.endRange();
+      return false;
+    }
     const section: SessionGroupSection | undefined = this.filteredGroups()[hit.index];
     // Each group starts with a date label.
     const row: InterpretationSessionMeta | undefined = section?.items[(hit.itemIndexInGroup ?? 0) - 1];
-    if (!row || row.id === this.lastHit) return;
+    if (!row || row.id === this.lastHit) return true;
     this.lastHit = row.id;
     this.selected = this.dragRange.through(row.id);
+    return true;
   }
 
   private trackRange(event: TouchEvent): void {
@@ -64,15 +78,13 @@ export struct SessionSidebarDrawer {
       return;
     }
     this.fingerY = event.touches[0].y;
-    this.extendRange();
+    if (!this.extendRange()) return;
     if (this.fingerY >= 34 && this.fingerY <= this.listHeight - 34) {
       clearInterval(this.scrollTimer);
       this.scrollTimer = -1;
     } else if (this.scrollTimer < 0) {
       this.scrollTimer = setInterval((): void => {
-        if (!this.dragRange) return;
-        this.fullList.scrollBy(0, this.fingerY < 34 ? -9 : 9);
-        this.extendRange();
+        this.extendRange(true);
       }, 32);
     }
   }
@@ -357,36 +369,51 @@ export struct SessionSidebarDrawer {
   private buildPopupOptionRow(icon: Resource, label: string, danger: boolean, hasSub: boolean, onTap: () => void): void {
     Row({ space: 10 }) {
       SymbolGlyph(icon).fontSize(16).fontColor([danger ? $r('sys.color.warning') : $r('sys.color.icon_primary')])
-      Text(label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor(danger ? $r('sys.color.warning') : $r('sys.color.font_primary')).layoutWeight(1)
-      if (hasSub) Text('›').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('sys.color.font_tertiary'))
-    }.width('100%').height(45).padding({ left: 10, right: 10 }).borderRadius(10).alignItems(VerticalAlign.Center).onClick(onTap)
+      Text(label).fontSize(14).fontWeight(FontWeight.Medium).fontColor(danger ? $r('sys.color.warning') : $r('sys.color.font_primary')).layoutWeight(1)
+      if (hasSub) SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('app.color.ink_muted')])
+    }.width('100%').constraintSize({ minHeight: UiTokens.row }).padding({ left: 10, right: 10, top: 8, bottom: 8 }).borderRadius(10).alignItems(VerticalAlign.Center).onClick(onTap)
+  }
+
+  private panelTitle(): string {
+    if (this.popupMode === 'FILTER') return '筛选对话';
+    if (this.popupMode === 'FOLDER') return '移至分组';
+    if (this.popupMode === 'RENAME') return '重命名对话';
+    if (this.popupMode === 'COPY') return '复制到剪贴板';
+    if (this.popupMode === 'EXPORT') return '导出为文件';
+    return '对话操作';
   }
 
   @Builder
-  private buildPopupSubHeader(title: string): void {
-    Row({ space: 4 }) {
-      Button() { SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(14).fontColor([$r('sys.color.icon_secondary')]) }
-        .width(26).height(26).type(ButtonType.Circle).backgroundColor(Color.Transparent).onClick((): void => { this.popupMode = 'ACTIONS'; })
-      Text(title).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary')).layoutWeight(1)
-    }.width('100%').height(34).padding({ left: 2, right: 8 }).alignItems(VerticalAlign.Center)
-    Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5).margin({ left: 8, right: 8, top: 1, bottom: 2 })
+  private panelHeader(): void {
+    Row({ space: 6 }) {
+      if (!this.popupSessionId.startsWith(':') && this.popupMode !== 'ACTIONS') {
+        Button() { SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([$r('app.color.action_fill')]) }
+          .width(UiTokens.touch).height(UiTokens.touch).type(ButtonType.Circle).accessibilityText('返回对话操作')
+          .backgroundColor(Color.Transparent).onClick((): void => { this.back(); })
+      }
+      Text(this.panelTitle()).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.action_fill')).layoutWeight(1)
+      Button() { SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([$r('app.color.action_fill')]) }
+        .width(UiTokens.touch).height(UiTokens.touch).type(ButtonType.Circle).accessibilityText('关闭' + this.panelTitle())
+        .backgroundColor($r('app.color.surface_elevated')).onClick((): void => { this.closeSessionPopup(); })
+    }.width('100%').padding({ left: 6, bottom: 8 })
+    Divider().color($r('app.color.hairline_divider')).strokeWidth(0.6)
   }
 
   @Builder
   private buildPopupSubOptionRow(label: string, hint: string, onTap: () => void): void {
     Row({ space: 8 }) {
-      Text(label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).layoutWeight(1)
-      if (hint.length > 0) Text(hint).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_tertiary'))
-    }.width('100%').height(42).padding({ left: 10, right: 10 }).borderRadius(10).alignItems(VerticalAlign.Center).onClick(onTap)
+      Text(label).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).layoutWeight(1)
+      if (hint.length > 0) Text(hint).fontSize(11).fontColor($r('sys.color.font_tertiary'))
+    }.width('100%').constraintSize({ minHeight: UiTokens.touch }).padding({ left: 10, right: 10, top: 8, bottom: 8 }).borderRadius(10).alignItems(VerticalAlign.Center).onClick(onTap)
   }
 
   @Builder
   private buildSessionActionPopup(session: InterpretationSessionMeta): void {
     Column({ space: 2 }) {
-      Text(session.title).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Text(session.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%').padding(10)
       if (session.trashed) {
-        this.buildPopupOptionRow($r('sys.symbol.doc_text'), '恢复对话', false, false, (): void => { void this.update([session.id], { trashed: false }); })
+        this.buildPopupOptionRow($r('sys.symbol.arrowshape_turn_up_left'), '恢复对话', false, false, (): void => { void this.update([session.id], { trashed: false }); })
         this.buildPopupOptionRow($r('sys.symbol.trash'), '永久删除', true, false, (): void => { this.remove([session.id]); })
       } else if (this.popupMode === 'ACTIONS') {
         if (this.reading && (!this.storeRef.isRunning || session.id !== this.storeRef.currentSessionId)) {
@@ -405,28 +432,25 @@ export struct SessionSidebarDrawer {
         Divider().color($r('app.color.hairline_divider')).strokeWidth(0.5).margin({ left: 8, right: 8, top: 2, bottom: 2 })
         this.buildPopupOptionRow($r('sys.symbol.trash'), '移入回收站', true, false, (): void => { this.remove([session.id]); })
       } else if (this.popupMode === 'COPY') {
-        this.buildPopupSubHeader('复制到剪贴板')
         this.buildPopupSubOptionRow('仅译文', '纯文本', (): void => { this.closeSessionPopup(); void this.storeRef.copySessionToClipboard(session.id, 'TRANSLATION_ONLY'); })
-        this.buildPopupSubOptionRow('双语对照', '原文+译文', (): void => { this.closeSessionPopup(); void this.storeRef.copySessionToClipboard(session.id, 'BILINGUAL'); })
+        this.buildPopupSubOptionRow('双语对照', '原文 + 译文', (): void => { this.closeSessionPopup(); void this.storeRef.copySessionToClipboard(session.id, 'BILINGUAL'); })
         this.buildPopupSubOptionRow('Markdown', '完整纪要', (): void => { this.closeSessionPopup(); void this.storeRef.copySessionToClipboard(session.id, 'MARKDOWN_FULL'); })
       } else if (this.popupMode === 'EXPORT') {
-        this.buildPopupSubHeader('导出为文件')
         this.buildPopupSubOptionRow('Markdown', '.md', (): void => { this.closeSessionPopup(); void this.storeRef.exportSessionToFile(session.id, 'MARKDOWN_FULL', 'md'); })
         this.buildPopupSubOptionRow('双语文本', '.txt', (): void => { this.closeSessionPopup(); void this.storeRef.exportSessionToFile(session.id, 'BILINGUAL', 'txt'); })
         this.buildPopupSubOptionRow('仅译文', '.txt', (): void => { this.closeSessionPopup(); void this.storeRef.exportSessionToFile(session.id, 'TRANSLATION_ONLY', 'txt'); })
       } else {
-        this.buildPopupSubHeader('重命名对话')
         Column({ space: 12 }) {
-          TextInput({ text: this.renameDraft, placeholder: '输入新标题' }).placeholderFont({ family: 'HarmonyOS Sans,HarmonyOS Sans SC' }).width('100%').height(42).padding({ left: 10, right: 10 })
+          TextInput({ text: this.renameDraft, placeholder: '输入新标题' }).width('100%').constraintSize({ minHeight: UiTokens.touch }).padding({ left: 10, right: 10, top: 8, bottom: 8 })
             .borderRadius(10).backgroundColor($r('app.color.surface_elevated')).border({ width: 0.6, color: $r('app.color.hairline_divider') })
-            .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.font_primary')).placeholderColor($r('sys.color.font_tertiary'))
+            .fontSize(14).fontColor($r('sys.color.font_primary')).placeholderColor($r('sys.color.font_tertiary'))
             .maxLength(40).enterKeyType(EnterKeyType.Done)
             .onChange((val: string): void => { this.renameDraft = val; }).onSubmit((): void => { this.confirmPopupRename(session); })
           Row({ space: 8 }) {
-            Button('取消').layoutWeight(1).height(44).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.font_secondary'))
-              .backgroundColor($r('app.color.surface_elevated')).borderRadius(9).onClick((): void => { this.closeSessionPopup(); })
-            Button('保存').layoutWeight(1).height(44).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
-              .backgroundColor($r('app.color.accent')).borderRadius(9)
+            Button('取消').layoutWeight(1).height(44).fontSize(14).fontColor($r('sys.color.font_secondary'))
+              .backgroundColor($r('app.color.surface_elevated')).type(ButtonType.Capsule).onClick((): void => { this.closeSessionPopup(); })
+            Button('保存').layoutWeight(1).height(44).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+              .backgroundColor($r('app.color.accent')).type(ButtonType.Capsule)
               .enabled(this.renameDraft.trim().length > 0).opacity(this.renameDraft.trim().length > 0 ? 1 : 0.45)
               .onClick((): void => { this.confirmPopupRename(session); })
           }.width('100%')
@@ -438,21 +462,24 @@ export struct SessionSidebarDrawer {
   @Builder
   private buildEmptyList(title: string, subtitle: string): void {
     Column({ space: 8 }) {
-      Text(title).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary'))
-      Text(subtitle).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('sys.color.font_tertiary')).textAlign(TextAlign.Center)
+      SymbolGlyph(this.filter.tab === '回收站' ? $r('sys.symbol.trash') :
+        (this.filter.tab === '收藏' ? $r('sys.symbol.star') : $r('sys.symbol.doc_text')))
+        .fontSize(32).fontColor([$r('app.color.ink_muted')]).margin({ bottom: 6 })
+      Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_secondary'))
+      Text(subtitle).fontSize(12).fontColor($r('sys.color.font_tertiary')).textAlign(TextAlign.Center)
     }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
   }
 
   @Builder
   private chip(label: () => string, chosen: () => boolean, tap: () => void): void {
-    Button(label()).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).height(36).padding({ left: 12, right: 12 })
-      .backgroundColor(chosen() ? $r('app.color.action_fill') : $r('app.color.surface_elevated'))
-      .fontColor(chosen() ? $r('app.color.canvas_bg') : $r('sys.color.font_secondary')).onClick(tap)
+    Button(label()).fontSize(13).maxFontScale(1.5).constraintSize({ minWidth: UiTokens.touch, minHeight: UiTokens.touch }).padding({ left: 10, right: 10 })
+      .backgroundColor(chosen() ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
+      .fontColor(chosen() ? $r('app.color.accent') : $r('sys.color.font_secondary')).onClick(tap)
   }
 
   @Builder
   private sectionLabel(label: string): void {
-    Text(label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink_muted')).width('100%')
+    Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink_muted')).width('100%')
       .padding({ left: 4, top: 8, bottom: 4 })
   }
 
@@ -468,16 +495,16 @@ export struct SessionSidebarDrawer {
         }, (code: string): string => code)
       }.width('100%')
       this.sectionLabel('最近更新')
-      Row({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         ForEach([1, 7, 30], (days: number) => {
-          this.chip((): string => days === 1 ? '今天' : '近' + days + '天', (): boolean => this.filter.days === days, (): void => {
+          this.chip((): string => days === 1 ? '今天' : '近 ' + days + ' 天', (): boolean => this.filter.days === days, (): void => {
             this.setFilter(this.filter.tab, this.filter.folder, this.filter.language, this.filter.days === days ? 0 : days, this.filter.duration);
           })
         }, (days: number): string => days.toString())
       }.width('100%')
       this.sectionLabel('听译时长（分钟）')
-      Row({ space: 6 }) {
-        ForEach(['不足5', '5–30', '30以上'], (label: string, i: number) => {
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
+        ForEach(['不足 5', '5–30', '30 以上'], (label: string, i: number) => {
           this.chip((): string => label, (): boolean => this.filter.duration === i + 1, (): void => {
             this.setFilter(this.filter.tab, this.filter.folder, this.filter.language, this.filter.days, this.filter.duration === i + 1 ? 0 : i + 1);
           })
@@ -485,15 +512,17 @@ export struct SessionSidebarDrawer {
       }.width('100%')
       if (this.folders.length) {
         this.sectionLabel('分组')
-        ForEach(this.folders, (folder: string) => {
-          this.chip((): string => folder, (): boolean => this.filter.folder === folder, (): void => {
-            this.setFilter(this.filter.tab, this.filter.folder === folder ? '' : folder, this.filter.language, this.filter.days, this.filter.duration);
-          })
-        }, (folder: string): string => folder)
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
+          ForEach(this.folders, (folder: string) => {
+            this.chip((): string => folder, (): boolean => this.filter.folder === folder, (): void => {
+              this.setFilter(this.filter.tab, this.filter.folder === folder ? '' : folder, this.filter.language, this.filter.days, this.filter.duration);
+            })
+          }, (folder: string): string => folder)
+        }.width('100%')
       }
       Row({ space: 10 }) {
         this.chip((): string => '重置', (): boolean => false, (): void => { this.setFilter(this.filter.tab, '', '', 0, 0); })
-        Button('查看 ' + this.visibleItems.length + ' 条').layoutWeight(1).backgroundColor($r('app.color.action_fill'))
+        Button('查看 ' + this.visibleItems.length + ' 条').layoutWeight(1).constraintSize({ minHeight: UiTokens.touch }).backgroundColor($r('app.color.action_fill'))
           .fontColor($r('app.color.canvas_bg')).onClick((): void => { this.closeSessionPopup(); })
       }.width('100%').margin({ top: 10 })
     }.width('100%')
@@ -502,10 +531,10 @@ export struct SessionSidebarDrawer {
   @Builder
   private folderPicker(): void {
     Column({ space: 8 }) {
-      this.sectionLabel('移至分组')
-      TextInput({ text: this.renameDraft, placeholder: '输入新分组名称' }).placeholderFont({ family: 'HarmonyOS Sans,HarmonyOS Sans SC' }).maxLength(24)
+      TextInput({ text: this.renameDraft, placeholder: '输入新分组名称' }).maxLength(24).constraintSize({ minHeight: UiTokens.touch })
+        .margin({ top: 12 }).backgroundColor($r('app.color.surface_elevated'))
         .onChange((v: string): void => { this.renameDraft = v; })
-      Button('移入分组').enabled(!!this.renameDraft.trim()).width('100%').backgroundColor($r('app.color.action_fill'))
+      Button('移入分组').constraintSize({ minHeight: UiTokens.touch }).enabled(!!this.renameDraft.trim()).width('100%').backgroundColor($r('app.color.action_fill'))
         .fontColor($r('app.color.canvas_bg')).onClick((): void => { this.moveTo(this.renameDraft); })
       ForEach(this.folders, (folder: string) => {
         this.buildPopupSubOptionRow(folder, '移入', (): void => { this.moveTo(folder); })
@@ -527,15 +556,15 @@ export struct SessionSidebarDrawer {
             SymbolGlyph($r('sys.symbol.star_fill')).fontSize(14).fontColor([$r('app.color.accent')])
           }
           SessionExcerpt({ line: session.title, term: this.searchQuery.trim(), lines: 1, fontPt: 16, prominent: true }).layoutWeight(1)
-          Text(this.formatRelativeTime(session.updatedAtMs)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1)
+          Text(this.formatRelativeTime(session.updatedAtMs)).fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.width('100%')
         if (libraryPreview(session, this.matchFor(session.id) ?? '')) {
           SessionExcerpt({ line: libraryPreview(session, this.matchFor(session.id) ?? ''), term: this.searchQuery.trim(), lines: this.managing ? 2 : 1, fontPt: 13 })
         }
         Text(findLanguageOption(session.targetLangCode).displayName + this.formatMetaSubtitle(session))
-          .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(12).fontColor($r('app.color.ink_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (session.folder) {
-          Text('# ' + session.folder).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.action_fill')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('# ' + session.folder).fontSize(12).fontColor($r('app.color.action_fill')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (this.selecting) {
@@ -545,7 +574,7 @@ export struct SessionSidebarDrawer {
           } else {
             Column().width(19).height(19).borderRadius(10).border({ width: 1.3, color: $r('sys.color.icon_tertiary') })
           }
-        }.width(40).height(44).accessibilityText(this.selected.includes(session.id) ? '已选中' : '未选中')
+        }.width(UiTokens.touch).height(UiTokens.touch).accessibilityText(this.selected.includes(session.id) ? '已选中' : '未选中')
       } else {
         Button() {
           Row({ space: 3 }) {
@@ -553,7 +582,7 @@ export struct SessionSidebarDrawer {
               Column().width(3).height(3).borderRadius(2).backgroundColor($r('app.color.ink_muted'))
             }, (i: number): string => i.toString())
           }
-        }.width(40).height(44).backgroundColor(Color.Transparent).accessibilityText('管理 ' + session.title)
+        }.width(UiTokens.touch).height(UiTokens.touch).backgroundColor(Color.Transparent).accessibilityText('管理 ' + session.title)
           .hitTestBehavior(HitTestMode.Block).onClick((): void => { this.openSessionPopup(session); })
       }
     }.width('100%').padding({ left: 12, right: 6, top: this.managing ? 13 : 8, bottom: this.managing ? 13 : 8 }).borderRadius(16)
@@ -571,13 +600,13 @@ export struct SessionSidebarDrawer {
     Row({ space: 8 }) {
       if (this.managing) {
         Button() { SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([$r('sys.color.icon_primary')]) }
-          .width(40).height(40).backgroundColor($r('app.color.surface_card')).accessibilityText('返回').onClick((): void => { this.back(); })
+          .width(UiTokens.touch).height(UiTokens.touch).backgroundColor($r('app.color.surface_card')).accessibilityText('返回').onClick((): void => { this.back(); })
       }
       Row({ space: 8 }) {
         Text(this.selecting ? '已选 ' + this.selected.length : (this.managing ? '管理对话' : '对话记录'))
-        .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(21).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).maxLines(1).flexShrink(1)
+        .fontSize(21).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         if (!this.selecting && !this.searching) {
-          Text(String(this.visibleItems.length)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
+          Text(String(this.visibleItems.length)).fontSize(14)
             .fontColor($r('app.color.ink_muted'))
         }
       }.layoutWeight(1)
@@ -593,7 +622,7 @@ export struct SessionSidebarDrawer {
         })
       } else if (!this.managing) {
         Button() { SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([$r('sys.color.icon_secondary')]) }
-          .width(40).height(40).accessibilityText('关闭对话记录').backgroundColor($r('app.color.surface_elevated')).onClick((): void => { this.requestClose(); })
+          .width(UiTokens.touch).height(UiTokens.touch).accessibilityText('关闭对话记录').backgroundColor($r('app.color.surface_elevated')).onClick((): void => { this.requestClose(); })
       }
     }.width('100%')
     if (this.storeRef.isRunning || this.storeRef.captureStopPending) {
@@ -603,14 +632,14 @@ export struct SessionSidebarDrawer {
       Button() {
         Row({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize(18).fontColor([$r('app.color.accent')])
-          Text('新建对话').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          Text('新建对话').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
         }
       }.height(44).width('100%').backgroundColor($r('app.color.playing_highlight_bg'))
         .onClick((): void => { this.onChangeSession('', false); })
     }
     Row({ space: 8 }) {
       SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([$r('app.color.ink_muted')])
-      TextInput({ text: this.searchQuery, placeholder: '搜索标题、原文或译文' }).placeholderFont({ family: 'HarmonyOS Sans,HarmonyOS Sans SC' }).height(42).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
+      TextInput({ text: this.searchQuery, placeholder: '搜索标题、原文或译文' }).height(42).fontSize(14)
         .layoutWeight(1).padding(0).backgroundColor(Color.Transparent)
         .cancelButton({ style: CancelButtonStyle.INPUT }).onChange((v: string): void => { this.search(v); })
     }.width('100%').borderRadius(22).padding({ left: 14, right: 10 })
@@ -630,10 +659,10 @@ export struct SessionSidebarDrawer {
       } else {
         Button() {
           Row({ space: 5 }) {
-            Text('管理').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('app.color.ink_muted'))
+            Text('管理').fontSize(14).fontColor($r('app.color.ink_muted'))
             SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(11).rotate({ angle: 180 }).fontColor([$r('app.color.ink_muted')])
           }
-        }.height(40).padding({ left: 8, right: 4 }).backgroundColor(Color.Transparent).onClick((): void => {
+        }.constraintSize({ minWidth: UiTokens.touch, minHeight: UiTokens.touch }).padding({ left: 8, right: 4 }).backgroundColor(Color.Transparent).onClick((): void => {
           this.quickOffset = this.visibleItems.length ? (this.quickList.currentOffset()?.yOffset ?? 0) : 0;
           this.filter = this.savedFilter;
           this.managing = true;
@@ -655,15 +684,16 @@ export struct SessionSidebarDrawer {
 
   @Builder
   private batchBar(): void {
-    Row({ space: 8 }) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween,
+      space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
       if (this.filter.tab === '回收站') {
         this.chip((): string => '恢复', (): boolean => true, (): void => { void this.update(this.selected, { trashed: false }); })
       } else {
         this.chip((): string => '分组', (): boolean => false, (): void => { this.popupMode = 'FOLDER'; this.popupSessionId = ':folder'; })
         this.chip((): string => '导出 MD', (): boolean => true, (): void => { void this.exportSelected(); })
       }
-      Blank()
-      Button(this.filter.tab === '回收站' ? '永久删除' : '移入回收站').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('sys.color.warning'))
+      Button(this.filter.tab === '回收站' ? '永久删除' : '移入回收站').fontSize(14).fontColor($r('sys.color.warning'))
+        .constraintSize({ minHeight: UiTokens.touch, minWidth: UiTokens.touch })
         .backgroundColor(Color.Transparent).onClick((): void => { this.remove(this.selected); })
     }.enabled(this.selected.length > 0).opacity(this.selected.length ? 1 : 0.5).width('100%')
   }
@@ -678,20 +708,20 @@ export struct SessionSidebarDrawer {
       this.buildLibraryHeader()
         if (this.selecting && this.selected.length > this.selectedHere) {
           Text('含其他结果中的 ' + (this.selected.length - this.selectedHere) + ' 条 · 清空选择')
-            .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.accent')).onClick((): void => { this.selected = []; })
+            .fontSize(13).fontColor($r('app.color.accent')).onClick((): void => { this.selected = []; })
         }
 
       if (this.working) {
-        Text('正在处理 ' + (this.selected.length || 1) + ' 条记录…').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted'))
+        Text('正在处理 ' + (this.selected.length || 1) + ' 条记录…').fontSize(13).fontColor($r('app.color.ink_muted'))
       } else if (this.storeRef.transientNotice) {
-        Text(this.storeRef.transientNotice).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary'))
+        Text(this.storeRef.transientNotice).fontSize(13).fontColor($r('sys.color.font_secondary'))
       }
       if (this.searching) {
         this.buildEmptyList('正在搜索本机记录…', '')
       } else if (!this.visibleItems.length) {
         if (this.searchQuery.trim() || this.filter.folder || this.filter.language || this.filter.days || this.filter.duration) {
           Column({ space: 14 }) {
-            Text('没有匹配的对话').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('sys.color.font_primary'))
+            Text('没有匹配的对话').fontSize(16).fontColor($r('sys.color.font_primary'))
             this.chip((): string => '清除搜索和筛选', (): boolean => false, (): void => {
               this.search(''); this.setFilter(this.filter.tab, '', '', 0, 0);
             })
@@ -714,9 +744,7 @@ export struct SessionSidebarDrawer {
             }
           }, (sec: SessionGroupSection): string => sec.label + sec.items.map((m: InterpretationSessionMeta): string => this.cardKey(m)).join('|'))
         }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
-          // Scroll behind the gesture area, keeping the last row clear at rest.
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-          .contentEndOffset(8)
+          .contentEndOffset(UiTokens.bottom)
           .onAreaChange((_prev: Area, area: Area): void => { this.listHeight = Number(area.height); })
           .onTouch((event: TouchEvent): void => { this.trackRange(event); })
           .onDisAppear((): void => { this.endRange(); })
@@ -741,7 +769,7 @@ export struct SessionSidebarDrawer {
       if (this.managing) {
         Column() {
           Column() { this.library() }.width('100%').constraintSize({ maxWidth: 760 })
-        }.width('100%').height('100%').backgroundColor($r('app.color.canvas_bg'))
+        }.width('100%').height('100%').backgroundColor($r('app.color.settings_bg'))
           .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       } else {
         Column() { this.library() }.width('86%').constraintSize({ maxWidth: 312 }).height('100%')
@@ -779,9 +807,12 @@ export struct SessionSidebarDrawer {
       }
       if (this.popupSessionId) {
         Stack({ alignContent: Alignment.Bottom }) {
-          Column().width('100%').height('100%').backgroundColor('#66000000').onClick((): void => { this.closeSessionPopup(); })
+          Column().width('100%').height('100%').backgroundColor('#66000000')
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+            .onClick((): void => { if (!this.working) this.closeSessionPopup(); })
           Scroll() {
             Column() {
+              this.panelHeader()
               if (this.popupMode === 'FILTER') {
                 this.filters()
               } else if (this.popupMode === 'FOLDER') {
@@ -790,10 +821,10 @@ export struct SessionSidebarDrawer {
                 ForEach(this.storeRef.sessions.filter((m: InterpretationSessionMeta): boolean => m.id === this.popupSessionId),
                   (m: InterpretationSessionMeta) => { this.buildSessionActionPopup(m) }, (m: InterpretationSessionMeta): string => m.id)
               }
-              Button('关闭').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('app.color.ink_muted')).backgroundColor(Color.Transparent)
-                .onClick((): void => { this.closeSessionPopup(); })
-            }.width('100%').padding(12).enabled(!this.working)
-          }.width('96%').margin({ bottom: 10 }).constraintSize({ maxWidth: 480, maxHeight: '82%' }).borderRadius(24).backgroundColor($r('app.color.surface_card'))
+            }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 24 }).enabled(!this.working)
+          }.width('100%').constraintSize({ maxWidth: UiTokens.pageWidth, maxHeight: '88%' })
+            .borderRadius({ topLeft: 24, topRight: 24 }).backgroundColor($r('app.color.surface_card'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
         }.width('100%').height('100%').onClick((): void => {})
       }
     }.width('100%').height('100%').onAppear((): void => { if (!this.externalDragging) this.animateOpen(); })

@@ -18,6 +18,25 @@ export interface ReplaySuiteSummary { generatedAtMs: number; replayDir: string; 
 
 function stripExt(name: string): string { const d: number = name.lastIndexOf('.'); return d > 0 ? name.slice(0, d) : name; }
 
+export function isReplayFile(name: string): boolean {
+  return !name.startsWith('.') && !/[\\/]/.test(name) && /\.(pcm|wav)$/i.test(name);
+}
+
+export function selectReplayFiles(entries: string[], filter: string, isFile: (name: string) => boolean): string[] {
+  const all = filter === 'all' || filter.length === 0;
+  const exact = isReplayFile(filter);
+  const matches = entries.filter((name: string): boolean =>
+    isReplayFile(name) && (all || (exact ? name === filter : stripExt(name) === filter)) && isFile(name));
+  // Metrics use the stem, so reject collisions before starting even the first file.
+  const stems = new Set<string>();
+  for (const name of matches) {
+    const stem = stripExt(name);
+    if (stems.has(stem)) throw new Error('多个文件同名，请指定完整文件名');
+    stems.add(stem);
+  }
+  return matches.sort();
+}
+
 export class ReplayRunner {
   private readonly replayDir: string;
 
@@ -31,19 +50,11 @@ export class ReplayRunner {
 
   listAudioFiles(filterName: string = 'all'): string[] {
     this.ensureReplayDir();
-    const out: string[] = [];
-    try {
-      const entries: string[] = fileIo.listFileSync(this.replayDir);
-      for (let i = 0; i < entries.length; i++) {
-        const name: string = entries[i];
-        const lower: string = name.toLowerCase();
-        if (name.startsWith('.') || (!lower.endsWith('.pcm') && !lower.endsWith('.wav'))) continue;
-        if (filterName !== 'all' && filterName.length > 0 && name !== filterName && stripExt(name) !== filterName) continue;
-        out.push(name);
-      }
-    } catch (err) { hilog.warn(DOMAIN, TAG, 'listAudioFiles failed: %{public}s', JSON.stringify(err)); }
-    out.sort();
-    return out;
+    const entries = fileIo.listFileSync(this.replayDir);
+    return selectReplayFiles(entries, filterName, (name: string): boolean => {
+      try { return fileIo.statSync(this.replayDir + '/' + name).isFile(); }
+      catch (_err) { return false; }
+    });
   }
 
   async runSuite(
@@ -51,6 +62,7 @@ export class ReplayRunner {
     onProgress?: (status: string) => void, enableTts: boolean = false
   ): Promise<ReplaySuiteSummary> {
     const files: string[] = this.listAudioFiles(filterName);
+    if (files.length === 0) throw new Error('未找到回放文件');
     const items: ReplaySuiteItemSummary[] = [];
     for (let i = 0; i < files.length; i++) {
       const fileName: string = files[i];

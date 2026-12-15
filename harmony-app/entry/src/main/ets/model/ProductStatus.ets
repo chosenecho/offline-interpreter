@@ -14,10 +14,24 @@ export function readiness(installed: boolean, permission: boolean, blocked: bool
   return '基础条件已具备';
 }
 
-export function noticePage(text: string, index: number): string {
-  let start: number = index * 3600;
-  let end: number = start + 3600;
-  if (start > 0 && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) start++;
-  if (text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end++;
-  return text.slice(start, end);
+// Keep each text node bounded for long license bundles. The reader scrolls
+// continuously across chunks and preserves the original line endings.
+export function noticeSections(text: string): string[] {
+  const sections: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(start + 3200, text.length);
+    if (end < text.length) {
+      const chunk = text.slice(start, end);
+      const paragraph = chunk.lastIndexOf('\n\n');
+      const line = chunk.lastIndexOf('\n');
+      if (paragraph >= 1600) end = start + paragraph + 2;
+      else if (line >= 0) end = start + line + 1;
+      else if (chunk.endsWith('\r') && text.charAt(end) === '\n') end--;
+      else if (text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end--;
+    }
+    sections.push(text.slice(start, end));
+    start = end;
+  }
+  return sections;
 }

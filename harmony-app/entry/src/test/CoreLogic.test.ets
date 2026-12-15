@@ -1,8 +1,9 @@
+import { selectReplayFiles } from '../main/ets/ai/orchestration/ReplayRunner';
 import { ModelRemoteFile } from '../main/ets/model/InterpreterModels';
 import { ModelFiles, OfflineModelManager } from '../main/ets/download/OfflineModelManager';
 import { modelDownloadUrls, validModelFile } from '../main/ets/download/ModelIntegrity';
 import { SPEECH_FILES } from '../main/ets/download/SpeechFiles';
-import { byteLabel, noticePage, readiness } from '../main/ets/model/ProductStatus';
+import { byteLabel, noticeSections, readiness } from '../main/ets/model/ProductStatus';
 import { describe, expect, it } from '@ohos/hypium';
 import { thermal } from '@kit.BasicServicesKit';
 import {
@@ -77,6 +78,50 @@ class LocalModels extends ModelFiles {
  */
 export default function coreLogicTest(): void {
   describe('OfflineInterpreterShellLogic', () => {
+    it('selectsOnlyRegularReplayFilesAndPrefersExactExtensions', 0, () => {
+      const files: string[] = ['nested.wav', 'a.pcm', 'a.pcm.wav', 'b.WAV', '.hide.wav', 'meta.json'];
+      const regular = (name: string): boolean => name !== 'nested.wav';
+      expect(selectReplayFiles(files, 'all', regular).join(',')).assertEqual('a.pcm,a.pcm.wav,b.WAV');
+      expect(selectReplayFiles(files, 'a.pcm', regular).join(',')).assertEqual('a.pcm');
+      expect(selectReplayFiles(files, 'b', regular).join(',')).assertEqual('b.WAV');
+      expect(selectReplayFiles(files, '../b.WAV', regular).length).assertEqual(0);
+      expect(selectReplayFiles(files, 'nested.wav', regular).length).assertEqual(0);
+    });
+
+    it('rejectsAmbiguousReplayStem', 0, () => {
+      let rejected = false;
+      try { selectReplayFiles(['a.pcm', 'a.wav'], 'a', (_name: string): boolean => true); }
+      catch (_err) { rejected = true; }
+      expect(rejected).assertTrue();
+    });
+
+    it('rejectsBatchMetricCollisionsBeforeStartingReplay', 0, () => {
+      const entries = ['first.wav', 'same.PCM', 'same.wav'];
+      for (const filter of ['all', '']) {
+        let rejected = false;
+        try { selectReplayFiles(entries, filter, (_name: string): boolean => true); }
+        catch (_err) { rejected = true; }
+        expect(rejected).assertTrue();
+      }
+      expect(selectReplayFiles(entries, 'same.wav', (_name: string): boolean => true).join(',')).assertEqual('same.wav');
+      expect(selectReplayFiles(entries, 'all', (name: string): boolean => name !== 'same.wav').length).assertEqual(2);
+    });
+
+    it('keepsRequiredModelsUnavailableUntilTheyPassVerification', 0, async () => {
+      const files = new LocalModels();
+      const manager = new OfflineModelManager(files);
+      expect(manager.areRequiredModelsReady()).assertFalse();
+      files.valid = false;
+      await manager.verifyInstalled(true);
+      expect(manager.getStatus(manager.catalog[0].id).status).assertEqual('ERROR');
+      manager.refreshStates();
+      expect(manager.getStatus(manager.catalog[0].id).errorMessage).assertEqual('文件校验失败，请重新下载。');
+      expect(await manager.downloadModel(manager.catalog[0], false)).assertFalse();
+      files.valid = true;
+      await manager.verifyInstalled(true);
+      expect(manager.areRequiredModelsReady()).assertTrue();
+    });
+
     it('selects six prefill threads only for the tested Q4 configuration', 0, () => {
       const q4 = '/models/qwen3-asr-0.6b-q4_k_m.gguf';
       expect(prefillThreads('SGT-AL00 ', q4)).assertEqual(6);
@@ -199,11 +244,27 @@ export default function coreLogicTest(): void {
       expect(readiness(true, true, false)).assertEqual('基础条件已具备');
     });
 
-    it('noticesPreserveCharactersAcrossPages', 0, () => {
-      const text: string = 'a'.repeat(3599) + '🎧' + 'b'.repeat(3599) + '尾';
-      expect(noticePage(text, 0).endsWith('🎧')).assertTrue();
-      expect(noticePage(text, 0) + noticePage(text, 1) + noticePage(text, 2)).assertEqual(text);
-      expect(noticePage('', 0)).assertEqual('');
+    it('noticeSectionsPreferParagraphsThenLines', 0, () => {
+      const paragraph = '甲'.repeat(1800) + '\n\n';
+      const line = '乙'.repeat(1000) + '\r\n';
+      const text = paragraph + line + '丙'.repeat(2800) + '尾';
+      const parts = noticeSections(text);
+      expect(parts[0]).assertEqual(paragraph);
+      expect(parts[1]).assertEqual(line);
+      expect(parts.join('')).assertEqual(text);
+      expect(noticeSections('').length).assertEqual(0);
+    });
+
+    it('noticeSectionsKeepLongLinesAndUnicodeIntact', 0, () => {
+      const prefix = 'a'.repeat(3199);
+      const text = prefix + '🎧' + 'b'.repeat(3200 * 80) + '尾';
+      const parts = noticeSections(text);
+      expect(parts[0]).assertEqual(prefix);
+      expect(parts[1].startsWith('🎧')).assertTrue();
+      expect(parts.every((part: string): boolean => part.length > 0 && part.length <= 3200)).assertTrue();
+      expect(parts.join('') === text).assertTrue();
+      const split = noticeSections(prefix + '\r\n尾');
+      expect(split[1]).assertEqual('\r\n尾');
     });
 
     it('languageVoiceAndPresetCatalogsAreConsistent', 0, () => {

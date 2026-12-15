@@ -91,8 +91,8 @@ export function formatSessionExport(payload: StoredSessionPayload, format: Sessi
     return lines.join('\n\n');
   }
 
-  const d0: Date = new Date(payload.meta.createdAtMs);
-  const dt: string = `${d0.getFullYear()}-${padTwo(d0.getMonth() + 1)}-${padTwo(d0.getDate())} ${padTwo(d0.getHours())}:${padTwo(d0.getMinutes())}`;
+  const clockDate: Date = new Date(payload.meta.createdAtMs);
+  const dt: string = `${clockDate.getFullYear()}-${padTwo(clockDate.getMonth() + 1)}-${padTwo(clockDate.getDate())} ${padTwo(clockDate.getHours())}:${padTwo(clockDate.getMinutes())}`;
   const durStr: string = formatSessionDuration(payload.meta.durationSec);
   const metaParts: string[] = [`时间：${dt}`, `目标语言：${findLanguageOption(payload.meta.targetLangCode).displayName}`, `记录：${payload.subtitles.length} 条`];
   if (durStr.length > 0) metaParts.push(`时长：${durStr}`);
@@ -100,8 +100,8 @@ export function formatSessionExport(payload: StoredSessionPayload, format: Sessi
 
   for (let i = 0; i < payload.subtitles.length; i++) {
     const it: StoredSubtitleItem = payload.subtitles[i];
-    const dc: Date = new Date(it.timestampMs);
-    const clock: string = `${padTwo(dc.getHours())}:${padTwo(dc.getMinutes())}:${padTwo(dc.getSeconds())}`;
+    clockDate.setTime(it.timestampMs);
+    const clock: string = `${padTwo(clockDate.getHours())}:${padTwo(clockDate.getMinutes())}:${padTwo(clockDate.getSeconds())}`;
     const orig: string = it.originalText.trim();
     const tr: string = it.translatedText !== null ? it.translatedText.trim() : '';
     lines.push(`**[${clock}] ${spkLabel(it, spkMap)}**`);

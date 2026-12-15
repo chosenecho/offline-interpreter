@@ -1,3 +1,4 @@
+import { UiTokens } from './theme/UiTokens';
 import { showInterpreterToast } from './UiFeedback';
 import { interpreterStore } from '../viewmodel/InterpreterState';
 
@@ -34,10 +35,10 @@ export struct VoiceprintEnrollSheet {
     Column({ space: 4 }) {
       Row({ space: 6 }) {
         Column().width(6).height(6).borderRadius(3).backgroundColor(active ? $r('app.color.accent') : $r('sys.color.font_tertiary'))
-        Text(badge).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.accent') : $r('sys.color.font_secondary'))
+        Text(badge).fontSize(13).fontWeight(FontWeight.Medium).fontColor(active ? $r('app.color.accent') : $r('sys.color.font_secondary'))
       }
-      Text(sentence).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(active ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(active ? $r('sys.color.font_primary') : $r('sys.color.font_secondary')).lineHeight(20).width('100%')
+      Text(sentence).fontSize(UiTokens.caption).fontWeight(active ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(active ? $r('sys.color.font_primary') : $r('sys.color.font_secondary')).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 12, right: 12, top: 10, bottom: 10 }).borderRadius(14)
       .backgroundColor(active ? $r('app.color.playing_highlight_bg') : $r('app.color.surface_elevated'))
       .border({ width: active ? 1.2 : 0.5, color: active ? $r('app.color.accent') : $r('app.color.hairline_divider') })
@@ -48,17 +49,17 @@ export struct VoiceprintEnrollSheet {
   private buildSwitchRow(title: string, desc: string, isOn: boolean, onChange: (v: boolean) => void): void {
     Row({ space: 12 }) {
       Column({ space: 2 }) {
-        Text(title).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
-        Text(desc).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary'))
+        Text(title).fontSize(UiTokens.caption).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary'))
+        Text(desc).fontSize(13).fontColor($r('sys.color.font_secondary'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Toggle({ type: ToggleType.Switch, isOn: isOn }).selectedColor($r('app.color.accent')).onChange(onChange)
+      Toggle({ type: ToggleType.Switch, isOn: isOn }).selectedColor($r('app.color.accent')).accessibilityText(title + '，' + desc).onChange(onChange)
     }.width('100%')
   }
 
   build() {
     Scroll() {
       Column({ space: 16 }) {
-        Text('录 7 秒你的声音，之后你说话时不会重复翻译和播报').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
+        Text('录 7 秒你的声音，之后你说话时不会重复翻译和播报').fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
 
         Stack({ alignContent: Alignment.Center }) {
           Column().width(114).height(114).borderRadius(57).backgroundColor($r('app.color.signal_glow'))
@@ -73,15 +74,16 @@ export struct VoiceprintEnrollSheet {
 
           Column({ space: 2 }) {
             if (this.storeRef.enrolling) {
-              Text(`${this.remainingSec()}s`).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(26).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
-              Text(this.isSecondHalf() ? '请读英文' : '请读中文').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
+              Text(`${this.remainingSec()}s`).fontSize(26).maxFontScale(1.3).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
             } else {
               SymbolGlyph(this.storeRef.hasVoiceprint ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.waveform'))
-                .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('sys.color.confirm') : $r('app.color.accent')])
-              Text(this.storeRef.voiceprintDeletePending ? '待删除' : this.storeRef.hasVoiceprint ? '已记住' : '未录制').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_secondary'))
+                .fontSize(30).fontColor([this.storeRef.hasVoiceprint ? $r('app.color.success') : $r('app.color.accent')])
             }
           }.alignItems(HorizontalAlign.Center)
-        }.width('100%').height(120)
+        }.width('100%').constraintSize({ minHeight: 120 })
+        Text(this.storeRef.enrolling ? (this.isSecondHalf() ? '请读英文' : '请读中文') :
+          (this.storeRef.voiceprintDeletePending ? '待删除' : this.storeRef.hasVoiceprint ? '已记住' : '未录制'))
+          .fontSize(UiTokens.caption).fontColor($r('app.color.ink_muted'))
 
         Column({ space: 8 }) {
           this.buildPromptSegment('先读中文（前 3.5 秒）', '“今天我们来同步一下项目进度和下周计划。”', this.isFirstHalf())
@@ -89,19 +91,19 @@ export struct VoiceprintEnrollSheet {
         }.width('100%')
 
         if (this.storeRef.enrollError || this.storeRef.enrolling) {
-          Text(this.storeRef.enrollStatus).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13)
+          Text(this.storeRef.enrollStatus).fontSize(13)
             .fontColor(this.storeRef.enrollError ? $r('sys.color.warning') : $r('sys.color.font_secondary'))
             .textAlign(TextAlign.Center).width('100%')
         }
 
-        Row({ space: 10 }) {
+        Column({ space: 10 }) {
           Button(this.storeRef.enrolling ? `正在录制 ${this.remainingSec()}s…` : (this.storeRef.hasVoiceprint ? '重新录制 7 秒' : '开始录制 7 秒声音'))
-            .layoutWeight(1).height(44).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+            .width('100%').constraintSize({ minHeight: UiTokens.touch }).type(ButtonType.Capsule).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
             .backgroundColor($r('app.color.action_fill')).enabled(!this.storeRef.voiceprintDeletePending && !this.storeRef.enrolling && !this.storeRef.isReplayingBenchmark && !this.storeRef.captureStopPending)
             .onClick((): void => { this.requestEnrollment(); })
 
           if ((this.storeRef.hasVoiceprint || this.storeRef.voiceprintDeletePending) && !this.storeRef.enrolling) {
-            Button(this.storeRef.voiceprintDeletePending ? '重试删除' : '删除').height(44).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14)
+            Button(this.storeRef.voiceprintDeletePending ? '重试删除' : '删除').constraintSize({ minHeight: UiTokens.touch }).padding({ left: 18, right: 18 }).type(ButtonType.Capsule).fontSize(UiTokens.caption)
               .fontColor($r('app.color.danger_solid')).backgroundColor($r('app.color.danger_soft'))
               .onClick((): void => { this.getUIContext().showAlertDialog({
                   title: '删除我的声纹？', message: '删除后将不再过滤你的声音。再次使用需要重新录入，已有对话不会删除。',
@@ -120,7 +122,7 @@ export struct VoiceprintEnrollSheet {
           }
           this.buildSwitchRow('区分多位说话人', '多人讨论时用不同颜色标出每位发言人', this.storeRef.multiSpeakerEnabled, (v: boolean): void => { this.storeRef.setMultiSpeakerEnabled(v); })
         }.width('100%').padding(14).borderRadius(18).backgroundColor($r('app.color.surface_elevated'))
-      }.width('100%').padding({ left: 20, right: 20, top: 4, bottom: 28 })
+      }.width('100%').padding({ left: 20, right: 20, top: 4, bottom: UiTokens.bottom })
     }.width('100%').align(Alignment.TopStart).scrollBar(BarState.Off)
   }
 }

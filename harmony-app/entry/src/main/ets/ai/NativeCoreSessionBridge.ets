@@ -301,7 +301,8 @@ export class NativeCoreSessionBridge {
   async initCore(mm: OfflineModelManager): Promise<NativeCoreEngineStatus> {
     if (!this.ensureCreated()) return this.cachedEngineStatus;
     const config = buildCoreModelConfig(mm);
-    const st: NativeCoreEngineStatus = await nativeAi.coreSessionInitCoreAsync(this.handle, config);
+    const init: Promise<NativeCoreEngineStatus> = nativeAi.coreSessionInitCoreAsync(this.handle, config);
+    const st: NativeCoreEngineStatus = await init;
     const quant = config.asrLlmGgufPath.endsWith('q4_k_m.gguf') ? 'Q4' :
       (config.asrLlmGgufPath.endsWith('q8_0.gguf') ? 'Q8' : 'unknown');
     this.activeConfig = st.asrReady && st.translatorReady ?
@@ -313,7 +314,8 @@ export class NativeCoreSessionBridge {
 
   async initTts(mm: OfflineModelManager): Promise<NativeCoreEngineStatus> {
     if (!this.ensureCreated()) return this.cachedEngineStatus;
-    const st: NativeCoreEngineStatus = await nativeAi.coreSessionInitTtsAsync(this.handle, buildTtsModelConfig(mm));
+    const init: Promise<NativeCoreEngineStatus> = nativeAi.coreSessionInitTtsAsync(this.handle, buildTtsModelConfig(mm));
+    const st: NativeCoreEngineStatus = await init;
     this.cachedEngineStatus = st;
     this.callbacks.onEngineStatusChanged(st);
     return st;

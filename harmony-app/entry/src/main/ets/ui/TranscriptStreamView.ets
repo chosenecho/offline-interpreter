@@ -1,3 +1,5 @@
+import { LengthMetrics } from '@kit.ArkUI';
+import { speakerTint } from './theme/UiTokens';
 import { PlaybackButton } from './PlaybackButton';
 import { showInterpreterToast } from './UiFeedback';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -200,10 +202,10 @@ export struct TranscriptStreamView {
   private buildSelfNoteItem(record: SubtitleRecord): void {
     Row() {
       Column({ space: 5 }) {
-        Text('我   ' + this.timeLabel(record)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted'))
-        Text(record.originalText + record.unstableTail).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.largeSubtitleFont ? 19 : 16)
+        Text('我   ' + this.timeLabel(record)).fontSize(12).fontColor($r('app.color.ink_muted'))
+        Text(record.originalText + record.unstableTail).fontSize(this.largeSubtitleFont ? 19 : 16)
           .fontColor($r('app.color.action_fill')).lineHeight(this.largeSubtitleFont ? 28 : 24)
-      }.constraintSize({ maxWidth: '85%' }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      }.constraintSize({ maxWidth: this.largeSubtitleFont ? '90%' : '85%' }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
         .alignItems(HorizontalAlign.Start).borderRadius(20).backgroundColor($r('app.color.surface_elevated'))
         .bindContextMenu(this.copyMenu(record), ResponseType.LongPress)
     }.width('100%').justifyContent(FlexAlign.End)
@@ -213,15 +215,20 @@ export struct TranscriptStreamView {
   private speakerLine(record: SubtitleRecord): void {
     Row({ space: 8 }) {
       if (this.shouldShowSpeakerBadge(record) && record.speakerId !== null) {
-        Text(this.getSpeakerLabel(record)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        Row({ space: 6 }) {
+          Column().width(9).height(9).borderRadius(5)
+            .backgroundColor(speakerTint(this.findSpeakerProfile(record.speakerId)?.colorIndex ?? 0))
+          Text(this.getSpeakerLabel(record)).fontSize(13).fontColor($r('app.color.ink_muted'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        }.constraintSize({ minHeight: 44, minWidth: 44 }).flexShrink(1)
+          .accessibilityGroup(true).accessibilityText('编辑说话人，' + this.getSpeakerLabel(record))
           .onClick((): void => { if (record.speakerId !== null) this.onSelectSpeaker(record.speakerId); })
       } else {
-        Text('对方').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted'))
+        Text('对方').fontSize(13).fontColor($r('app.color.ink_muted'))
       }
-      Text(this.timeLabel(record)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.ink_muted'))
+      Text(this.timeLabel(record)).fontSize(12).fontColor($r('app.color.ink_muted'))
       if (record.isStreamingAsr || this.playingSubtitleId === record.id) {
-        Text(this.playingSubtitleId === record.id ? '正在播放' : '听写中').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.accent'))
+        Text(this.playingSubtitleId === record.id ? '正在播放' : '听写中').fontSize(12).fontColor($r('app.color.accent'))
       }
     }.width('100%').margin({ bottom: 3 })
   }
@@ -230,7 +237,7 @@ export struct TranscriptStreamView {
   private caption(caption: LiveCaption, id: number, key: string): void {
     Column({ space: 4 }) {
       if (caption.translation.length > 0) {
-        Text(caption.translation).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.largeSubtitleFont ? 27 : 21).fontWeight(FontWeight.Medium)
+        Text(caption.translation).fontSize(this.largeSubtitleFont ? 27 : 21).fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.action_fill')).lineHeight(this.largeSubtitleFont ? 39 : 31).width('100%')
           .transition(TransitionEffect.OPACITY.animation({ duration: 120 }))
           .borderRadius(8).backgroundColor(this.playingSubtitleId === id && this.playingKey === key ?
@@ -242,17 +249,17 @@ export struct TranscriptStreamView {
       } else if (caption.pending) {
         this.buildShimmer('76%', '48%', 13)
       } else if (caption.failed) {
-        Text('翻译失败').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontColor($r('app.color.accent'))
+        Text('翻译失败').fontSize(12).fontColor($r('app.color.accent'))
       }
       if (caption.source.length > 0 && (caption.translation.length === 0 || ((this.bilingual || this.opened === key) && caption.source !== caption.translation))) {
-        Text(caption.source).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.largeSubtitleFont ? 18 : 15).fontColor($r('app.color.ink_muted'))
+        Text(caption.source).fontSize(this.largeSubtitleFont ? 18 : 15).fontColor($r('app.color.ink_muted'))
           .lineHeight(this.largeSubtitleFont ? 27 : 23).width('100%')
           .transition(TransitionEffect.OPACITY.animation({ duration: 160 }))
       }
       if (!this.bilingual && caption.source.length > 0 && caption.translation.length > 0 && caption.source !== caption.translation) {
         Button() {
           Row({ space: 5 }) {
-            Text(this.opened === key ? '收起' : '原文').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontColor($r('app.color.accent'))
+            Text(this.opened === key ? '收起' : '原文').fontSize(14).fontColor($r('app.color.accent'))
             SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([$r('app.color.accent')])
               .rotate({ angle: this.opened === key ? 180 : 0 }).animation({ duration: 160 })
           }
@@ -310,10 +317,10 @@ export struct TranscriptStreamView {
         }
       }.width('100%').alignItems(VerticalAlign.Top)
       if (record.isStreamingAsr && record.unstableTail.trim().length > 0) {
-        Text(record.unstableTail).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(this.largeSubtitleFont ? 18 : 15).fontColor($r('sys.color.font_tertiary'))
+        Text(record.unstableTail).fontSize(this.largeSubtitleFont ? 18 : 15).fontColor($r('sys.color.font_tertiary'))
       }
       if (this.showLatencyDebug && this.formatLatencyLine(record).length > 0) {
-        Text(this.formatLatencyLine(record)).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(11).fontColor($r('sys.color.font_tertiary'))
+        Text(this.formatLatencyLine(record)).fontSize(11).fontColor($r('sys.color.font_tertiary'))
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 6, right: 6, top: 4, bottom: 4 })
       .borderRadius(10).backgroundColor(this.playingSubtitleId === record.id && !this.playingKey ? $r('app.color.playing_highlight_bg') : Color.Transparent)
@@ -324,7 +331,7 @@ export struct TranscriptStreamView {
   build() {
     Column() {
       if (this.records.length === 0) {
-        Text(this.emptyLabel).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
+        Text(this.emptyLabel).fontSize(16).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
           .width('100%').height('100%')
       } else {
         List({ space: 14, scroller: this.scroller }) {
@@ -332,7 +339,8 @@ export struct TranscriptStreamView {
             ListItem() { if (record.role === 'SELF') this.buildSelfNoteItem(record); else this.buildOtherTrackItem(record); }
           }, (record: SubtitleRecord): string => `${this.streamId}_${record.id}`)
         }.width('100%').layoutWeight(1).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
-          .padding({ left: 16, right: 16, top: 16, bottom: 22 })
+          .padding({ left: 16, right: 16 }).contentStartOffset(16).contentEndOffset(12)
+          .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(12) })
           .onScrollIndex((first: number): void => { this.firstVisible = first; })
           .onDidScroll((offset: number, state: ScrollState): void => {
             if (state === ScrollState.Scroll && offset < 0 && this.isNearBottom) {
@@ -343,14 +351,16 @@ export struct TranscriptStreamView {
           .onReachEnd((): void => { this.isNearBottom = true; })
       }
 
-      if (this.records.length > 0 && !this.isNearBottom) {
+      // Keep a separate slot so scrolling never changes the viewport or hides a line.
+      if (this.records.length > 0) {
         Button() {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(13).fontColor([$r('app.color.accent')])
-            Text(this.records.length > this.seenCount ? (this.records.length - this.seenCount) + ' 条新字幕' : '回到最新').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+            Text(this.records.length > this.seenCount ? (this.records.length - this.seenCount) + ' 条新字幕' : '回到最新').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
           }.padding({ left: 12, right: 14 })
         }.height(44).type(ButtonType.Capsule).backgroundColor($r('app.color.floating_bg'))
           .border({ width: 0.6, color: $r('app.color.floating_border') }).shadow({ radius: 14, color: '#18000000', offsetY: 4 })
+          .visibility(this.isNearBottom ? Visibility.Hidden : Visibility.Visible)
           .margin({ top: 4, bottom: 6 }).onClick((): void => { this.scrollToLatest(); })
       }
     }.width('100%').height('100%')

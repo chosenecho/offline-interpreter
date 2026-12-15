@@ -8,7 +8,7 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { CHECK_VOICE_PACKAGE, SubtitleReplay } from './SubtitleReplay';
 import { NativeManualPlaybackRequest, NativeCoreEngineStatus, NativeEnrollResult } from 'offline-interpreter-engine';
 import { CoreSessionEventCallbacks, NativeCoreSessionBridge, toEngineStatusSummary } from '../ai/NativeCoreSessionBridge';
-import { ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
+import { isReplayFile, ReplayRunner, ReplaySuiteSummary } from '../ai/orchestration/ReplayRunner';
 import { OfflineModelManager } from '../download/OfflineModelManager';
 import {
   AudioRouteInfo, EngineStatusSummary, supportsOfflineSpeech, findLanguageOption, findSensitivityConfig, findSpeechSpeedConfig,
@@ -100,6 +100,8 @@ export class InterpreterAppStore {
   private appFilesDir: string = '';
   private pendingAutoReplayFilter: string = '';
   private pendingAutoReplayTargetLang: string = '';
+  private pendingReplayVad: VadSegmentationPresetId | null = null;
+  private activeReplayVad: VadSegmentationPresetId | null = null;
   private pendingAutoReplayEnableTts: boolean = false;
   private pendingAutoPreviewVoiceId: string = '';
   private undoTimerId: number = -1;
@@ -186,7 +188,7 @@ export class InterpreterAppStore {
   private pushConfigToCore(): void {
     this.core.updateConfig({
       targetLangCode: this.targetLang.code, lockedSourceLang: this.lockedSourceLang, hotwordsCsv: this.asrHotwords,
-      vadPresetId: this.vadSegmentation.id, sensitivityId: this.sensitivity.id, speechSpeedRate: this.speechSpeed.rate,
+      vadPresetId: this.activeReplayVad ?? this.vadSegmentation.id, sensitivityId: this.sensitivity.id, speechSpeedRate: this.speechSpeed.rate,
       allowReplayWhilePaused: true, ttsSpeakerKey: this.ttsVoice.speakerKey, muted: this.isMuted, voiceprintEnabled: this.voiceprintEnabled,
       multiSpeakerEnabled: this.multiSpeakerEnabled, thermalTier: this.thermalTier, uiPreviewSuppressed: this.uiPreviewSuppressed,
     });
@@ -282,7 +284,9 @@ export class InterpreterAppStore {
       if (this.pendingAutoReplayFilter.length > 0) {
         const f: string = this.pendingAutoReplayFilter; const t: string = this.pendingAutoReplayTargetLang; const tts: boolean = this.pendingAutoReplayEnableTts;
         this.pendingAutoReplayFilter = ''; this.pendingAutoReplayTargetLang = ''; this.pendingAutoReplayEnableTts = false;
-        void this.runOfflineReplayBenchmark(f, t, tts);
+        const preset = this.pendingReplayVad;
+        this.pendingReplayVad = null;
+        void this.runOfflineReplayBenchmark(f, t, tts, preset);
       } else if (this.pendingAutoPreviewVoiceId.length > 0) {
         const vid: string = this.pendingAutoPreviewVoiceId; this.pendingAutoPreviewVoiceId = '';
         void this.runLaunchPreviewVoice(vid);
@@ -303,13 +307,21 @@ export class InterpreterAppStore {
     const rawFilter: Object | undefined = params['replayFile'];
     if (typeof rawFilter !== 'string' || rawFilter.trim().length === 0) return;
     const filter: string = rawFilter.trim();
+    const rawPreset: Object | undefined = params['replayVadPreset'];
+    let preset: VadSegmentationPresetId | null = null;
+    if (rawPreset !== undefined) {
+      if (!isReplayFile(filter) || (rawPreset !== 'FAST' && rawPreset !== 'BALANCED' && rawPreset !== 'LONG')) return;
+      preset = rawPreset as VadSegmentationPresetId;
+    }
     const rawTarget: Object | undefined = params['replayTargetLang'];
     const target: string = typeof rawTarget === 'string' ? rawTarget.trim() : '';
     const rawTts: Object | undefined = params['replayEnableTts'];
     const enableTts: boolean = rawTts === true || (typeof rawTts === 'string' && rawTts.trim().toLowerCase() === 'true');
-    if (this.initialized && (this.enginesReady || this.enginesSleepingForIdle) && !this.isReplayingBenchmark) {
-      void this.runOfflineReplayBenchmark(filter, target, enableTts);
+    if (this.isReplayingBenchmark) return;
+    if (this.initialized) {
+      void this.runOfflineReplayBenchmark(filter, target, enableTts, preset);
     } else {
+      this.pendingReplayVad = preset;
       this.pendingAutoReplayFilter = filter; this.pendingAutoReplayTargetLang = target; this.pendingAutoReplayEnableTts = enableTts;
     }
   }
@@ -382,24 +394,33 @@ export class InterpreterAppStore {
     this.idleUnloadTimerId = setTimeout((): void => { this.idleUnloadTimerId = -1; void this.unloadIdleEngines('foreground_idle'); }, delayMs);
   }
 
+  private scheduleBackgroundIdleUnload(): void {
+    this.bgUnloadTimerId = this.clearTimer(this.bgUnloadTimerId);
+    this.bgUnloadTimerId = setTimeout((): void => { this.bgUnloadTimerId = -1; void this.unloadIdleEngines('background_grace'); }, 10000);
+  }
+
   private async unloadIdleEngines(reason: string): Promise<void> {
     if (!this.initialized || this.isRunning || this.captureStarting || this.captureStopPending ||
       this.enrolling || this.isReplayingBenchmark || this.playback.recordId !== null || this.playback.manual ||
       this.coreFlight !== null || this.unloadFlight !== null || !this.enginesReady) return;
-    this.unloadFlight = this.core.unloadModelsIfIdle().then((unloaded: boolean): void => {
+    const unload: Promise<void> = this.core.unloadModelsIfIdle().then((unloaded: boolean): void => {
       if (unloaded && !this.isRunning && this.coreFlight === null) {
         this.enginesReady = false; this.enginesSleepingForIdle = true;
         hilog.info(DOMAIN, TAG, 'Unloaded idle models (reason=%{public}s) to reclaim RAM', reason);
       }
     }).catch((err: Object): void => { hilog.warn(DOMAIN, TAG, 'unloadIdleEngines warning: %{public}s', JSON.stringify(err)); })
       .finally((): void => { this.unloadFlight = null; });
-    await this.unloadFlight;
+    this.unloadFlight = unload;
+    await unload;
   }
 
   async reloadEngines(): Promise<void> {
     if (!this.initialized) return;
     this.cancelIdleUnloadTimers();
-    if (this.unloadFlight !== null) await this.unloadFlight;
+    if (this.unloadFlight !== null) {
+      const pending: Promise<void> = this.unloadFlight;
+      await pending;
+    }
     this.modelManager.refreshStates();
     this.prepareTts();
     if (this.coreFlight !== null) return this.coreFlight;
@@ -425,6 +446,7 @@ export class InterpreterAppStore {
   }
 
   startInterpreting(resumeId: string): Promise<boolean> {
+    if (this.isReplayingBenchmark) return Promise.resolve<boolean>(false);
     if (this.enrolling) { this.showTransientNotice('请先完成声纹录入', 'warn'); return Promise.resolve<boolean>(false); }
     const intent: number = this.controlEpoch;
     if (this.startPending !== null && this.startPendingEpoch === intent) return this.startPending;
@@ -598,7 +620,10 @@ export class InterpreterAppStore {
   async setMultiSpeakerEnabled(enabled: boolean): Promise<void> { this.multiSpeakerEnabled = enabled; this.pushConfigToCore(); await this.storage.saveBool('multiSpeakerEnabled', enabled); }
 
   private async runLaunchPreviewVoice(voiceId: string): Promise<void> {
-    if (this.ttsFlight !== null) await this.ttsFlight;
+    if (this.ttsFlight !== null) {
+      const pending: Promise<void> = this.ttsFlight;
+      await pending;
+    }
     const voice: TtsVoiceOption = findTtsVoice(voiceId);
     hilog.info(DOMAIN, TAG, 'RouteInfo: mic=%{public}s avail=%{public}s locked=%{public}s | previewVoice=%{public}s',
       this.routeInfo.builtInMicName ?? 'none', String(this.routeInfo.isBuiltInMicAvailable), String(this.routeInfo.isMicLocked), voice.id);
@@ -639,25 +664,38 @@ export class InterpreterAppStore {
       this.core.previewVoice(voice.speakerKey, voice.sampleLang, voice.sampleText));
   }
 
-  async runOfflineReplayBenchmark(filterName: string = 'all', targetLangOverride: string = '', enableTts: boolean = false): Promise<void> {
-    if (this.isReplayingBenchmark || this.appFilesDir.length === 0) return;
-    this.cancelIdleUnloadTimers(); this.cancelTtsIdleTimer();
-    this.core.handleMemoryPressure(false);
-    if (!this.enginesReady) { this.replayStatusText = '引擎尚未就绪，正在等待加载…'; await this.reloadEngines(); }
-    if (this.ttsFlight !== null) await this.ttsFlight;
-    if (!this.enginesReady) { this.replayStatusText = '离线模型未就绪，无法运行回放'; this.showTransientNotice(this.replayStatusText, 'warn'); return; }
-
-    this.isReplayingBenchmark = true; this.replayStatusText = '准备离线回放环境…';
+  async runOfflineReplayBenchmark(filterName: string = 'all', targetLangOverride: string = '', enableTts: boolean = false,
+    preset: VadSegmentationPresetId | null = null): Promise<void> {
+    if (this.isReplayingBenchmark || this.appFilesDir.length === 0 || this.enrolling ||
+      this.captureStarting || this.captureStopPending || this.startPending !== null) return;
+    if (preset !== null && (!BuildProfile.DEBUG || !isReplayFile(filterName) || this.isRunning)) return;
+    this.isReplayingBenchmark = true;
     const prevSuppress: boolean = this.suppressPersist;
-    const targetOpt: LanguageOption = targetLangOverride.trim().length > 0 ? findLanguageOption(targetLangOverride.trim() as TargetLangCode) : this.targetLang;
+    let prepared = false;
     try {
-      if (this.isRunning) await this.stopInterpreting();
+      this.cancelIdleUnloadTimers(); this.cancelTtsIdleTimer();
+      this.core.handleMemoryPressure(false);
+      if (!this.enginesReady) { this.replayStatusText = '引擎尚未就绪，正在等待加载…'; await this.reloadEngines(); }
+      if (this.ttsFlight !== null) {
+        const pending: Promise<void> = this.ttsFlight;
+        await pending;
+      }
+      if (!this.enginesReady) { this.replayStatusText = '离线模型未就绪，无法运行回放'; this.showTransientNotice(this.replayStatusText, 'warn'); return; }
+
+      this.replayStatusText = '准备离线回放环境…';
+      if (this.isRunning && !(await this.stopInterpreting())) return;
+      prepared = true;
+      const targetOpt: LanguageOption = targetLangOverride.trim().length > 0 ? findLanguageOption(targetLangOverride.trim() as TargetLangCode) : this.targetLang;
       this.suppressPersist = true;
       await this.bgCtrl.setKeepScreenOn(true);
       if (enableTts) await this.bgCtrl.startSession({ onPlayRequested: (): void => {}, onPauseRequested: (): void => {} }, '离线回放基准测试');
       const runner: ReplayRunner = new ReplayRunner(this.appFilesDir);
       if (runner.listAudioFiles(filterName).length === 0) {
         this.replayStatusText = 'files/replay/ 下暂无 .pcm / .wav 文件'; this.showTransientNotice(this.replayStatusText, 'warn'); return;
+      }
+      if (preset !== null) {
+        this.activeReplayVad = preset;
+        this.pushConfigToCore();
       }
       const summary: ReplaySuiteSummary = await runner.runSuite(this.core, targetOpt.code, filterName, (st: string): void => { this.replayStatusText = st; }, enableTts);
       let leaks: number = 0; let turns: number = 0; let maxP90: number = 0;
@@ -672,12 +710,26 @@ export class InterpreterAppStore {
       this.replayStatusText = `回放失败：${err instanceof Error ? err.message : String(err)}`;
       this.showTransientNotice(this.replayStatusText, 'warn', 3000);
     } finally {
-      await this.bgCtrl.stopSession(); this.pushConfigToCore(); this.suppressPersist = prevSuppress; this.isReplayingBenchmark = false;
+      try {
+        if (prepared) await this.bgCtrl.stopSession();
+      } finally {
+        this.activeReplayVad = null;
+        this.suppressPersist = prevSuppress;
+        this.isReplayingBenchmark = false;
+        // Engine reload skips its idle timer while replay owns the engine.
+        // Re-evaluate visibility here, including early returns and replay errors.
+        if (this.initialized && !this.isRunning && !this.captureStarting && !this.captureStopPending && !this.enrolling) {
+          this.cancelIdleUnloadTimers();
+          if (this.uiPreviewSuppressed) this.scheduleBackgroundIdleUnload();
+          else this.scheduleForegroundIdleUnload(90000);
+        }
+        if (prepared) this.pushConfigToCore();
+      }
     }
   }
 
   enrollSelfVoiceprint(): Promise<boolean> {
-    if (this.enrolling || this.voiceprintDeletePending || !this.initialized) return Promise.resolve<boolean>(false);
+    if (this.isReplayingBenchmark || this.enrolling || this.voiceprintDeletePending || !this.initialized) return Promise.resolve<boolean>(false);
     this.enrolling = true;
     const epoch: number = this.abilityEpoch;
     this.revokeControlIntent();
@@ -1050,8 +1102,7 @@ export class InterpreterAppStore {
     this.uiPreviewSuppressed = true; this.core.setUiPreviewSuppressed(true);
     this.liveAudioLevel = 0; this.syncElapsedSecondsNow(); this.stopElapsedTimer();
     if (this.initialized && !this.isRunning && !this.captureStarting && !this.enrolling && !this.isReplayingBenchmark) {
-      this.bgUnloadTimerId = this.clearTimer(this.bgUnloadTimerId);
-      this.bgUnloadTimerId = setTimeout((): void => { this.bgUnloadTimerId = -1; void this.unloadIdleEngines('background_grace'); }, 10000);
+      this.scheduleBackgroundIdleUnload();
     }
   }
 
@@ -1073,9 +1124,15 @@ export class InterpreterAppStore {
     return this.sequence<void>(async (): Promise<void> => {
       await this.stopOwned(true);
       if (this.captureStopPending && !(await this.stopOwned(true))) return;
-      if (this.coreFlight !== null) await this.coreFlight;
+      if (this.coreFlight !== null) {
+        const pending: Promise<void> = this.coreFlight;
+        await pending;
+      }
       await this.core.waitIdle();
-      if (this.ttsFlight !== null) await this.ttsFlight;
+      if (this.ttsFlight !== null) {
+        const pending: Promise<void> = this.ttsFlight;
+        await pending;
+      }
       this.core.release(); this.enginesReady = false; this.context = null;
     });
   }

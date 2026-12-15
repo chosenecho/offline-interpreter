@@ -52,18 +52,18 @@ struct Index {
           onPreview: (): void => { this.openRoute(ROUTE_PREVIEW); },
           onOpenModels: (): void => { this.openRoute(ROUTE_MODELS); },
         })
-      }.titleBar({ content: { title: { mainTitle: '设置' } } }).backgroundColor($r('app.color.canvas_bg'))
+      }.titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '设置' } } }).backgroundColor($r('app.color.settings_bg'))
     } else if (name === ROUTE_ADVANCED) {
       HdsNavDestination() {
         AdvancedSettingsPage({ onDiagnostics: (): void => { this.openRoute(ROUTE_DIAGNOSTICS); } })
-      }.titleBar({ content: { title: { mainTitle: '高级设置' } } }).backgroundColor($r('app.color.settings_bg'))
+      }.titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '高级设置' } } }).backgroundColor($r('app.color.settings_bg'))
     } else if (name === ROUTE_HOTWORDS) {
       HdsNavDestination() {
         HotwordsPage({ onDone: (): void => { this.navStack.pop(); } })
-      }.titleBar({ content: { title: { mainTitle: '专有名词' } } }).backgroundColor($r('app.color.settings_bg'))
+      }.titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '专有名词' } } }).backgroundColor($r('app.color.settings_bg'))
     } else if (name === ROUTE_DIAGNOSTICS) {
       HdsNavDestination() { AdvancedSettingsPage({ diagnostics: true }) }
-        .titleBar({ content: { title: { mainTitle: '运行与诊断' } } }).backgroundColor($r('app.color.settings_bg'))
+        .titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '运行与诊断' } } }).backgroundColor($r('app.color.settings_bg'))
     } else if (name === ROUTE_PREVIEW) {
       HdsNavDestination() {
         ConversationPreviewPage({
@@ -72,12 +72,13 @@ struct Index {
           largeSubtitleFont: interpreterStore.largeSubtitleFont,
           showLatencyDebug: interpreterStore.showLatencyDebug,
         })
-      }.titleBar({ content: { title: { mainTitle: '示例对话', subTitle: '本地演示，不录音、不保存' } } })
+      }.titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '示例对话', subTitle: '本地演示，不录音、不保存' } } })
+        .onBackPressed((): boolean => this.gate.cancel())
         .backgroundColor($r('app.color.canvas_bg'))
     } else if (name === ROUTE_MODELS || name === ROUTE_DOWNLOAD) {
       HdsNavDestination() { ModelManagerPageView({ startDownload: name === ROUTE_DOWNLOAD }) }
-        .titleBar({ content: { title: { mainTitle: '离线资源' } } })
-        .backgroundColor($r('app.color.canvas_bg'))
+        .titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: '离线资源' } } })
+        .backgroundColor($r('app.color.settings_bg'))
     } else {
       HdsNavDestination() {
         ProductInfoPage({
@@ -86,7 +87,7 @@ struct Index {
           storageRevision: this.storageRevision,
           onLibrary: (trash: boolean): void => { this.startInTrash = trash; this.libraryVisible = true; },
         })
-      }.titleBar({ content: { title: { mainTitle: infoTitle(name) } } }).backgroundColor($r('app.color.settings_bg'))
+      }.titleBar({ enableComponentSafeArea: true, content: { title: { mainTitle: infoTitle(name) } } }).backgroundColor($r('app.color.settings_bg'))
         .onBackPressed((): boolean => {
           if (!this.libraryVisible) return false;
           this.controlState.historyBack?.();
@@ -106,7 +107,7 @@ struct Index {
           onOpenSettings: (): void => { this.openRoute(ROUTE_SETTINGS); },
           onOpenModels: (): void => { this.openRoute(ROUTE_MODELS); },
         })
-      }.mode(NavigationMode.Auto).hideTitleBar(true).navDestination(this.buildNavDestination)
+      }.mode(NavigationMode.Stack).hideTitleBar(true).navDestination(this.buildNavDestination)
         .width('100%').height('100%').backgroundColor($r('app.color.canvas_bg'))
       if (this.libraryVisible) {
         SessionSidebarDrawer({

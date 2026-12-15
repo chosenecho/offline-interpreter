@@ -2,7 +2,7 @@ import { VoiceprintFiles, VoiceprintStorage } from '../main/ets/system/Voiceprin
 import { describe, expect, it } from '@ohos/hypium';
 import { CoreSessionEventCallbacks, NativeCoreSessionBridge } from '../main/ets/ai/NativeCoreSessionBridge';
 import { AudioRouteInfo, InterpretationSessionMeta, SessionSpeakerItem, StoredSessionPayload, StoredSubtitleItem,
-  SubtitleRecord, TargetLangCode } from '../main/ets/model/InterpreterModels';
+  SubtitleRecord, TargetLangCode, VadSegmentationPresetId } from '../main/ets/model/InterpreterModels';
 import { SessionControl } from '../main/ets/model/SessionControl';
 import { SessionRange, libraryPreview, libraryDuration, LibraryFilter, matchLines, sessionMatch } from '../main/ets/model/SessionLibrary';
 import { deriveSmartSessionTitle, sessionSummary } from '../main/ets/model/SessionUtils';
@@ -98,6 +98,14 @@ class LocalStore extends InterpreterAppStore {
   requestMicPermission(): Promise<boolean> { return Promise.resolve(false); }
 }
 
+class ReplayLaunchStore extends LocalStore {
+  launches: string[] = [];
+  async runOfflineReplayBenchmark(filter: string = 'all', lang: string = '', tts: boolean = false,
+    preset: VadSegmentationPresetId | null = null): Promise<void> {
+    this.launches.push([filter, lang, String(tts), preset ?? 'default'].join('|'));
+  }
+}
+
 class MemoryFiles extends VoiceprintFiles {
   paths: Set<string> = new Set<string>(['dir/self_voiceprint.bin', 'dir/self_voiceprint_alt.bin']);
   blocked: string = '';
@@ -166,6 +174,70 @@ export default function sessionLifecycleTest(): void {
       expect(storage.deletionState()).assertEqual('unknown');
       expect(storage.loadVoiceprints().length).assertEqual(0);
       expect(files.paths.size).assertEqual(2);
+    });
+
+    it('rejectsInvalidReplayRequestsBeforeDispatch', 0, () => {
+      const store = new ReplayLaunchStore();
+      store.initialized = true;
+      store.handleLaunchWant({});
+      store.handleLaunchWant({ parameters: { replayFile: ' ' } });
+      store.handleLaunchWant({ parameters: { replayFile: 'all', replayVadPreset: 'LONG' } });
+      store.handleLaunchWant({ parameters: { replayFile: 'clip', replayVadPreset: 'FAST' } });
+      store.handleLaunchWant({ parameters: { replayFile: '../clip.pcm', replayVadPreset: 'FAST' } });
+      store.handleLaunchWant({ parameters: { replayFile: 'clip.pcm', replayVadPreset: 'UNKNOWN' } });
+      store.isReplayingBenchmark = true;
+      store.handleLaunchWant({ parameters: { replayFile: 'clip.wav', replayVadPreset: 'LONG' } });
+      expect(store.launches.length).assertEqual(0);
+    });
+
+    it('dispatchesOneFileWithExplicitPresetAndNoStickyOverride', 0, () => {
+      const store = new ReplayLaunchStore();
+      store.initialized = true;
+      store.handleLaunchWant({ parameters: { replayFile: ' a.pcm ', replayTargetLang: ' zh ', replayVadPreset: 'FAST' } });
+      store.handleLaunchWant({ parameters: { replayFile: 'a.wav', replayVadPreset: 'BALANCED', replayEnableTts: true } });
+      store.handleLaunchWant({ parameters: { replayFile: 'b.WAV', replayVadPreset: 'LONG', replayEnableTts: ' TRUE ' } });
+      store.handleLaunchWant({ parameters: { replayFile: 'all' } });
+      expect(store.launches.join(',')).assertEqual('a.pcm|zh|false|FAST,a.wav||true|BALANCED,b.WAV||true|LONG,all||false|default');
+    });
+
+    it('rejectsCaptureAndVoiceEnrollmentDuringFileReplay', 0, async () => {
+      const store = readyStore(new History());
+      store.isReplayingBenchmark = true;
+      expect(await store.startInterpreting('')).assertFalse();
+      expect(await store.enrollSelfVoiceprint()).assertFalse();
+      expect(store.isRunning).assertFalse();
+      expect(store.enrolling).assertFalse();
+      store.isReplayingBenchmark = false;
+      store.granted = false;
+      expect(await store.enrollSelfVoiceprint()).assertFalse();
+      expect(store.enrollError).assertTrue();
+      expect(store.enrolling).assertFalse();
+    });
+
+    it('restoresTitleAndRefusesTrashAfterFailedSave', 0, async () => {
+      const history = new History();
+      const store = readyStore(history);
+      expect(await store.switchSession('one')).assertTrue();
+      expect(store.renameSession('one', '  ')).assertFalse();
+      expect(store.renameSession('one', '  合成记录  ')).assertTrue();
+      expect(store.currentSessionTitle).assertEqual('合成记录');
+      history.failSave = true;
+      expect(store.renameSession('one', '未保存')).assertFalse();
+      expect(store.currentSessionTitle).assertEqual('合成记录');
+      expect(await store.organizeSessions(['one'], { trashed: true })).assertFalse();
+      expect(history.trash.length).assertEqual(0);
+    });
+
+    it('rejectsConcurrentDeleteAndRetriesTheFailedOperation', 0, async () => {
+      const history = new History();
+      const store = readyStore(history);
+      history.failDelete = true;
+      const first = store.deleteSession('other');
+      expect(store.renameSession('other', '无效')).assertFalse();
+      expect(await store.deleteSession('other')).assertFalse();
+      expect(await first).assertFalse();
+      history.failDelete = false;
+      expect(await store.deleteSession('other')).assertTrue();
     });
 
     it('checksCurrentPermissionBeforeStartingOrResuming', 0, async () => {

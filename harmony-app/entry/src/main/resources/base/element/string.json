@@ -14,7 +14,7 @@
     },
     {
       "name": "reason_microphone",
-      "value": "用于本地实时采集环境语音与 5 秒本人声纹注册，音频全程仅在设备内存处理、零落盘不上传。"
+      "value": "用于实时听译，也可在你主动录入声纹时采集 7 秒语音。语音仅在本机处理。"
     },
     {
       "name": "reason_background_running",
@@ -22,7 +22,7 @@
     },
     {
       "name": "reason_internet",
-      "value": "仅用于首次从 ModelScope 下载离线语音与翻译模型权重，听译过程零网络请求。"
+      "value": "用于从 ModelScope 或 Hugging Face 下载离线资源。听译在本机完成。"
     }
   ]
 }

@@ -38,11 +38,11 @@ export struct CaptionControls {
 
   @Builder
   private choice(yes: boolean): void {
-    Button(yes ? '是' : '不').id((this.preview ? 'preview_' : 'session_') + (yes ? 'yes' : 'no'))
-      .type(ButtonType.Capsule).height(56).layoutWeight(1).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(17).fontWeight(FontWeight.Medium)
+    Button(yes ? '确认暂停' : (this.preview ? '继续播放' : '继续听译')).id((this.preview ? 'preview_' : 'session_') + (yes ? 'yes' : 'no'))
+      .type(ButtonType.Capsule).height(56).layoutWeight(1).padding({ left: 6, right: 6 }).fontSize(17).maxFontScale(1.6).fontWeight(FontWeight.Medium)
       .fontColor(yes ? $r('app.color.canvas_bg') : $r('app.color.action_fill'))
       .backgroundColor(yes ? $r('app.color.action_fill') : $r('app.color.surface_elevated'))
-      .accessibilityText(yes ? '是，确认暂停' : '不，继续')
+      .accessibilityText((yes ? '确认暂停' : '继续') + (this.preview ? '播放' : '听译'))
       .stateEffect(false)
       .onClick((): void => {
         if (this.busy) return;
@@ -56,11 +56,16 @@ export struct CaptionControls {
       Divider().color($r('app.color.hairline_divider')).strokeWidth(0.6)
       Row({ space: 8 }) {
         SymbolGlyph($r('sys.symbol.waveform')).fontSize(17).fontColor([$r('app.color.signal')])
-        Text(this.time()).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
-          .fontFeature('tnum')
-        Text(this.statusText).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted')).layoutWeight(1)
-        if (this.output.length > 0) {
-          Text(this.output).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted'))
+        if (showPauseChoices(this.pausable, this.gate.pending, this.action)) {
+          Text(this.preview ? '暂停播放？' : '暂停听译？').fontSize(16).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.action_fill')).layoutWeight(1)
+        } else {
+          Text(this.time()).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
+            .fontFeature('tnum')
+          Text(this.statusText).fontSize(13).fontColor($r('app.color.ink_muted')).layoutWeight(1)
+          if (this.output.length > 0) {
+            Text(this.output).fontSize(13).constraintSize({ maxWidth: '38%' }).fontColor($r('app.color.ink_muted'))
+          }
         }
       }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 4, right: 4, top: 6, bottom: 6 })
       Row({ space: 12 }) {
@@ -75,7 +80,7 @@ export struct CaptionControls {
               } else {
                 SymbolGlyph(this.icon).width(21).height(21).fontSize(18).fontColor([$r('app.color.canvas_bg')])
               }
-              Text(this.label).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
+              Text(this.label).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.canvas_bg'))
             }
           }.id(this.preview ? 'preview_control' : 'session_control').height(56).layoutWeight(1).type(ButtonType.Capsule)
             .backgroundColor($r('app.color.action_fill')).enabled(!this.busy || this.changingPause)
@@ -121,9 +126,9 @@ export struct AcousticDockBar {
     Column() {
       if (this.storeRef.transientNotice.length > 0 || this.storeRef.modelRepairActionVisible) {
         Row() {
-          Text(this.storeRef.transientNotice).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.ink_muted')).flexShrink(1).maxLines(3)
+          Text(this.storeRef.transientNotice).fontSize(13).fontColor($r('app.color.ink_muted')).flexShrink(1).maxLines(3)
           if (this.storeRef.modelRepairActionVisible) {
-            Button('检查模型').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).backgroundColor(Color.Transparent)
+            Button('检查模型').fontSize(13).backgroundColor(Color.Transparent)
               .fontColor($r('app.color.accent')).onClick(this.onOpenModels)
           }
         }.padding({ left: 22, right: 22, bottom: 8 })
@@ -151,11 +156,11 @@ export struct AcousticDockBar {
                 SymbolGlyph($r('sys.symbol.mic_fill')).fontSize(32).fontColor([Color.White])
               }
             }.width(94).height(94).borderRadius(47).backgroundColor($r('app.color.signal_glow'))
-            Text(this.storeRef.initialized && (!this.storeRef.hasMicPermission || !this.storeRef.interpretationModelsInstalled) ? '准备听译' : '开始听译').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
+            Text(this.storeRef.initialized && (!this.storeRef.hasMicPermission || !this.storeRef.interpretationModelsInstalled) ? '准备听译' : '开始听译').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.action_fill'))
           }.padding(8)
-        }.id('btn_interpret').type(ButtonType.Normal).borderRadius(52).backgroundColor(Color.Transparent)
+        }.id('btn_interpret').type(ButtonType.Normal).stateEffect(false).backgroundColor(Color.Transparent)
           .enabled(this.storeRef.initialized && !this.busy && !this.storeRef.isReplayingBenchmark && !this.storeRef.enrolling)
-          .accessibilityText('开始听译').onClick(this.onControl).margin({ bottom: 18 })
+          .accessibilityText(this.storeRef.initialized && (!this.storeRef.hasMicPermission || !this.storeRef.interpretationModelsInstalled) ? '准备听译' : '开始听译').onClick(this.onControl).margin({ bottom: 18 })
       }
     }.width('100%')
   }

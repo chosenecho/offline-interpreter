@@ -34,6 +34,7 @@ export struct InterpreterWorkspace {
   aboutToDisappear(): void { this.controlState.requestSession = null; this.controlState.hideProgress(); }
   @Param gate: PauseConfirmation = new PauseConfirmation();
   @Local compact: boolean = false;
+  @Local dockHeight: number = 0;
 
   @Computed
   get active(): boolean { return this.reviewing || this.storeRef.isRunning || this.storeRef.captureStopPending; }
@@ -201,13 +202,14 @@ export struct InterpreterWorkspace {
       Button() {
         Row({ space: 6 }) {
           Text(this.storeRef.lockedSourceLang === 'auto' ? (this.active && this.compact ? '自动' : '自动识别') : findLanguageOption(this.storeRef.lockedSourceLang).displayName)
-            .fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontColor($r('app.color.ink_muted')).maxLines(1).flexShrink(1)
+            .fontSize(16).fontColor($r('app.color.ink_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(16).rotate({ angle: -90 }).fontColor([$r('app.color.ink_muted')])
-          Text(this.storeRef.targetLang.displayName).fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(17).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.action_fill')).maxLines(1).flexShrink(1)
+          Text(this.storeRef.targetLang.displayName).fontSize(17).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.action_fill')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([$r('sys.color.icon_secondary')])
-        }.padding({ left: this.active ? 4 : 12, right: 4 })
-      }.id('btn_language').height(44).type(ButtonType.Capsule).flexShrink(1).backgroundColor(Color.Transparent)
+        }.padding({ left: this.active ? 4 : 12, right: this.active ? 4 : 12 })
+      }.id('btn_language').constraintSize({ minHeight: 44 }).type(ButtonType.Capsule).flexShrink(1)
+        .padding(0).backgroundColor(this.active ? Color.Transparent : $r('app.color.surface_elevated'))
         .onClick((): void => { this.gate.cancel(); this.showLangPopover = true; })
         .bindSheet(this.showLangPopover, this.languageSheet(), {
           detents: [SheetSize.MEDIUM, SheetSize.LARGE], dragBar: true, title: { title: '选择语言' },
@@ -216,7 +218,7 @@ export struct InterpreterWorkspace {
       Blank()
       if (this.active) {
         ListeningActions({
-          gate: this.gate, compact: this.compact, changingPause: this.controlState.changingPause, busy: this.busy, reviewing: !this.storeRef.isRunning,
+          dockHeight: this.dockHeight, gate: this.gate, compact: this.compact, changingPause: this.controlState.changingPause, busy: this.busy, reviewing: !this.storeRef.isRunning,
           canClear: this.storeRef.subtitles.length > 0, bilingual: this.storeRef.showOriginal,
           large: this.storeRef.largeSubtitleFont, muted: this.storeRef.isMuted, speechSupported: this.storeRef.targetLang.supportsTts,
           onOriginal: (v: boolean): void => { void this.storeRef.setShowOriginal(v); },
@@ -233,8 +235,8 @@ export struct InterpreterWorkspace {
       }.id('btn_settings').accessibilityText('设置').width(44).height(44).type(ButtonType.Circle)
         .backgroundColor($r('app.color.surface_elevated')).onClick(this.onOpenSettings)
       }
-    }.width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .onAreaChange((_old: Area, area: Area): void => { this.compact = Number(area.width) < 355; })
+    }.width('100%').constraintSize({ maxWidth: 760 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .onAreaChange((_old: Area, area: Area): void => { this.compact = Number(area.width) < 390; })
   }
 
   build() {
@@ -252,16 +254,16 @@ export struct InterpreterWorkspace {
         } else {
           Row({ space: 6 }) {
             SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(16).fontColor([$r('app.color.ink_muted')])
-            Text(this.storeRef.currentSessionTitle || '新对话').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(14).fontWeight(FontWeight.Medium)
+            Text(this.storeRef.currentSessionTitle || '新对话').fontSize(14).fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
             Button() {
               Row({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.plus')).fontSize(14).fontColor([$r('app.color.accent')])
-                Text('新建').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(13).fontColor($r('app.color.accent')).maxLines(1)
+                Text('新建').fontSize(13).fontColor($r('app.color.accent')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               }.padding({ left: 12, right: 12 })
-            }.type(ButtonType.Capsule).height(38).padding(0).flexShrink(0).accessibilityText('新建对话')
+            }.type(ButtonType.Capsule).height(44).padding(0).flexShrink(0).accessibilityText('新建对话')
               .backgroundColor($r('app.color.playing_highlight_bg')).onClick((): void => { this.requestChange(''); })
-          }.width('100%').padding({ left: 20, right: 16, bottom: 6 }).enabled(!this.busy)
+          }.width('100%').constraintSize({ maxWidth: 760 }).padding({ left: 20, right: 16, bottom: 6 }).enabled(!this.busy)
             .onClick((): void => { this.gate.cancel(); this.storeRef.persistCurrentSessionNow(); this.showSidebar = true; })
           TranscriptStreamView({
             speechSupported: this.storeRef.targetLang.supportsTts, records: this.storeRef.subtitles, bilingual: this.storeRef.showOriginal,
@@ -282,7 +284,7 @@ export struct InterpreterWorkspace {
             },
           }).layoutWeight(1).constraintSize({ maxWidth: 760 })
             .transition(TransitionEffect.OPACITY.animation({ duration: 200 })).bindSheet(this.showSpeakerSheet, this.buildSpeakerSheet(), {
-            detents: [SheetSize.FIT_CONTENT, SheetSize.MEDIUM], dragBar: true, title: { title: '编辑说话人' },
+            detents: [SheetSize.FIT_CONTENT, SheetSize.LARGE], dragBar: true, title: { title: '编辑说话人' },
             backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.showSpeakerSheet = false; },
           })
         }
@@ -292,12 +294,13 @@ export struct InterpreterWorkspace {
           onControl: (): void => { void this.control(false); },
           onPause: (): void => { void this.control(false, true); },
           onOpenModels: this.onOpenModels,
-        }).bindSheet(this.showPrepare, this.prepareSheet(), {
+        }).onAreaChange((_prev: Area, area: Area): void => { this.dockHeight = Number(area.height); })
+          .bindSheet(this.showPrepare, this.prepareSheet(), {
           detents: [SheetSize.MEDIUM, SheetSize.LARGE], dragBar: true, title: { title: '听译前的准备' },
           backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.showPrepare = false; },
         })
       }.width('100%').height('100%').bindSheet(this.showVoiceprintSheet, this.buildVoiceprintSheet(), {
-        detents: [SheetSize.LARGE], dragBar: true, title: { title: '我的声音与多人区分' },
+        detents: [SheetSize.MEDIUM, SheetSize.LARGE], dragBar: true, title: { title: '我的声音与多人区分' },
         backgroundColor: $r('app.color.surface_card'), onDisappear: (): void => { this.showVoiceprintSheet = false; },
       })
 

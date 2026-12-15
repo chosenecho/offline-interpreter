@@ -41,14 +41,15 @@ export struct ConversationPreviewPage {
   }
 
   @Local compact: boolean = false;
+  @Local dockHeight: number = 0;
 
   build() {
     Column() {
       Row() {
-        Text(this.extended ? '连续阅读' : '英语 → 中文').fontFamily('HarmonyOS Sans,HarmonyOS Sans SC').fontSize(16).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.action_fill')).layoutWeight(1).maxLines(1)
+        Text(this.extended ? '连续阅读' : '英语 → 中文').fontSize(16).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.action_fill')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         ListeningActions({
-          gate: this.gate, compact: this.compact, preview: true, reviewing: this.sample.finished, canClear: this.sample.records.length > 0,
+          dockHeight: this.dockHeight, gate: this.gate, compact: this.compact, preview: true, reviewing: this.sample.finished, canClear: this.sample.records.length > 0,
           bilingual: this.bilingual, large: this.large, extended: this.extended, onEnd: this.onClose,
           onOriginal: (v: boolean): void => { this.bilingual = v; },
           onSize: (v: boolean): void => { this.large = v; },
@@ -58,7 +59,7 @@ export struct ConversationPreviewPage {
           },
           onClear: (): boolean => { this.sample.clear(); return true; }, onUndo: (): void => { this.sample.undo(); },
         })
-      }.width('100%').padding({ left: 20, right: 14, bottom: 8 })
+      }.width('100%').constraintSize({ maxWidth: 760 }).padding({ left: 20, right: 14, bottom: 8 })
       TranscriptStreamView({
         records: this.sample.records, streamId: this.extended ? 'extended' : 'preview', preview: true, bilingual: this.bilingual,
         emptyLabel: this.sample.finished ? '示例已结束' : '等待下一句…',
@@ -67,12 +68,12 @@ export struct ConversationPreviewPage {
       CaptionControls({
         preview: true, elapsed: this.sample.elapsed, gate: this.gate, pausable: !this.sample.paused && !this.sample.finished,
         label: this.sample.finished ? '重新体验' : (this.sample.paused ? '继续播放' : '暂停播放'),
-        icon: this.sample.finished ? $r('sys.symbol.arrow_clockwise') :
+        icon: this.sample.finished ? $r('sys.symbol.arrow_counterclockwise') :
           (this.sample.paused ? $r('sys.symbol.play_fill') : $r('sys.symbol.pause_fill')),
         statusText: this.sample.finished ? '示例已结束' : (this.sample.paused ? '已暂停' : '示例播放中'),
         onControl: (): void => { this.toggle(); },
         onPause: (): void => { this.sample.paused = true; this.cancelTick(); },
-      })
-    }.width('100%').height('100%').onAreaChange((_old: Area, area: Area): void => { this.compact = Number(area.width) < 360; }).padding({ top: 72 }).backgroundColor($r('app.color.canvas_bg'))
+      }).onAreaChange((_prev: Area, area: Area): void => { this.dockHeight = Number(area.height); })
+    }.width('100%').height('100%').onAreaChange((_old: Area, area: Area): void => { this.compact = Number(area.width) < 360; }).padding({ top: 8 }).backgroundColor($r('app.color.canvas_bg'))
   }
 }
