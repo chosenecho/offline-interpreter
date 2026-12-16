@@ -7,7 +7,7 @@ import engine
 
 
 class CandidateTests(unittest.TestCase):
-    def check(self, parents, allow=True, same=False, chain=()):
+    def check(self, parents, allow=True, same=False, chain=(), warn=False):
         def git(_, op, *args):
             if op == "rev-parse":
                 if args[0].endswith("^{tree}"):
@@ -17,8 +17,22 @@ class CandidateTests(unittest.TestCase):
                 return parents
             return ""
 
-        with patch.object(engine, "git", side_effect=git), contextlib.redirect_stdout(io.StringIO()):
-            return engine.compare_main(4 if allow else None, chain)
+        self.output = io.StringIO()
+        with patch.object(engine, "git", side_effect=git), contextlib.redirect_stdout(self.output):
+            return engine.compare_main(4 if allow else None, chain, warn_on_drift=warn)
+
+    def test_drift_warning(self):
+        with patch.dict(engine.LOCK, {"repository": "test"}, clear=True):
+            self.assertEqual(self.check("", allow=False, warn=True), "main")
+            self.assertIn("::warning file=engine.lock.json::", self.output.getvalue())
+            self.check("", allow=False, same=True, warn=True)
+            self.assertNotIn("::warning", self.output.getvalue())
+
+    def test_warning_does_not_bypass_candidate_checks(self):
+        with patch.dict(engine.LOCK, {"candidatePr": 4}):
+            for allow in (True, False):
+                with self.subTest(allow=allow), self.assertRaises(SystemExit):
+                    self.check("different main", allow=allow, warn=True)
 
     def test_pinned_chain(self):
         valid = f"{engine.REVISION} second\nsecond first\nfirst main"
