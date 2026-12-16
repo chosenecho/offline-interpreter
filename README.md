@@ -1,27 +1,19 @@
 # 耳边译 · Offline Interpreter
 
-面向 HarmonyOS 7 的中英同传应用。准备好本地模型后，可在手机上查看双语字幕、区分说话人、过滤本人声音并用耳机收听译音。
+耳边译是 HarmonyOS 7 上的离线听译应用。首次使用先下载模型，之后可以断网识别语音、翻译字幕和区分说话人。目标语言为中文或英语时支持语音播报。其他语言的验证范围见[多语言验收矩阵](docs/languages.csv)。
 
-| 想做什么 | 入口 |
+## 从这里开始
+
+| 任务 | 文档 |
 | --- | --- |
-| 构建或调试鸿蒙 App | [应用构建指南](harmony-app/README.md) |
-| 在自己的应用中接入同传 | [offline-interpreter-engine](https://github.com/chosenecho/offline-interpreter-engine) 提供 HarmonyOS HAR、Android AAR 和 C 接口 |
-| 准备离线模型 | [模型来源和导出步骤](https://github.com/chosenecho/offline-interpreter-engine/blob/2246da851f2730ed886bc30f0049f54c1a9c9fcc/models/README.md) |
+| 下载模型、查看字幕、回放和管理记录 | [使用与本地数据](docs/usage.md) |
+| 构建调试包、更新引擎、验证候选包和发行包 | [HarmonyOS 构建指南](harmony-app/README.md) |
+| 修改界面或交互 | [设计规范](docs/ui-design/README.md) · [按改动选择回归场景](docs/ui-design/regression.md) |
+| 跑自动化测试、复核说话人归属、安排真机验收 | [测试与验收](docs/validation.md) |
+| 在其他应用接入 HarmonyOS HAR、Android AAR 或 C 接口 | [独立引擎](https://github.com/chosenecho/offline-interpreter-engine) · [同传实验室](https://github.com/chosenecho/offline-interpreter-engine/blob/main/docs/interpreter-lab.md) |
 
-## 构建鸿蒙应用
+## 仓库边界
 
-在 Windows 上安装 Git、Python 3.10+ 和带 SDK 26 的 DevEco Studio。在本仓库根目录打开 PowerShell，运行以下命令。
+本仓库维护 ArkUI、会话与资源管理、应用构建和回放工具。识别、说话人聚类、翻译、语音合成以及原生音频处理在独立引擎中维护。[engine.lock.json](engine.lock.json) 是应用构建选用引擎版本的依据。更新锁文件后需要重新构建 HAR。
 
-```powershell
-.\harmony-app\build_native_ohos.ps1 -Targets arm64-v8a
-.\harmony-app\build_harmony.ps1 -Action build
-.\harmony-app\build_harmony.ps1 -Action test
-```
-
-首次构建需要联网获取引擎源码和依赖，无需连接手机或准备模型。构建产物位于 `harmony-app/entry/build/default/outputs/default/`，安装前需要在本地配置签名。
-
-## 两个仓库如何协作
-
-本仓库维护 ArkUI 界面、会话管理、模型管理和 App 回放工具。识别、翻译、语音合成及原生音频处理由独立引擎维护。App 通过 [engine.lock.json](engine.lock.json) 固定 SDK 版本和完整提交号，构建时只将生成的 HAR 接入应用。支持[指定本地引擎或已有 HAR](harmony-app/README.md#本地联调)。
-
-当前为开发预览阶段。耳机断连时是否会外放，以及手动重播中文时的发音问题仍待真机确认。需要确保隐私时请使用仅字幕模式。Android SDK 和示例在引擎仓库，本仓库目前提供鸿蒙 App。
+应用仍处于开发预览阶段。未验证当前设备的耳机断连行为前，涉及隐私的场合建议使用仅字幕模式。
