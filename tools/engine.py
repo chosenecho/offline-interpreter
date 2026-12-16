@@ -45,7 +45,7 @@ def resolve_engine(root=None, *, fetch=False):
     return path
 
 
-def compare_main(candidate_pr=None, candidate_parents=()):
+def compare_main(candidate_pr=None, candidate_parents=(), *, warn_on_drift=False):
     """Check the reviewed tree, allowing a merge that only changes history."""
     with tempfile.TemporaryDirectory() as tmp:
         git(tmp, "init", "--quiet")
@@ -66,7 +66,11 @@ def compare_main(candidate_pr=None, candidate_parents=()):
                 return tip
         if not same:
             print(git(tmp, "diff", "--stat", REVISION, tip))
-            raise SystemExit("Engine sources changed. Run SDK and app regression tests before updating engine.lock.json.")
+            if warn_on_drift and "candidatePr" not in LOCK and candidate_pr is None:
+                print(f"::warning file=engine.lock.json::Pinned engine {REVISION[:12]} differs from "
+                      f"engine main {tip[:12]}. Testing the pinned version.")
+            else:
+                raise SystemExit("Engine sources changed. Run SDK and app regression tests before updating engine.lock.json.")
         return tip
 
 
@@ -75,9 +79,11 @@ if __name__ == "__main__":
     parser.add_argument("--fetch", action="store_true", help="Fetch the exact commit if absent")
     parser.add_argument("--root", type=Path, help="Use a local engine checkout, including uncommitted edits")
     parser.add_argument("--check-main", action="store_true", help="Compare locked sources with current main")
+    parser.add_argument("--warn-on-drift", action="store_true", help="Warn on main drift for non-candidate locks")
     parser.add_argument("--allow-candidate", action="store_true", help="Verify a companion engine PR directly based on main")
     args = parser.parse_args()
     if args.check_main:
-        compare_main(LOCK.get("candidatePr") if args.allow_candidate else None, LOCK.get("candidateParents", ()))
+        compare_main(LOCK.get("candidatePr") if args.allow_candidate else None, LOCK.get("candidateParents", ()),
+                     warn_on_drift=args.warn_on_drift)
         raise SystemExit(0)
     print(resolve_engine(args.root, fetch=args.fetch))
