@@ -6,6 +6,7 @@ param(
     [switch]$Release,
     [string]$CandidateHar = '',
     [string]$Device = '',
+    [string]$NativeCacheRoot = 'C:\Temp\oi-native',
     [string]$DevEcoRoot = 'C:\Program Files\Huawei\DevEco Studio',
     [string]$ShadowRoot = (Join-Path $env:USERPROFILE '.cache/offline-interpreter-harmony-build')
 )
@@ -72,7 +73,7 @@ if ($Release) {
     } else {
         Write-Warning "Pinned engine $revision only supports the portable Release build. KleidiAI dispatch is unavailable."
     }
-    & "$engine/harmony/build_native.ps1" @dispatch -Targets $requiredAbis -DevEcoRoot $DevEcoRoot
+    & "$engine/harmony/build_native.ps1" @dispatch -Targets $requiredAbis -DevEcoRoot $DevEcoRoot -CacheRoot $NativeCacheRoot
     & "$engine/harmony/build_har.ps1" @dispatch -Targets $requiredAbis -DevEcoRoot $DevEcoRoot -Destination $har
 }
 & "$PSScriptRoot/check_har.ps1" -Path $har -Targets $requiredAbis

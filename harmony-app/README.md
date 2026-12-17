@@ -67,6 +67,8 @@ python tools/engine.py --fetch
 
 ## 发行构建
 
+发行构建的原生缓存默认使用短路径 `C:\Temp\oi-native`，避免 KleidiAI 源码路径超过 Windows 的 260 字符限制。可用 `-NativeCacheRoot` 指定其他短路径。
+
 在仓库根目录执行以下命令。发行脚本要求未设置 `OI_ENGINE_ROOT`，从锁定提交重建 SDK，并检查实际 HAP 的备份配置和构建模式。输出位于 `harmony-app/entry/build/default/outputs/release/`，`provenance.json` 记录引擎提交、ABI、HAR 和 HAP 的 SHA-256。未配置签名时生成未签名包。签名后需重新记录最终分发文件的摘要。
 
 ```powershell
