@@ -8,13 +8,13 @@
 
 首次发布构建因 KleidiAI 路径超过 260 字符失败。应用构建脚本增加 NativeCacheRoot 参数，默认 C:\Temp\oi-native。重试从锁定源码完成 ARM64 通用与 KleidiAI 构建和 Release HAP 打包。
 
-产物为 harmony-app/entry/build/default/outputs/release/entry-default-unsigned.hap，大小 27,979,543 字节。
+产物为 harmony-app/entry/build/default/outputs/release/entry-default-signed.hap，大小 28,249,689 字节。CLI 已使用当前华为账号登录态生成本地签名材料并完成 `SignHap`。同时保留了未签名包作为构建副产物。
 
-HAP SHA-256 为 A0CCAD2213604B6BC9E1174FAEDA3A34E891023105B85B91FBDE2EE7A7B0A846。
+签名 HAP SHA-256 为 C226950608258BBD5171BAE7C6D32DB63366A3A7E89728D5DC9CFE9E60137331。
 
 HAR SHA-256 为 4F9C8A5F35AE290EF49EABF2D28C9BD1B24350DC642B9459D1D2D66E43E7929F。版本记录保存在同目录 provenance.json。
 
-当前项目没有 signingConfigs，因此该包未签名，未上传市场，未验证签名安装。
+签名配置由 `devecocli signature generate --product default` 写入后完成本地 Release 构建。证书、p12、p7b 和加密密码保存在用户目录 `C:\Users\ChosenEcho\.ohos\config`，没有纳入仓库。签名包尚未上传市场，未验证真机安装。
 
 ## 自动验证
 
@@ -63,7 +63,7 @@ ctest --test-dir /tmp/oi-native-acceptance-1217 --output-on-failure
 
 ## 尚未满足的发行条件
 
-1. 配置实际发行签名，生成市场可接受的最终分发包，重记摘要并验证安装。
+1. 在华为后台选择并上传已签名的最终分发包。签名构建已完成，当前签名 HAP 摘要已记录。
 2. 真机回归和当前候选版本的真实模型验证。本次按用户决定将真机验证作为范围外事项，不能据此证明真实模型推理、音频权限和后台音频行为。
 3. 市场截图已由用户上传。仍需在后台为当前未签名候选包选择最终发布包，并确认截图与候选版本一致。
 4. AI 文本和音频生成已声明，后台要求 AI 标识材料和相关资质。仓库资料不能证明已具备所需资质或完成标识合规。
